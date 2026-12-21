@@ -48,6 +48,7 @@ const uint32_t RD_KIND_AGGREGATE = 4;  // a struct, union or array by value
 struct RdParam {
   const char *type_name;
   const char *storage;  // register name, or "<space>:<offset>"
+  const char *name;     // the name its prototype was declared with, empty for one without
   uint32_t size;
   uint32_t kind;
 };
@@ -3411,7 +3412,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     session->strings.clear();
     session->params.clear();
     int4 count = proto.numParams();
-    session->strings.reserve(2 * count);  // RdParam points into this, so it must not reallocate
+    session->strings.reserve(3 * count);  // RdParam points into this, so it must not reallocate
     for (int4 i = 0; i < count; ++i) {
       ProtoParameter *param = proto.getParam(i);
       Address storage = param->getAddress();
@@ -3424,8 +3425,9 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       }
       session->strings.push_back(type_name(param->getType()));
       session->strings.push_back(where);
-      session->params.push_back({session->strings[2 * i].c_str(), session->strings[2 * i + 1].c_str(),
-                                 (uint32_t)param->getSize(), kind_of(param->getType())});
+      session->strings.push_back(param->isNameLocked() ? param->getName() : "");
+      session->params.push_back({session->strings[3 * i].c_str(), session->strings[3 * i + 1].c_str(),
+                                 session->strings[3 * i + 2].c_str(), (uint32_t)param->getSize(), kind_of(param->getType())});
     }
 
     session->jump_addrs.clear();

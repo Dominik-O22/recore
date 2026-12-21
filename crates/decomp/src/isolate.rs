@@ -91,6 +91,10 @@ pub struct FunctionRecord {
     /// Where each parameter lives: a register name or `stack:<offset>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storage: Vec<String>,
+    /// The name each parameter was declared with, in the order of `storage`, empty for one the
+    /// decompiler recovered. Left out where none has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
     /// What each parameter is, in the order of `storage`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<Shape>,
@@ -115,7 +119,7 @@ pub struct FunctionRecord {
 impl FunctionRecord {
     /// A record for a function that produced no result.
     pub fn failed(addr: u64, status: Status, message: String, ms: f64) -> FunctionRecord {
-        FunctionRecord { addr, status, message: Some(message), ms, params: 0, storage: Vec::new(), shapes: Vec::new(), returns_value: false, return_shape: None, globals: Vec::new(), members: Vec::new(), c_len: 0, after_failure: false }
+        FunctionRecord { addr, status, message: Some(message), ms, params: 0, storage: Vec::new(), names: Vec::new(), shapes: Vec::new(), returns_value: false, return_shape: None, globals: Vec::new(), members: Vec::new(), c_len: 0, after_failure: false }
     }
 }
 
@@ -702,6 +706,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                     ms,
                     params: function.param_count(),
                     storage: function.params.iter().map(|p| p.storage.clone()).collect(),
+                    names: if function.params.iter().any(|p| !p.name.is_empty()) { function.params.iter().map(|p| p.name.clone()).collect() } else { Vec::new() },
                     shapes: function.params.iter().map(|p| Shape { kind: p.kind, size: p.size }).collect(),
                     returns_value: function.returns_value,
                     return_shape: function.returns_value.then_some(function.return_shape),
