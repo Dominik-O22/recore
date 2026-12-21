@@ -1,6 +1,7 @@
 //! Decompiles whole corpora with Ghidra's engine, one disposable child process per shard.
 
 mod imports;
+mod members;
 mod noise;
 mod params;
 mod report;
@@ -41,6 +42,9 @@ struct WorkerOptions {
     /// pass the parameters they were found to take.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     callees_first: bool,
+    /// Record what the C names at each load and store, for the `members` command.
+    #[arg(long)]
+    members: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy)]
@@ -73,6 +77,7 @@ impl From<&WorkerOptions> for Options {
             },
             memory_gb: options.memory_gb,
             callees_first: options.callees_first,
+            members: options.members,
         }
     }
 }
@@ -139,6 +144,27 @@ enum Command {
         /// Mismatches to print.
         #[arg(long, default_value_t = 0)]
         list: usize,
+    },
+    /// Scores the struct members a `corpus` run with `--members` names in arm64 code against the
+    /// DWARF of `<debug-dir>/<name>.debug`: at each load and store whose base register holds a
+    /// variable that points to a struct, whether the C names that struct's member there.
+    Members {
+        out_dir: PathBuf,
+        debug_dir: PathBuf,
+        /// Another `corpus` run with `--members`, by the build to compare with. Prints how many
+        /// accesses moved from each class to each other. Exits with status 3 when fewer are
+        /// right or more are wrong, each on a `Worse:` line.
+        #[arg(long)]
+        against: Option<PathBuf>,
+        /// Wrong accesses to print, at even steps through all of them.
+        #[arg(long, default_value_t = 0)]
+        list: usize,
+        /// The class `--list` prints instead of the wrong ones.
+        #[arg(long, value_enum, default_value = "wrong")]
+        class: members::Class,
+        /// Where `--list` starts, to print others than the last time.
+        #[arg(long, default_value_t = 0)]
+        skip: usize,
     },
     /// Scores the structs recovered for pointer parameters against the DWARF of each binary in
     /// `<corpus>/bin` that has `<corpus>/debug/<name>.debug`, decompiling a sample of its
@@ -209,6 +235,7 @@ fn main() -> Result<()> {
             Some(base) => params::against(&base, &out_dir, &debug_dir, jobs),
             None => params::compare(&out_dir, &debug_dir, jobs, list),
         },
+        Command::Members { out_dir, debug_dir, against, list, class, skip } => members::score(&out_dir, &debug_dir, against.as_deref(), &members::List { count: list, class, skip }),
         Command::Structs { corpora, tuning, sample, jobs, timeout, cases } => {
             let tuning = match tuning {
                 Some(list) => std::fs::read_to_string(list)?.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).map(String::from).collect(),
