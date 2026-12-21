@@ -660,6 +660,20 @@ mod tests {
     }
 
     #[test]
+    fn a_register_past_the_start_of_the_struct_reaches_that_much_further_in() {
+        let (types, names) = types();
+        let inode = Source::new(&types, &names).named["inode"][0];
+        // The register is `&inode->io`, so the inode is the register less 8.
+        let held = vec![Held { code: 0x1000..0x1008, register: 0, offset: -8, to: inode, name: "inode".into() }];
+        let words = [0xf940_1000_u32, 0xf85f_8000]; // ldr x0, [x0, #0x20]; ldur x0, [x0, #-0x8]
+        let code = vec![(0x1000, words.iter().flat_map(|word| word.to_le_bytes()).collect())];
+        let holding = Holding { types, held, functions: std::iter::once(0x1000..0x1008).collect(), names, code, symbols: Default::default() };
+        let truth = truth(&holding, &Source::new(&holding.types, &holding.names));
+        let reached: Vec<Vec<u64>> = truth.accesses.iter().map(|known| known.candidates.iter().map(|&place| truth.places[place].1).collect()).collect();
+        assert_eq!(reached, [[0x28], [0]]);
+    }
+
+    #[test]
     fn code_two_functions_show_counts_as_the_nearer_one_before_it_shows_it() {
         let function = |addr, member| FunctionRecord { members: vec![access(member, &[("inode", 0)])], ..FunctionRecord::failed(addr, Status::Ok, String::new(), 0.0) };
         let report = |functions| BinaryReport { name: String::new(), fragments_skipped: 0, functions };
