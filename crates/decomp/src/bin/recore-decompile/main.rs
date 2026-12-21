@@ -90,7 +90,10 @@ enum Command {
         /// Wall-clock seconds one function may take before its child is killed.
         #[arg(long, default_value_t = 30.0)]
         timeout: f64,
-        /// Functions per child process.
+        /// Functions per child process. Each sets up the binary and decompiles the small callees
+        /// of its own functions again, so one large binary runs fastest with its functions
+        /// divided by `--jobs`. A few functions come out differently with another number: two
+        /// runs to compare take the same.
         #[arg(long, default_value_t = 1000)]
         shard: usize,
         /// Decompile only this many functions of each binary, chosen from its debug file in
