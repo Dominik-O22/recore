@@ -90,7 +90,10 @@ enum Command {
         /// Wall-clock seconds one function may take before its child is killed.
         #[arg(long, default_value_t = 30.0)]
         timeout: f64,
-        /// Functions per child process.
+        /// Functions per child process. Each sets up the binary and decompiles the small callees
+        /// of its own functions again: on a kernel image of 71,920 functions, 9000 with 8 jobs
+        /// takes a third less time than 1000. The C of many functions depends on it, so two runs
+        /// to compare take the same.
         #[arg(long, default_value_t = 1000)]
         shard: usize,
         /// Decompile only this many functions of each binary, chosen from its debug file in

@@ -667,3 +667,25 @@ fn a_struct_takes_a_pointer_to_a_typedef_of_a_function_type() {
     assert_eq!(session.add_types(&writer.take().unwrap()).unwrap(), Vec::<String>::new());
     assert!(session.type_layout("holder").unwrap().contains("handle"), "{}", session.type_layout("holder").unwrap());
 }
+
+/// The engine splits a store of two array elements at the struct their address is in. One that
+/// is only named, as a kCFI hash's prototype names it, has no fields to split at, and dividing
+/// by its size, 0, killed the process.
+#[test]
+fn a_store_into_a_struct_of_no_size_is_split_where_it_points() {
+    #[rustfmt::skip]
+    let words: [u32; 7] = [
+        0xb40000c0, 0xf9400000, // cbz x0, exit; ldr x0, [x0]
+        0x53027c21, 0xb9000001, // lsr w1, w1, #2; str w1, [x0]
+        0xd2c00048, 0xf9000808, // mov x8, #0x200000000; str x8, [x0, #16]
+        0xd65f03c0, // exit: ret
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::Aarch64, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
+    session.name_function(0x1000, "f").unwrap();
+    let rejected = session.add_types(r#"<typegrp><type name="device" id="0x1234" metatype="struct" size="0" incomplete="true"/></typegrp>"#).unwrap();
+    assert!(rejected.is_empty(), "{rejected:?}");
+    session.declare("extern device *f(device *owner, uint4 count);").unwrap();
+    let c_text = session.decompile(0x1000).unwrap().c_text;
+    assert!(c_text.contains("+ 0x10))[0] = 0;") && c_text.contains("+ 0x10))[1] = 2;"), "{c_text}");
+}
