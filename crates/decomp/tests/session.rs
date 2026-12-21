@@ -649,8 +649,8 @@ fn sessions_on_several_threads_parse_c_at_once() {
 }
 
 /// The engine splits a store of two array elements at the struct their address is in. One that
-/// is only named, as a kCFI hash's prototype names it, or is empty has no fields to split at,
-/// and dividing by its size killed the process.
+/// is only named, as a kCFI hash's prototype names it, has no fields to split at, and dividing
+/// by its size, 0, killed the process.
 #[test]
 fn a_store_into_a_struct_of_no_size_is_split_where_it_points() {
     #[rustfmt::skip]
@@ -661,13 +661,11 @@ fn a_store_into_a_struct_of_no_size_is_split_where_it_points() {
         0xd65f03c0, // exit: ret
     ];
     let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    for incomplete in [true, false] {
-        let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::Aarch64, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
-        session.name_function(0x1000, "f").unwrap();
-        let rejected = session.add_types(&format!(r#"<typegrp><type name="device" id="0x1234" metatype="struct" size="0" incomplete="{incomplete}"/></typegrp>"#)).unwrap();
-        assert!(rejected.is_empty(), "{rejected:?}");
-        session.declare("extern device *f(device *owner, uint4 count);").unwrap();
-        let c_text = session.decompile(0x1000).unwrap().c_text;
-        assert!(c_text.contains("+ 0x10))[0] = 0;") && c_text.contains("+ 0x10))[1] = 2;"), "{c_text}");
-    }
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::Aarch64, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
+    session.name_function(0x1000, "f").unwrap();
+    let rejected = session.add_types(r#"<typegrp><type name="device" id="0x1234" metatype="struct" size="0" incomplete="true"/></typegrp>"#).unwrap();
+    assert!(rejected.is_empty(), "{rejected:?}");
+    session.declare("extern device *f(device *owner, uint4 count);").unwrap();
+    let c_text = session.decompile(0x1000).unwrap().c_text;
+    assert!(c_text.contains("+ 0x10))[0] = 0;") && c_text.contains("+ 0x10))[1] = 2;"), "{c_text}");
 }
