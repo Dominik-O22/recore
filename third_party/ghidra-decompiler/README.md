@@ -92,6 +92,13 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   the function returns where that is the same value, took the register's width. Marked with a
   `recore:` comment.
 
+- `cpp/subflow.cc`, `SplitDatatype::RootPointer::backUpPointer`: a pointer is not followed back
+  to a struct of size 0. A store of two array elements at once is split at the struct its
+  address is in, and `buildPointers` takes the offset modulo that struct's size. A struct that
+  is only named, as the prototypes of `kcfi.protos` name the kernel's, has size 0 in the
+  engine, so the division killed the process. The store is now split at the pointer it goes
+  through. Marked with a `recore:` comment.
+
 - `cpp/type.hh` and `cpp/type.cc`, `TypeFactory::setFieldName`: names a field of a struct the
   session already holds. Upstream builds a struct whole and never changes it; `crates/decomp`
   names a field of a struct an agent named while the session runs, without a new process.

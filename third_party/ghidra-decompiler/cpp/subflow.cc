@@ -2170,6 +2170,10 @@ bool SplitDatatype::RootPointer::backUpPointer(Datatype *impliedBase)
   if (ct->getMetatype() != TYPE_PTR)
     return false;
   Datatype *parent = ((TypePointer *)ct)->getPtrTo();
+  // recore: a struct that is only named, or empty, contains nothing to split at, and
+  // buildPointers would divide by its size.
+  if (parent->getSize() == 0)
+    return false;
   type_metatype meta = parent->getMetatype();
   if (meta != TYPE_STRUCT && meta != TYPE_ARRAY) {
     if ((opc != CPUI_PTRADD && opc != CPUI_COPY) || parent != impliedBase)
