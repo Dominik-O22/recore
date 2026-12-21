@@ -692,7 +692,7 @@ fn a_store_into_a_struct_of_no_size_is_split_where_it_points() {
 
 /// The C of the arm64 function `words`, at 0x1000, once `declarations` are in. It has the types
 /// `struct item { int8 a, b; }`, `struct table { item head; item rows[4]; }`, `fetch_t`, a
-/// function type, `struct ops { fetch_t *fetch; }`, `struct flags { uint1 low:3, high:5; }` and
+/// function type, `struct ops { fetch_t *fetch, *store; }`, `struct flags { uint1 low:3, high:5; }` and
 /// `struct packet { packet *next; int8 length; flags bits; }`.
 fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> String {
     use recore_decomp::types::{Base, Field, Named, Prototype, Type, Types, Writer};
@@ -709,8 +709,8 @@ fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> 
     let fetch = types.named(Named::Typedef, "fetch_t", 0).0;
     types.set_target(fetch, function);
     let fetch = types.add(Type::Pointer(fetch));
-    let ops = types.named(Named::Struct, "ops", 8).0;
-    types.set_fields(ops, vec![field("fetch", 0, fetch)]);
+    let ops = types.named(Named::Struct, "ops", 16).0;
+    types.set_fields(ops, vec![field("fetch", 0, fetch), field("store", 8, fetch)]);
     let bits = |name: &str, low, width| Field { name: name.into(), offset: 0, kind: byte, bits: Some((low, width)) };
     let flags = types.named(Named::Struct, "flags", 1).0;
     types.set_fields(flags, vec![bits("low", 0, 3), bits("high", 3, 5)]);
