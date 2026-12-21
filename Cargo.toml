@@ -19,6 +19,12 @@ lto = "off"
 codegen-units = 16
 overflow-checks = true
 
+# Its decoder takes an instruction's length from the low halves of two pointers, which wraps, to
+# the right length, for one mapped across a multiple of 4 GiB. Checked, that panicked in any run
+# whose large binary the system placed over one.
+[profile.ci.package.iced-x86]
+overflow-checks = false
+
 # For `recore-bench profile`: full debug info, so that samples in inlined code name the right
 # caller, and frame pointers, so that every stack unwinds.
 [profile.profiling]
