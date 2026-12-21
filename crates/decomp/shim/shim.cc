@@ -3232,7 +3232,8 @@ static bool mentions_recovered(const RdSession *session, const Datatype *type) {
 }
 
 // The recovered structs that `fd`'s code reaches past the end of: through a field at or past
-// the end, or by stepping a pointer to one that is no element of an array. Each means that
+// the end, or by stepping a pointer to one that is no element of an array. A constant step out of
+// a struct is no longer among them, since the engine leaves that as bytes. Each means that
 // `gather` missed a value the engine typed. The `paramid` style stops before there are high
 // variables to type, so nothing wraps there.
 static set<string> wrapped(const RdSession *session, Funcdata *fd) {

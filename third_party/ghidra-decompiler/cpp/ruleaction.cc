@@ -6126,8 +6126,14 @@ bool AddTreeState::stepsToElement(void) const
 {
   const Varnode *outvn = baseOp->getOut();
   const Datatype *outType = outvn->getTypeDefFacing();
-  if (outType->getMetatype() != TYPE_PTR || ((const TypePointer *)outType)->getPtrTo() != baseType)
-    return false;
+  if (outType->getMetatype() != TYPE_PTR) return false;
+  const Datatype *element = ((const TypePointer *)outType)->getPtrTo();
+  if (element != baseType) {
+    // A pointer to a union can have been resolved to one to a member, and the result is to the union.
+    const Datatype *whole = ptr->getType();
+    if (whole->getMetatype() != TYPE_PTR || ((const TypePointer *)whole)->getPtrTo() != element) return false;
+    if (element->getAlignSize() != baseType->getAlignSize()) return false;
+  }
   list<PcodeOp *>::const_iterator iter;
   for(iter=outvn->beginDescend();iter!=outvn->endDescend();++iter) {
     const PcodeOp *op = *iter;

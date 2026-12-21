@@ -108,13 +108,14 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `TypeOpIntAdd::propagateAddIn2Out`, and `cpp/ruleaction.cc`, `AddTreeState::calcSubtype`: a
   constant added to a pointer to a struct or union that leads out of it stays arithmetic on
   bytes, and says nothing of the type of what is there. Upstream takes the struct for an element
-  of an array and prints `p[3].member`. A kernel has no such array: the pointer is to the first
+  of an array and prints `p[3].member`. In a kernel that is rarely one: the pointer is to the first
   member of a larger struct (a `sock` of a `tcp_sock`), or to a `list_head` inside one. An index
   known only at run time still steps over elements, and so does a constant within an array that
   the pointer's container is known to hold. So does a constant multiple of the struct's
   size whose result something else takes for a pointer to the same struct, such as the loop that
   comes back with it (`AddTreeState::stepsToElement`). The cost is that `p[1].member` of a real
-  array prints as bytes too, where the pointer is not to a declared one. The rule is the same for
+  array prints as bytes too, where the pointer is not to a declared one: `bpf_insn` in a kernel,
+  or the value stack of an interpreter. The rule is the same for
   every type, wherever it came from. Marked with `recore:` comments.
 
 - `cpp/type.hh` and `cpp/type.cc`, `TypeCode::isOffsetValid`: removed, so a PTRSUB off a pointer

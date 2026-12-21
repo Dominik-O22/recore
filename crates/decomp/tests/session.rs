@@ -692,8 +692,9 @@ fn a_store_into_a_struct_of_no_size_is_split_where_it_points() {
 
 /// The C of the arm64 function `words`, at 0x1000, once `declarations` are in. It has the types
 /// `struct item { int8 a, b; }`, `struct table { item head; item rows[4]; }`, `fetch_t`, a
-/// function type, `struct ops { fetch_t *fetch, *store; }`, `struct flags { uint1 low:3, high:5; }` and
-/// `struct packet { packet *next; int8 length; flags bits; }`.
+/// function type, `struct ops { fetch_t *fetch, *store; }`, `struct flags { uint1 low:3, high:5; }`,
+/// `struct packet { packet *next; int8 length; flags bits; }`, `union slot { item whole; ops other; }`
+/// and `struct frame { slot *base, *top; }`.
 fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> String {
     use recore_decomp::types::{Base, Field, Named, Prototype, Type, Types, Writer};
     let mut types = Types::new(8);
@@ -717,8 +718,13 @@ fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> 
     let packet = types.named(Named::Struct, "packet", 24).0;
     let next = types.add(Type::Pointer(packet));
     types.set_fields(packet, vec![field("next", 0, next), field("length", 8, number), field("bits", 16, flags)]);
+    let slot = types.named(Named::Union, "slot", 16).0;
+    types.set_fields(slot, vec![field("whole", 0, item), field("other", 0, ops)]);
+    let base = types.add(Type::Pointer(slot));
+    let frame = types.named(Named::Struct, "frame", 16).0;
+    types.set_fields(frame, vec![field("base", 0, base), field("top", 8, base)]);
     let mut writer = Writer::new(&types);
-    for id in [table, ops, packet] {
+    for id in [table, ops, packet, frame] {
         writer.named(id);
     }
     let mut code = vec![0u8; 0x300];
@@ -774,6 +780,21 @@ fn a_loop_over_structs_steps_by_one() {
     ];
     let c_text = stepping(&words, &[], &["extern int8 f(item *items, item *end);"]);
     assert!(c_text.contains("->b;") && c_text.contains("items = items + 1;"), "{c_text}");
+}
+
+/// The engine takes a pointer to a union for one to the member that is read through it, here
+/// `whole`. The step is over the union all the same.
+#[test]
+fn a_step_over_a_union_keeps_its_index() {
+    #[rustfmt::skip]
+    let words = [
+        0xa9bf_7bfd, 0xf940_0008, // stp x29, x30, [sp, #-16]!; ldr x8, [x0]
+        0xf940_0101, 0x9100_4100, // ldr x1, [x8]; add x0, x8, #16
+        0x9400_003c,              // bl 0x1100
+        0xa8c1_7bfd, 0xd65f_03c0, // ldp x29, x30, [sp], #16; ret
+    ];
+    let c_text = stepping(&words, &[(0x1100, "use")], &["extern int8 f(frame *owner);", "extern int8 use(slot *at, int8 first);"]);
+    assert!(c_text.contains("use(owner->base + 1,(owner->base->whole).a)"), "{c_text}");
 }
 
 /// The engine folds the read of a bitfield, and the way to it, into the field's name. Where the
