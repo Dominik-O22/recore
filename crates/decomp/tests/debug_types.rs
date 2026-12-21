@@ -152,14 +152,16 @@ fn a_register_holds_every_variable_that_points_to_a_struct_from_it() {
         Type::Composite { name, .. } => name.as_str(),
         _ => panic!("not a struct"),
     };
-    let at = |offset: u64| -> Vec<(u16, &str, &str)> {
-        let mut found: Vec<_> = holding.held.iter().filter(|held| held.code.contains(&(start + offset))).map(|held| (held.register, held.name.as_str(), struct_name(held.to))).collect();
+    let at = |offset: u64| -> Vec<(u16, i64, &str, &str)> {
+        let mut found: Vec<_> = holding.held.iter().filter(|held| held.code.contains(&(start + offset))).map(|held| (held.register, held.offset, held.name.as_str(), struct_name(held.to))).collect();
         found.sort();
         found
     };
     // Entered, the pointer to the member is all there is.
-    assert_eq!(at(0), [(0, "at", "entry")]);
+    assert_eq!(at(0), [(0, 0, "at", "entry")]);
     // Neither a pointer to a number nor what a register held on entry is among them.
-    assert_eq!(at(0x18), [(19, "at", "entry"), (19, "from", "owner"), (19, "owner", "owner")]);
+    assert_eq!(at(0x18), [(19, 0, "at", "entry"), (19, 0, "from", "owner"), (19, 0, "owner", "owner")]);
     assert_eq!(at(0x2c), []);
+    // `node` is in no register itself: `link`, its member, is 8 bytes past it.
+    assert_eq!(at(0x34), [(0, -8, "node", "node"), (0, 0, "link", "entry")]);
 }

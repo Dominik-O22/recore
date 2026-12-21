@@ -1,8 +1,8 @@
 //! Scores the struct members the C of a corpus run names against DWARF.
 //!
 //! The truth is what the variables in registers point to. At a load or store of
-//! `[xn, #k]`, each variable whose location there is `xn` and whose type is a pointer to a
-//! struct `S` says that the bytes are at `S + k`: a candidate. Several can hold at once, as for a
+//! `[xn, #k]`, each variable whose location there is `xn + c` and whose type is a pointer to a
+//! struct `S` says that the bytes are at `S + k - c`: a candidate. Several can hold at once, as for a
 //! `list_head *` and the container the compiler keeps in the same register. The C is held to
 //! any of them, by the struct and the offset and never by a member's name, so a union's members
 //! are one to it.
@@ -101,6 +101,11 @@ struct Level<'a> {
     element: bool,
 }
 
+/// Where in the struct `within` the bytes the C names can begin and end.
+fn covers(access: &Access, within: &Within) -> std::ops::Range<i64> {
+    within.offset..within.offset + within.width.max(i64::from(access.size)).max(1)
+}
+
 /// The structs the debug information describes, by the names the source gives them.
 struct Source<'a> {
     types: &'a Types,
@@ -164,6 +169,13 @@ impl<'a> Source<'a> {
         }
     }
 
+    /// Whether the outermost struct the C names holds the place in one of `candidates`.
+    fn inside(&self, access: &Access, candidates: &[&[Level]]) -> bool {
+        let Some((outer, place)) = access.structs.iter().find_map(|within| Some((self.plain(&within.name)?, within))) else { return false };
+        let stepped = access.stepped && std::ptr::eq(place, &access.structs[0]);
+        candidates.iter().any(|levels| levels.iter().any(|level| level.name == outer && covers(access, place).contains(&level.offset) && (level.element || !stepped)))
+    }
+
     /// What `access` says of a place that is in the levels of each of `candidates`.
     ///
     /// The outermost struct the C names has to hold the place in some candidate, or a
@@ -175,18 +187,16 @@ impl<'a> Source<'a> {
     /// member of something else.
     fn judge(&self, access: &Access, candidates: &[&[Level]]) -> Class {
         let named: Vec<(&str, &Within)> = access.structs.iter().filter_map(|within| Some((self.plain(&within.name)?, within))).collect();
-        let Some(&(outer, place)) = named.first() else { return Class::Arithmetic };
-        // The bytes the C names begin at one of these and are `access.size`.
-        let covers = |within: &Within| within.offset..within.offset + within.width.max(i64::from(access.size)).max(1);
-        let stepped = access.stepped && std::ptr::eq(place, &access.structs[0]);
-        let inside = |levels: &[Level]| levels.iter().any(|level| level.name == outer && covers(place).contains(&level.offset) && (level.element || !stepped));
+        if named.is_empty() {
+            return Class::Arithmetic;
+        }
         let around = |levels: &[Level]| {
             named.iter().any(|(name, within)| {
-                (*name == levels[0].name && covers(within).contains(&levels[0].offset))
-                    || self.named.get(name).into_iter().flatten().any(|&id| covers(within).filter_map(|offset| u64::try_from(offset).ok()).any(|offset| self.levels(id, offset).iter().any(|level| level.name == levels[0].name && level.offset == levels[0].offset)))
+                (*name == levels[0].name && covers(access, within).contains(&levels[0].offset))
+                    || self.named.get(name).into_iter().flatten().any(|&id| covers(access, within).filter_map(|offset| u64::try_from(offset).ok()).any(|offset| self.levels(id, offset).iter().any(|level| level.name == levels[0].name && level.offset == levels[0].offset)))
             })
         };
-        match candidates.iter().any(|levels| inside(levels) || around(levels)) {
+        match self.inside(access, candidates) || candidates.iter().any(|levels| around(levels)) {
             true if access.member.starts_with("field_0x") => Class::Nameless,
             true => Class::Right,
             false => Class::Wrong,
@@ -249,7 +259,7 @@ fn truth<'a>(holding: &'a Holding, source: &Source<'a>) -> Truth<'a> {
             for (part, &reach) in reached.iter().enumerate() {
                 let mut candidates = Vec::new();
                 for held in active.iter().filter(|held| held.register == reach.base) {
-                    let Some(offset) = u64::try_from(reach.offset).ok().filter(|&offset| offset < holding.types.size(held.to)) else { continue };
+                    let Some(offset) = u64::try_from(reach.offset - held.offset).ok().filter(|&offset| offset < holding.types.size(held.to)) else { continue };
                     let place = *known.entry((held.to, offset)).or_insert_with(|| {
                         truth.places.push((held.to, offset, source.levels(held.to, offset)));
                         truth.places.len() - 1
@@ -267,13 +277,19 @@ fn truth<'a>(holding: &'a Holding, source: &Source<'a>) -> Truth<'a> {
     truth
 }
 
-/// The accesses of a run by the instruction they come from. Code two functions share counts as
-/// the first one shows it.
+/// The accesses of a run by the instruction they come from. Code several functions show, as one
+/// that jumps into another does, counts as the nearest function at or before it shows it, whose
+/// own it most likely is.
 fn by_instruction(report: &BinaryReport) -> HashMap<u64, Vec<&Access>> {
     let mut found: HashMap<u64, (u64, Vec<&Access>)> = HashMap::new();
     for function in &report.functions {
         for access in &function.members {
             let (owner, accesses) = found.entry(access.at).or_insert((function.addr, Vec::new()));
+            // The functions are in order, so this one is nearer.
+            if *owner < function.addr && function.addr <= access.at {
+                *owner = function.addr;
+                accesses.clear();
+            }
             if *owner == function.addr {
                 accesses.push(access);
             }
@@ -321,6 +337,9 @@ struct Tally {
     known: usize,
     /// By class, of those with a candidate.
     classes: [usize; 5],
+    /// Of the right ones, those whose outermost struct is in no candidate: the C goes through a
+    /// container of the candidate that nothing confirms.
+    unconfirmed: usize,
     /// Of the wrong ones, those an index steps to, and those that name another container of a
     /// struct the candidate has there too.
     stepped: usize,
@@ -350,7 +369,7 @@ impl Scored {
 }
 
 fn read(report: &Path) -> Result<BinaryReport> {
-    let report: BinaryReport = serde_json::from_slice(&std::fs::read(report)?).with_context(|| format!("parsing {report:?}"))?;
+    let report: BinaryReport = serde_json::from_slice(&std::fs::read(report).with_context(|| format!("reading {report:?}"))?).with_context(|| format!("parsing {report:?}"))?;
     anyhow::ensure!(report.functions.iter().any(|function| !function.members.is_empty()), "{}: the run has no members: make it with `corpus --members`", report.name);
     Ok(report)
 }
@@ -431,6 +450,10 @@ pub fn score(out_dir: &Path, debug_dir: &Path, base: Option<&Path>, list: &List)
                 tally.stepped += usize::from(access.stepped);
                 tally.shared += usize::from(!access.stepped && access.structs.iter().any(shared));
             }
+            if class == Class::Right && let Some(access) = access {
+                let candidates: Vec<&[Level]> = known.candidates.iter().map(|&place| truth.places[place].2.as_slice()).collect();
+                tally.unconfirmed += usize::from(!source.inside(access, &candidates));
+            }
             tally.failed += usize::from(class == Class::Unseen && status(&scored.report, known) != Some(Status::Ok));
             if class == list.class {
                 listed.push((scored, truth, known, access));
@@ -441,6 +464,7 @@ pub fn score(out_dir: &Path, debug_dir: &Path, base: Option<&Path>, list: &List)
     for (class, name) in CLASSES {
         let count = tally.classes[class as usize];
         let more = match class {
+            Class::Right => format!(", {} of them through a container the debug information does not give", tally.unconfirmed),
             Class::Wrong => format!(", {} of them by an index off the struct, {} by another container of the same inner struct", tally.stepped, tally.shared),
             Class::Unseen => format!(", {} of them in functions without a result", tally.failed),
             _ => String::new(),
@@ -465,9 +489,6 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
     let (mut left_out, mut failed) = (0, [0; 2]);
     for scored in head {
         let base = base_dir.join(format!("{}.json", scored.report.name));
-        if !base.exists() {
-            continue;
-        }
         let base = read(&base)?;
         let (source, truth) = scored.truth();
         let runs = [&base, &scored.report];
@@ -516,6 +537,7 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use recore_decomp::isolate::FunctionRecord;
     use recore_decomp::types::{Base, Field, Named};
 
     /// The kernel's shapes in small: `list_head { next, prev }`, `inode { mode; list_head io;
@@ -635,6 +657,16 @@ mod tests {
         assert_eq!(reached(0xf860_6820), []); // ldr x0, [x1, x0]
         assert_eq!(reached(0xf980_0020), []); // prfm pldl1keep, [x1]
         assert_eq!(reached(0xf820_0020), []); // ldadd x0, x0, [x1]
+    }
+
+    #[test]
+    fn code_two_functions_show_counts_as_the_nearer_one_before_it_shows_it() {
+        let function = |addr, member| FunctionRecord { members: vec![access(member, &[("inode", 0)])], ..FunctionRecord::failed(addr, Status::Ok, String::new(), 0.0) };
+        let report = |functions| BinaryReport { name: String::new(), fragments_skipped: 0, functions };
+        let member = |report: &BinaryReport| by_instruction(report)[&0x1000].iter().map(|access| access.member.clone()).collect::<Vec<_>>();
+        // A cold part that jumps back into its function, the function, and one behind both.
+        assert_eq!(member(&report(vec![function(0x800, "cold"), function(0xf00, "own"), function(0x2000, "after")])), ["own"]);
+        assert_eq!(member(&report(vec![function(0x2000, "after"), function(0x3000, "later")])), ["after"]);
     }
 
     #[test]

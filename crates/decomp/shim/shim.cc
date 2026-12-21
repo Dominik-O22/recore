@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "expression.hh"
 #include "funcdata.hh"
 #include "grammar.hh"
 #include "sleigh_arch.hh"
@@ -1426,10 +1427,38 @@ struct Naming {
   bool stepped = false;    // the outermost struct is one an index steps to from a pointer
 };
 
+// The bitfield the C prints for `op`, a load or store, as PrintC::opZpullOp and
+// PrintC::emitBitFieldStore pick it. A load that only keeps a store's other bits goes by the
+// store's. False where there is none.
+static bool bitfield(const PcodeOp *op, BitFieldExpression &out) {
+  if (op->code() == CPUI_STORE) {
+    out = InsertStoreExpression(op);
+    return out.isValid();
+  }
+  const Varnode *loaded = op->getOut();
+  for (auto reader = loaded->beginDescend(); reader != loaded->endDescend(); ++reader) {
+    if ((*reader)->code() == CPUI_ZPULL || (*reader)->code() == CPUI_SPULL) {
+      out = PullExpression(*reader);
+      if (out.isValid()) return true;
+    } else if ((*reader)->code() == CPUI_INSERT && (*reader)->getIn(0) == loaded) {
+      const PcodeOp *store = (*reader)->getOut()->loneDescend();
+      if (store != nullptr && store->code() == CPUI_STORE && bitfield(store, out)) return true;
+    }
+  }
+  return false;
+}
+
 static Naming naming(const Funcdata *fd, const PcodeOp *op) {
   Naming out;
   int8 past = 0, slack = 0; // from where the pointer at hand points to the bytes reached
   bool open = false;        // an index known only at run time is part of `past`
+  BitFieldExpression bits;
+  bool in_bits = bitfield(op, bits);
+  // At the start of its struct a bitfield takes no step from the pointer.
+  if (in_bits && bits.byteRangeOffset == 0) {
+    out.member = bits.bitfield->name;
+    out.structs.push_back({struct_name(bits.theStruct), -bits.offsetToBitStruct, 0});
+  }
   for (const Varnode *vn = op->getIn(1); vn->isImplied() && vn->isWritten();) {
     const PcodeOp *def = vn->getDef();
     const Varnode *from = def->getIn(0);
@@ -1482,7 +1511,9 @@ static Naming naming(const Funcdata *fd, const PcodeOp *op) {
         if (into + past < 0 || into + past + max<int8>(slack, 1) > size) break;
         if (out.structs.empty()) {
           ostringstream name;
-          if (field != nullptr) name << field->name; else name << "field_0x" << hex << at;
+          if (field != nullptr) name << field->name;
+          else if (in_bits) name << bits.bitfield->name;
+          else name << "field_0x" << hex << at;
           out.member = name.str();
         }
         out.structs.push_back({struct_name(whole), at + past, slack});

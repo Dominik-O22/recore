@@ -12,12 +12,15 @@ use recore::image::Machine;
 use super::{Slice, with_reader};
 use crate::types::{Type, TypeId, Types};
 
-/// Code in which a register holds a variable or parameter that points to a struct or union.
+/// Code in which a register gives a variable or parameter that points to a struct or union.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Held {
     pub code: Range<u64>,
     /// The register's DWARF number.
     pub register: u16,
+    /// What to add to the register to get the variable: 0 where it holds the variable itself, -8
+    /// where it holds the address of a member 8 bytes in.
+    pub offset: i64,
     /// The struct or union, a [`Type::Composite`].
     pub to: TypeId,
     /// The variable's name.
@@ -40,8 +43,8 @@ pub struct Holding {
     pub symbols: std::collections::BTreeMap<u64, String>,
 }
 
-/// Code in which a variable is in the register of this DWARF number.
-type InRegister = (Range<u64>, u16);
+/// Code in which a variable is the register of this DWARF number plus an offset.
+type InRegister = (Range<u64>, u16, i64);
 
 /// What one unit says before its types are read: the variables that are in a register somewhere,
 /// each with the code and the register, and the code of its functions.
@@ -104,14 +107,14 @@ impl Places {
             }
             let scope = &open.last().expect("checked above").1;
             let places = match value(gimli::DW_AT_location) {
-                Some(gimli::AttributeValue::Exprloc(location)) => register(location, unit.encoding()).map(|register| scope.iter().map(|code| (code.clone(), register)).collect()).unwrap_or_default(),
+                Some(gimli::AttributeValue::Exprloc(location)) => register(location, unit.encoding()).map(|(register, offset)| scope.iter().map(|code| (code.clone(), register, offset)).collect()).unwrap_or_default(),
                 Some(list) => {
                     let mut places = Vec::new();
                     if let Some(mut list) = dwarf.attr_locations(unit, list)? {
                         while let Some(entry) = list.next()? {
-                            let Some(register) = register(entry.data, unit.encoding()) else { continue };
-                            let within = scope.iter().map(|code| (code.start.max(entry.range.begin)..code.end.min(entry.range.end), register));
-                            places.extend(within.filter(|(code, _)| !code.is_empty()));
+                            let Some((register, offset)) = register(entry.data, unit.encoding()) else { continue };
+                            let within = scope.iter().map(|code| (code.start.max(entry.range.begin)..code.end.min(entry.range.end), register, offset));
+                            places.extend(within.filter(|(code, ..)| !code.is_empty()));
                         }
                     }
                     places
@@ -126,12 +129,14 @@ impl Places {
     }
 }
 
-/// The register a location says a variable is in, whole and as itself: `DW_OP_regN` and nothing
-/// else, so neither a value computed from a register nor one the register held on entry.
-fn register(location: gimli::Expression<Slice>, encoding: gimli::Encoding) -> Option<u16> {
+/// The register a location says a variable is in, and what to add to it: `DW_OP_regN`, or
+/// `DW_OP_bregN` with an offset as the value. Not what a register held on entry, nor a variable
+/// in the memory a register points to.
+fn register(location: gimli::Expression<Slice>, encoding: gimli::Encoding) -> Option<(u16, i64)> {
     let mut operations = location.operations(encoding);
-    match (operations.next(), operations.next()) {
-        (Ok(Some(gimli::Operation::Register { register })), Ok(None)) => Some(register.0),
+    match (operations.next(), operations.next(), operations.next()) {
+        (Ok(Some(gimli::Operation::Register { register })), Ok(None), _) => Some((register.0, 0)),
+        (Ok(Some(gimli::Operation::RegisterOffset { register, offset, .. })), Ok(Some(gimli::Operation::StackValue)), Ok(None)) => Some((register.0, offset)),
         _ => None,
     }
 }
@@ -167,7 +172,7 @@ pub fn held(path: &Path, machine: Machine) -> Result<Holding> {
         for (kind, die, places) in found {
             let Some(to) = pointee(&reader.types, kind) else { continue };
             let name = reader.qualified(die);
-            held.extend(places.into_iter().map(|(code, register)| Held { code, register, to, name: name.clone() }));
+            held.extend(places.into_iter().map(|(code, register, offset)| Held { code, register, offset, to, name: name.clone() }));
         }
         held.sort_by_key(|held| (held.code.start, held.code.end, held.register));
         functions.sort_by_key(|code| (code.start, code.end));

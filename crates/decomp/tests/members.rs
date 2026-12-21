@@ -5,7 +5,8 @@ use recore_decomp::types::{Base, Field, Named, Type, Types, Writer};
 use recore_decomp::{Section, Session, Target, vendored_spec_dir};
 
 /// `struct list_head { list_head *next, *prev; }`, `struct path { uint8 mnt, dentry; }` and
-/// `struct file { uint8 mode; path f_path; list_head list; }`.
+/// `struct file { uint8 mode; path f_path; list_head list; }`, and `struct flags { uint4 low:3,
+/// high:5; uint4 count; uint4 late:3; }`.
 fn session(words: &[u32], prototype: &str) -> Vec<Access> {
     let mut types = Types::new(8);
     let number = types.add(Type::Base { base: Base::Uint, size: 8 });
@@ -17,8 +18,13 @@ fn session(words: &[u32], prototype: &str) -> Vec<Access> {
     types.set_fields(path, vec![field("mnt", 0, number), field("dentry", 8, number)]);
     let file = types.named(Named::Struct, "file", 0x28).0;
     types.set_fields(file, vec![field("mode", 0, number), field("f_path", 8, path), field("list", 0x18, list)]);
+    let word = types.add(Type::Base { base: Base::Uint, size: 4 });
+    let flags = types.named(Named::Struct, "flags", 12).0;
+    let bits = |name: &str, offset, low, width| Field { name: name.into(), offset, kind: word, bits: Some((low, width)) };
+    types.set_fields(flags, vec![bits("low", 0, 0, 3), bits("high", 0, 3, 5), field("count", 4, word), bits("late", 8, 0, 3)]);
     let mut writer = Writer::new(&types);
     writer.named(file);
+    writer.named(flags);
 
     let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::Aarch64, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
@@ -70,4 +76,35 @@ fn an_offset_from_a_number_names_nothing() {
         0xd65f_03c0, // ret
     ];
     assert_eq!(session(&words, "extern uint8 f(uint8 owner);").iter().map(spelled).collect::<Vec<_>>(), ["0x1000 : "]);
+}
+
+#[test]
+fn a_bitfield_goes_by_the_name_the_c_prints() {
+    let words = [
+        0xb940_0808, // ldr w8, [x0, #0x8]
+        0x1200_0908, // and w8, w8, #0x7
+        0xb940_0009, // ldr w9, [x0]
+        0x5303_1d29, // ubfx w9, w9, #3, #5
+        0xb940_1c2a, // ldr w10, [x1, #0x1c]
+        0x0b09_0100, // add w0, w8, w9
+        0x0b0a_0000, // add w0, w0, w10
+        0xd65f_03c0, // ret
+    ];
+    let accesses = session(&words, "extern uint4 f(flags *owner, flags *other);");
+    assert_eq!(accesses.iter().map(spelled).collect::<Vec<_>>(), ["0x1000 late: flags+8", "0x1008 high: flags+0", "0x1010 index count: flags+4"]);
+}
+
+#[test]
+fn a_store_to_a_bitfield_and_the_load_of_its_other_bits_go_by_its_name() {
+    let words = [
+        0xb940_0808, // ldr w8, [x0, #0x8]
+        0x3300_0828, // bfxil w8, w1, #0, #3
+        0xb900_0808, // str w8, [x0, #0x8]
+        0xd65f_03c0, // ret
+    ];
+    let accesses = session(&words, "extern void f(flags *owner, uint4 value);");
+    assert!(accesses.iter().any(|access| access.store));
+    for access in &accesses {
+        assert!(spelled(access).ends_with(" late: flags+8"), "{access:?}");
+    }
 }
