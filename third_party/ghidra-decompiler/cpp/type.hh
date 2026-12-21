@@ -464,6 +464,7 @@ public:
   virtual void encode(Encoder &encoder) const;
   virtual TypePointer *downChain(int8 &off,TypePointer *&par,int8 &parOff,bool allowArrayWrap,TypeFactory &typegrp);
   virtual bool isPtrsubMatching(int8 off,int8 extra,int8 multiplier) const;
+  virtual bool isLeftBy(int8 off) const;	///< Does a constant offset lead out of the struct \b this points to
   virtual Datatype *resolveInFlow(PcodeOp *op,int4 slot);
   virtual Datatype* findResolve(const PcodeOp *op,int4 slot);
   virtual int4 findCompatibleResolve(Datatype *ct) const;	///< Find a resolution compatible with the given data-type
@@ -745,6 +746,7 @@ public:
   virtual void encode(Encoder &encoder) const;
   virtual TypePointer *downChain(int8 &off,TypePointer *&par,int8 &parOff,bool allowArrayWrap,TypeFactory &typegrp);
   virtual bool isPtrsubMatching(int8 off,int8 extra,int8 multiplier) const;
+  virtual bool isLeftBy(int8 off) const;
   virtual Datatype *getStripped(void) const { return stripped; }	///< Get the plain form of the pointer
   static Datatype *getPtrToFromParent(Datatype *base,int4 off,TypeFactory &typegrp);
 };
@@ -776,7 +778,8 @@ public:
   virtual int4 compareDependency(const Datatype &op) const;
   virtual Datatype *clone(void) const { return new TypeCode(*this); }
   virtual void encode(Encoder &encoder) const;
-  virtual bool isOffsetValid(int8 off,int8 extra,int8 multiplier) const;
+  // recore: no isOffsetValid here, so a PTRSUB off a function pointer is undone. A function has no
+  // members, and PrintC::opPtrsub throws on one.
 };
 
 /// \brief Special Datatype object used to describe pointers that index into the symbol table

@@ -1223,6 +1223,19 @@ bool TypePointer::isPtrsubMatching(int8 off,int8 extra,int8 multiplier) const
   return ptrto->isOffsetValid(off, extra, multiplier);
 }
 
+/// recore: A constant step out of a struct reaches what the struct is a member of, as a downcast and
+/// `container_of` do, far more often than another element of an array of it.
+/// \param off is the offset in bytes
+/// \return \b true if \b this points to a struct or union of known size that does not have the offset
+bool TypePointer::isLeftBy(int8 off) const
+
+{
+  type_metatype meta = ptrto->getMetatype();
+  if (meta != TYPE_STRUCT && meta != TYPE_UNION) return false;
+  if (ptrto->isVariableLength() || ptrto->getAlignSize() == 0) return false;
+  return off < 0 || off >= ptrto->getAlignSize();
+}
+
 Datatype *TypePointer::resolveInFlow(PcodeOp *op,int4 slot)
 
 {
@@ -3109,6 +3122,21 @@ bool TypePointerRel::isPtrsubMatching(int8 off,int8 extra,int8 multiplier) const
   return (iOff >= 0 && iOff <= parent->getSize());
 }
 
+/// recore: The container can hold an array of what \b this points to. A step that stays in it is one
+/// to another element.
+bool TypePointerRel::isLeftBy(int8 off) const
+
+{
+  if (!TypePointer::isLeftBy(off)) return false;
+  int8 cur = offset;
+  for(Datatype *dt=parent;dt != (Datatype *)0;dt=dt->getSubType(cur,&cur)) {
+    if (dt->getMetatype() == TYPE_ARRAY && ((TypeArray *)dt)->getBase() == ptrto)
+      return cur + off < 0 || cur + off >= dt->getSize();
+    if (cur < 0 || cur >= dt->getSize()) break;
+  }
+  return true;
+}
+
 /// \brief Given a containing data-type and offset, find the "pointed to" data-type suitable for a TypePointerRel
 ///
 /// The biggest contained data-type that starts at the exact offset is returned. If the offset is negative
@@ -3324,12 +3352,6 @@ void TypeCode::encode(Encoder &encoder) const
   if (proto != (FuncProto *)0)
     proto->encode(encoder);
   encoder.closeElement(ELEM_TYPE);
-}
-
-bool TypeCode::isOffsetValid(int8 off,int8 extra,int8 multiplier) const
-
-{
-  return (extra >= 0);		// Valid for any non-negative offset
 }
 
 /// \param decoder is the stream decoder

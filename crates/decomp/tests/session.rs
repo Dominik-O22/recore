@@ -689,3 +689,122 @@ fn a_store_into_a_struct_of_no_size_is_split_where_it_points() {
     let c_text = session.decompile(0x1000).unwrap().c_text;
     assert!(c_text.contains("+ 0x10))[0] = 0;") && c_text.contains("+ 0x10))[1] = 2;"), "{c_text}");
 }
+
+/// The C of the arm64 function `words`, at 0x1000, once `declarations` are in. It has the types
+/// `struct item { int8 a, b; }`, `struct table { item head; item rows[4]; }`, `fetch_t`, a
+/// function type, `struct ops { fetch_t *fetch; }`, `struct flags { uint1 low:3, high:5; }` and
+/// `struct packet { packet *next; int8 length; flags bits; }`.
+fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> String {
+    use recore_decomp::types::{Base, Field, Named, Prototype, Type, Types, Writer};
+    let mut types = Types::new(8);
+    let number = types.add(Type::Base { base: Base::Int, size: 8 });
+    let byte = types.add(Type::Base { base: Base::Uint, size: 1 });
+    let field = |name: &str, offset, kind| Field { name: name.into(), offset, kind, bits: None };
+    let item = types.named(Named::Struct, "item", 16).0;
+    types.set_fields(item, vec![field("a", 0, number), field("b", 8, number)]);
+    let rows = types.add(Type::Array { element: item, count: 4 });
+    let table = types.named(Named::Struct, "table", 80).0;
+    types.set_fields(table, vec![field("head", 0, item), field("rows", 16, rows)]);
+    let function = types.add(Type::Function(Prototype { returns: number, params: vec![("a".into(), number)], variadic: false, convention: None }));
+    let fetch = types.named(Named::Typedef, "fetch_t", 0).0;
+    types.set_target(fetch, function);
+    let fetch = types.add(Type::Pointer(fetch));
+    let ops = types.named(Named::Struct, "ops", 8).0;
+    types.set_fields(ops, vec![field("fetch", 0, fetch)]);
+    let bits = |name: &str, low, width| Field { name: name.into(), offset: 0, kind: byte, bits: Some((low, width)) };
+    let flags = types.named(Named::Struct, "flags", 1).0;
+    types.set_fields(flags, vec![bits("low", 0, 3), bits("high", 3, 5)]);
+    let packet = types.named(Named::Struct, "packet", 24).0;
+    let next = types.add(Type::Pointer(packet));
+    types.set_fields(packet, vec![field("next", 0, next), field("length", 8, number), field("bits", 16, flags)]);
+    let mut writer = Writer::new(&types);
+    for id in [table, ops, packet] {
+        writer.named(id);
+    }
+    let mut code = vec![0u8; 0x300];
+    for (at, word) in words.iter().enumerate() {
+        code[at * 4..][..4].copy_from_slice(&word.to_le_bytes());
+    }
+    for (addr, _) in functions {
+        code[(addr - 0x1000) as usize..][..4].copy_from_slice(&0xd65f_03c0u32.to_le_bytes());
+    }
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::Aarch64, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
+    session.name_function(0x1000, "f").unwrap();
+    for (addr, name) in functions {
+        session.name_function(*addr, name).unwrap();
+    }
+    assert_eq!(session.add_types(&writer.take().unwrap()).unwrap(), Vec::<String>::new());
+    for declaration in declarations {
+        session.declare(declaration).unwrap();
+    }
+    session.decompile(0x1000).unwrap().c_text
+}
+
+/// A pointer to a struct is often to the first member of a larger one, and `p[6].a` would name a
+/// member that is not there.
+#[test]
+fn a_constant_step_out_of_a_struct_is_bytes_and_names_no_member() {
+    // ldr x0, [x0, #0x60]; ret: a member of what `first` is the start of
+    let c_text = stepping(&[0xf940_3000, 0xd65f_03c0], &[], &["extern int8 f(item *first);"]);
+    assert!(c_text.contains("*(int8 *)((int8)first + 0x60)"), "{c_text}");
+    // ldur x0, [x0, #-8]; ret: a member of what `inner` is in
+    let c_text = stepping(&[0xf85f_8000, 0xd65f_03c0], &[], &["extern int8 f(item *inner);"]);
+    assert!(c_text.contains("*(int8 *)((int8)inner + -8)"), "{c_text}");
+}
+
+#[test]
+fn an_array_of_structs_keeps_its_index() {
+    // ldr x0, [x0, #0x28]; ret: inside a member that is an array
+    let c_text = stepping(&[0xf940_1400, 0xd65f_03c0], &[], &["extern int8 f(table *owner);"]);
+    assert!(c_text.contains("owner->rows[1].b"), "{c_text}");
+    // add x8, x0, x1, lsl #4; ldr x0, [x8, #0x18]; ret: past an element known only at run time
+    let c_text = stepping(&[0x8b01_1008, 0xf940_0d00, 0xd65f_03c0], &[], &["extern int8 f(item *items, int8 at);"]);
+    assert!(c_text.contains("items[at + 1].b"), "{c_text}");
+}
+
+/// A loop that comes back with the pointer a whole struct further walks an array.
+#[test]
+fn a_loop_over_structs_steps_by_one() {
+    #[rustfmt::skip]
+    let words = [
+        0xaa00_03e8, 0xaa1f_03e0, // mov x8, x0; mov x0, xzr
+        0xf940_0509, 0x8b09_0000, // loop: ldr x9, [x8, #8]; add x0, x0, x9
+        0x9100_4108, 0xeb01_011f, // add x8, x8, #16; cmp x8, x1
+        0x54ff_ff81, 0xd65f_03c0, // b.ne loop; ret
+    ];
+    let c_text = stepping(&words, &[], &["extern int8 f(item *items, item *end);"]);
+    assert!(c_text.contains("->b;") && c_text.contains("items = items + 1;"), "{c_text}");
+}
+
+/// The engine folds the read of a bitfield, and the way to it, into the field's name. Where the
+/// bitfield is in a struct inside another, the way to the inner struct is printed, and without the
+/// cast from `void *` it needs the function failed.
+#[test]
+fn a_bitfield_of_an_inner_struct_is_read_through_a_cast() {
+    #[rustfmt::skip]
+    let words = [
+        0xa9bf_7bfd, 0xb500_0040, // stp x29, x30, [sp, #-16]!; cbnz x0, have
+        0x9400_003e,              // bl 0x1100
+        0x3940_4008, 0x5303_1d00, // have: ldrb w8, [x0, #0x10]; ubfx w0, w8, #3, #5
+        0xa8c1_7bfd, 0xd65f_03c0, // ldp x29, x30, [sp], #16; ret
+    ];
+    let c_text = stepping(&words, &[(0x1100, "get")], &["extern uint4 f(void *any);", "extern packet *get(void);"]);
+    assert!(c_text.contains(".high") && c_text.contains("(packet *)"), "{c_text}");
+}
+
+/// A stack slot that holds an `item *` and then what `use` takes for an `ops`: its type changes
+/// from a pointer to a struct to a pointer to a function while the engine works on it.
+#[test]
+fn a_member_of_what_turns_out_to_be_a_function_pointer_is_bytes() {
+    #[rustfmt::skip]
+    let words = [
+        0xd100_c3ff, 0xa902_4ffe, // sub sp, sp, #48; stp x30, x19, [sp, #32]
+        0x9100_23e0, 0x9400_003d, // add x0, sp, #8; bl 0x1100
+        0xf940_07e8, 0xf940_0513, // ldr x8, [sp, #8]; ldr x19, [x8, #8]
+        0x9100_23e0, 0x9400_0079, // add x0, sp, #8; bl 0x1200
+        0xaa13_03e0, 0xa942_4ffe, // mov x0, x19; ldp x30, x19, [sp, #32]
+        0x9100_c3ff, 0xd65f_03c0, // add sp, sp, #48; ret
+    ];
+    let c_text = stepping(&words, &[(0x1100, "get"), (0x1200, "use")], &["extern int8 f(void);", "extern void get(item **out);", "extern void use(ops *with);"]);
+    assert!(c_text.contains("+ 8)"), "{c_text}");
+}

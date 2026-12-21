@@ -104,6 +104,31 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   names a field of a struct an agent named while the session runs, without a new process.
   Marked with `recore:` comments.
 
+- `cpp/type.hh` and `cpp/type.cc`, `TypePointer::isLeftBy`, `cpp/typeop.cc`,
+  `TypeOpIntAdd::propagateAddIn2Out`, and `cpp/ruleaction.cc`, `AddTreeState::calcSubtype`: a
+  constant added to a pointer to a struct or union that leads out of it stays arithmetic on
+  bytes, and says nothing of the type of what is there. Upstream takes the struct for an element
+  of an array and prints `p[3].member`. A kernel has no such array: the pointer is to the first
+  member of a larger struct (a `sock` of a `tcp_sock`), or to a `list_head` inside one. An index
+  known only at run time still steps over elements, and so does a constant within an array that
+  the pointer's container is known to hold. So does a constant multiple of the struct's
+  size whose result something else takes for a pointer to the same struct, such as the loop that
+  comes back with it (`AddTreeState::stepsToElement`). The cost is that `p[1].member` of a real
+  array prints as bytes too, where the pointer is not to a declared one. The rule is the same for
+  every type, wherever it came from. Marked with `recore:` comments.
+
+- `cpp/type.hh` and `cpp/type.cc`, `TypeCode::isOffsetValid`: removed, so a PTRSUB off a pointer
+  to a function is undone, as one off a number is. A variable can be typed as a pointer to a
+  struct at first and as a pointer to a function later. Upstream then keeps the PTRSUB made for
+  the struct, and `PrintC::opPtrsub` throws `PTRSUB off of non structured pointer type`. Marked
+  with a `recore:` comment.
+
+- `cpp/bitfield.cc`, `foldPtrsub` of `BitFieldInsertTransform` and `BitFieldPullTransform`: the
+  PTRSUB that leads to a bitfield is marked as not printed only if the printer leaves it out.
+  Upstream also marks one that leads to an inner struct with the bitfield in it. The printer does
+  print that one, but it got no casts, so where its input's variable has another type, such as
+  `void *`, the printer throws. Marked with `recore:` comments.
+
 - `languages/cip-51.sla`: built from `slaspec/`, upstream's `cip-51.slaspec` and
   `8051_main.sinc` with six changes, each marked with a `recore:` comment. To rebuild, run
   `support/sleigh cip-51.slaspec cip-51.sla` of the distribution in a copy of `slaspec/`.
