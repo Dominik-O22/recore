@@ -143,3 +143,25 @@ fn a_complex_number_is_bytes_and_no_integer() {
     let Type::Function(prototype) = debug.get(twice.prototype) else { panic!("twice has no prototype") };
     assert_eq!(debug.get(prototype.params[0].1), &Type::Base { base: Base::Unknown, size: 8 });
 }
+
+#[test]
+fn a_register_holds_every_variable_that_points_to_a_struct_from_it() {
+    let holding = recore_decomp::dwarf::held(&fixture("held.o"), recore::image::Machine::Aarch64).unwrap();
+    let start = holding.functions[0].start;
+    let struct_name = |id| match holding.types.get(id) {
+        Type::Composite { name, .. } => name.as_str(),
+        _ => panic!("not a struct"),
+    };
+    let at = |offset: u64| -> Vec<(u16, i64, &str, &str)> {
+        let mut found: Vec<_> = holding.held.iter().filter(|held| held.code.contains(&(start + offset))).map(|held| (held.register, held.offset, held.name.as_str(), struct_name(held.to))).collect();
+        found.sort();
+        found
+    };
+    // Entered, the pointer to the member is all there is.
+    assert_eq!(at(0), [(0, 0, "at", "entry")]);
+    // Neither a pointer to a number nor what a register held on entry is among them.
+    assert_eq!(at(0x18), [(19, 0, "at", "entry"), (19, 0, "from", "owner"), (19, 0, "owner", "owner")]);
+    assert_eq!(at(0x2c), []);
+    // `node` is in no register itself: `link`, its member, is 8 bytes past it.
+    assert_eq!(at(0x34), [(0, -8, "node", "node"), (0, 0, "link", "entry")]);
+}

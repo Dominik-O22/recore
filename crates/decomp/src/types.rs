@@ -222,6 +222,18 @@ impl Types {
         &self.types[self.resolve(id) as usize]
     }
 
+    /// The entry `id` stands for behind any aliases and typedefs.
+    pub fn untypedef(&self, id: TypeId) -> TypeId {
+        let mut id = self.resolve(id);
+        for _ in 0..32 {
+            match &self.types[id as usize] {
+                Type::Typedef { target, .. } => id = self.resolve(*target),
+                _ => return id,
+            }
+        }
+        VOID
+    }
+
     /// The size of a type in bytes; 0 for `void`, a function, and a type only declared.
     pub fn size(&self, id: TypeId) -> u64 {
         self.size_within(id, 32)

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use recore::edits::Edits;
 use recore::structs::{Recovered, auto_function};
 
+use crate::members::Access;
 use crate::{Converged, Decompiled, Facts, Flow, Instruction, Local, Session, Shape, StructReport, Style};
 
 /// Where switch targets come from.
@@ -54,11 +55,13 @@ pub struct Options {
     /// call shows what it pushes but not which registers the callee reads. Elsewhere it costs
     /// time and recovers parameters worse.
     pub callees_first: bool,
+    /// Record what the C names at each load and store.
+    pub members: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { style: Style::Decompile, emit_c: true, jump_tables: JumpTables::Auto, memory_gb: 4, callees_first: true }
+        Options { style: Style::Decompile, emit_c: true, jump_tables: JumpTables::Auto, memory_gb: 4, callees_first: true, members: false }
     }
 }
 
@@ -98,6 +101,9 @@ pub struct FunctionRecord {
     /// The globals it reads or writes, by address, and what it takes each for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub globals: Vec<(u64, Shape)>,
+    /// What the C names at each load and store, where [`Options::members`] asked for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<Access>,
     pub c_len: usize,
     /// Decompiled after its worker lost a child to a timeout or a crash, which took the
     /// parameters kept so far with it. A run where nothing timed out knew more here, so a
@@ -109,7 +115,7 @@ pub struct FunctionRecord {
 impl FunctionRecord {
     /// A record for a function that produced no result.
     pub fn failed(addr: u64, status: Status, message: String, ms: f64) -> FunctionRecord {
-        FunctionRecord { addr, status, message: Some(message), ms, params: 0, storage: Vec::new(), shapes: Vec::new(), returns_value: false, return_shape: None, globals: Vec::new(), c_len: 0, after_failure: false }
+        FunctionRecord { addr, status, message: Some(message), ms, params: 0, storage: Vec::new(), shapes: Vec::new(), returns_value: false, return_shape: None, globals: Vec::new(), members: Vec::new(), c_len: 0, after_failure: false }
     }
 }
 
@@ -436,6 +442,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     }
 
     session.set_style(options.style)?;
+    session.keep_members(options.members);
     // An 8051 function hands the registers it was passed on to the functions it calls without
     // reading them. Decompiled with those unknown it seems to take fewer parameters than it
     // does, and a call to it then lists what it passes out of order. So there no function's
@@ -699,6 +706,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                     returns_value: function.returns_value,
                     return_shape: function.returns_value.then_some(function.return_shape),
                     globals: function.globals,
+                    members: function.members,
                     c_len: function.c_text.len(),
                     // The parent knows whether a child was lost before this one.
                     after_failure: false,

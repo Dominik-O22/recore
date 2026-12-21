@@ -313,7 +313,7 @@ fn tally(report: &BinaryReport, debug: &DebugInfo, typed: &Typed) -> Tally {
 }
 
 /// The reports of a corpus run in `out_dir`, sorted.
-fn reports(out_dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+pub fn reports(out_dir: &Path) -> Result<Vec<std::path::PathBuf>> {
     let mut reports: Vec<_> = std::fs::read_dir(out_dir)?
         .filter_map(|entry| Some(entry.ok()?.path()))
         .filter(|path| path.extension().is_some_and(|e| e == "json") && path.file_stem().is_some_and(|s| s != "summary"))
@@ -615,7 +615,7 @@ const FAILED: &str = MEASURES[2].0;
 
 /// The exit status of a comparison whose only failing is a total that got worse, which a
 /// `Worse:` line may accept. check.sh tells it from a failing no such line accepts.
-const LOSSES_ONLY: i32 = 3;
+pub const LOSSES_ONLY: i32 = 3;
 
 #[cfg(test)]
 mod tests {

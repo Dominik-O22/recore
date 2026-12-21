@@ -18,6 +18,7 @@ pub mod il2cpp;
 pub mod isolate;
 pub mod kcfi;
 mod mangled;
+pub mod members;
 pub mod pdb;
 pub mod prototypes;
 mod structs;
@@ -359,6 +360,8 @@ pub struct Decompiled {
     pub jump_tables: Vec<JumpTable>,
     /// The function's data flow, if [`Session::keep_flow`] asked for it.
     pub flow: Option<Flow>,
+    /// What the C names at each load and store, if [`Session::keep_members`] asked for it.
+    pub members: Vec<members::Access>,
     pub locals: Vec<Local>,
 }
 
@@ -794,6 +797,12 @@ impl Session {
         unsafe { ffi::rd_set_flow(self.raw.as_ptr(), keep.into()) }
     }
 
+    /// With `keep`, every later [`Session::decompile`] also says what the C names at each load
+    /// and store.
+    pub fn keep_members(&mut self, keep: bool) {
+        unsafe { ffi::rd_set_members(self.raw.as_ptr(), keep.into()) }
+    }
+
     /// Says that the function at `addr` takes a format and a variable number of arguments for
     /// it. A call that passes it a printf format is then given the arguments the format asks for.
     pub fn takes_variable_arguments(&mut self, addr: u64) {
@@ -1090,6 +1099,7 @@ impl Session {
             Ok(Decompiled {
                 locals,
                 flow: if flow.is_empty() { None } else { Some(Flow::parse(&flow)?) },
+                members: members::parse(&text(out.members))?,
                 c_text: text(out.c_text),
                 params,
                 return_type: text(out.return_type),

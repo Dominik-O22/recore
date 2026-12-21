@@ -54,6 +54,7 @@ pub struct RdDecompiled {
     pub return_size: u32,
     pub globals: *const RdGlobal,
     pub global_count: usize,
+    pub members: *const c_char,
 }
 
 /// One object of [`RdEvidence`]: the lowest and highest offset a member points to, and flags
@@ -215,6 +216,7 @@ unsafe extern "C" {
     pub fn rd_callers(session: *mut RdSession, function: u64, calls: *const u64, count: usize);
     pub fn rd_callers_read(session: *mut RdSession, function: u64) -> i32;
     pub fn rd_set_flow(session: *mut RdSession, on: i32);
+    pub fn rd_set_members(session: *mut RdSession, on: i32);
     pub fn rd_set_addresses(session: *mut RdSession, on: i32);
     pub fn rd_name_local(session: *mut RdSession, function: u64, place: *const c_char, name: *const c_char);
     pub fn rd_forget_local_names(session: *mut RdSession, function: u64);
