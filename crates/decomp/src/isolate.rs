@@ -293,6 +293,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     }
     let mut importer = importer;
     if let Some(importer) = &mut importer {
+        importer.check_against(&image, &analysis);
         let declared = declared_functions(&edits.declarations);
         let named: HashSet<u64> = facts.names.iter().map(|name| name.0).collect();
         // A function with no name goes by the one the engine gives it, `func_0x` and its address

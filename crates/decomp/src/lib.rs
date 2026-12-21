@@ -10,6 +10,7 @@
 //! refers to become symbols that later functions see.
 
 pub mod btf;
+mod compiled;
 pub mod dwarf;
 pub mod facts;
 mod ffi;

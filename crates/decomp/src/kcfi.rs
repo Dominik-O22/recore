@@ -65,6 +65,15 @@ pub fn hashes(image: &Image) -> Vec<(u64, u32)> {
     .collect()
 }
 
+/// Whether a hash marked in `image` stands before the function at `entry`, with only the `nop`s
+/// of ftrace between.
+pub fn is_hashed(image: &Image, entry: u64) -> bool {
+    let is_nop = |at: &u64| image.bytes_from(*at).is_some_and(|code| code.starts_with(&NOP));
+    let end = (1..).map_while(|back| entry.checked_sub(4 * back)).take_while(is_nop).last().unwrap_or(entry);
+    let after = image.marked_data.partition_point(|data| data.1 <= end);
+    after.checked_sub(1).is_some_and(|index| image.marked_data[index] == (end.saturating_sub(4), end))
+}
+
 /// The prototype the table gives `hash` in `spelling`, found by bisecting the text, so that a
 /// kernel pays for the hashes it has and not for an index of all of them.
 fn lookup(hash: u32, spelling: Spelling) -> Option<&'static str> {

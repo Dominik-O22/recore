@@ -1,0 +1,153 @@
+//! What arm64 code does with argument registers: which ones a function reads before it writes
+//! them, which it hands on untouched to the functions it calls, and which a caller sets for a
+//! call. A compiler that drops an argument of a function leaves no other mark of it.
+
+use rustc_hash::FxHashMap;
+
+use crate::arch::{Arch, Flow};
+use crate::arm64::{Arm64, Insn, State};
+use crate::image::Image;
+use crate::report::Analysis;
+
+/// Argument registers, `x0` in bit 0 to `x7` in bit 7.
+pub type Registers = u8;
+
+/// What a function does with what its argument registers hold when it is entered.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Arguments {
+    /// The registers whose value the function's own code reads.
+    pub read: Registers,
+    /// Those of them it reads all 64 bits of. The upper half of a 32-bit argument is anything.
+    pub wide: Registers,
+    /// Those of them it loads from or stores to.
+    pub address: Registers,
+    /// Whether it returns with what it came with in `x0`, so that a function that returns a value
+    /// returns its first argument.
+    pub returned: bool,
+    /// Each function it calls or jumps to while registers still hold what they came with, and
+    /// those registers.
+    pub passed: Vec<(u64, Registers)>,
+}
+
+/// The instruction at `addr`.
+fn instruction(image: &Image, addr: u64) -> Option<Insn> {
+    let word = image.bytes_from(addr)?.first_chunk::<4>()?;
+    Some(Insn { word: u32::from_le_bytes(*word), addr })
+}
+
+/// The [`Arguments`] of the function at `entry` whose code is `body`, followed along every path.
+pub fn arguments(image: &Image, analysis: &Analysis, entry: u64, body: &[(u64, u64)]) -> Arguments {
+    let mut found = Arguments::default();
+    // For each instruction, the registers that hold what they came with on some path to it.
+    let mut held_at: FxHashMap<u64, Registers> = FxHashMap::default();
+    let mut paths = vec![(entry, Registers::MAX)];
+    let inside = |addr: u64| body.iter().any(|&(start, end)| (start..end).contains(&addr));
+    while let Some((mut addr, mut held)) = paths.pop() {
+        while held != 0 {
+            let before = held_at.entry(addr).or_default();
+            if *before | held == *before {
+                break;
+            }
+            *before |= held;
+            let Some(insn) = instruction(image, addr) else { break };
+            let used = insn.registers();
+            found.read |= used.read as Registers & held;
+            found.wide |= used.wide as Registers & held;
+            found.address |= used.address as Registers & held;
+            let mut leave = |target: u64, paths: &mut Vec<(u64, Registers)>| if inside(target) { paths.push((target, held)) } else { found.passed.push((target, held)) };
+            match Arm64::flow(&insn, &State::default(), image) {
+                // A call may change every argument register.
+                Some(Flow::Call(target)) => {
+                    found.passed.push((target, held));
+                    break;
+                }
+                Some(Flow::Branch(target)) => leave(target, &mut paths),
+                Some(Flow::Jump(target)) => {
+                    leave(target, &mut paths);
+                    break;
+                }
+                Some(Flow::JumpIndirect(_)) => {
+                    if let Ok(table) = analysis.jump_tables.binary_search_by_key(&addr, |table| table.jump) {
+                        paths.extend(analysis.jump_tables[table].targets.iter().map(|&target| (target, held)));
+                    }
+                    break;
+                }
+                Some(Flow::Return) => {
+                    found.returned |= held & 1 == 1;
+                    break;
+                }
+                Some(Flow::CallIndirect(_) | Flow::Halt) => break,
+                None => {}
+            }
+            held &= !(used.written as Registers);
+            addr += 4;
+            if !inside(addr) {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The argument registers that the code leading straight to the call at `site` writes after any
+/// call before it.
+pub fn set_before(image: &Image, site: u64) -> Registers {
+    /// The most instructions looked at.
+    const REACH: u64 = 40;
+    let mut set = 0;
+    for back in 1..=REACH {
+        let Some(insn) = site.checked_sub(4 * back).and_then(|addr| instruction(image, addr)) else { break };
+        match Arm64::flow(&insn, &State::default(), image) {
+            None => set |= insn.registers().written as Registers,
+            Some(Flow::Branch(_)) => {}
+            Some(_) => break,
+        }
+    }
+    set
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::{Format, Machine, Section};
+
+    const BASE: u64 = 0x1000;
+
+    fn image(words: &[u32]) -> Image {
+        let data = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        Image::bare("a".into(), Format::Raw, Machine::Aarch64, BASE, vec![Section { name: ".text".into(), addr: BASE, data, file_offset: None, executable: true, writable: false }])
+    }
+
+    #[test]
+    fn an_argument_counts_as_read_only_while_its_register_holds_it() {
+        let image = image(&[
+            0xb400_0060, // cbz x0, +12
+            0x2a01_03e8, // mov w8, w1
+            0xaa1f_03e2, // mov x2, xzr
+            0xf900_0062, // str x2, [x3]
+            0xd53b_00e4, // mrs x4, dczid_el0
+            0x9400_0010, // bl +64
+            0xaa05_03e0, // mov x0, x5
+            0xd65f_03c0, // ret
+        ]);
+        let analysis = crate::analyze(&image);
+        let found = arguments(&image, &analysis, BASE, &[(BASE, BASE + 32)]);
+        // x2 is read on the path of the `cbz` taken alone, x4 is written by the `mrs`, and x5 is
+        // read only after a call.
+        assert_eq!((found.read, found.wide), (0b1111, 0b1101));
+        assert_eq!(found.passed.iter().fold(0, |held, passed| held | passed.1), 0b1110_1111);
+        assert!(found.passed.iter().all(|passed| passed.0 == BASE + 20 + 64));
+    }
+
+    #[test]
+    fn a_call_is_passed_what_is_written_after_the_call_before_it() {
+        let image = image(&[
+            0xaa1f_03e3, // mov x3, xzr
+            0x9400_0010, // bl
+            0xa940_0660, // ldp x0, x1, [x19]
+            0x5280_0022, // mov w2, #1
+            0x9400_0010, // bl
+        ]);
+        assert_eq!(set_before(&image, BASE + 16), 0b111);
+    }
+}

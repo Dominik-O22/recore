@@ -811,6 +811,7 @@ pub(crate) extern "C" fn wrapped_hook(ctx: *mut c_void, function: u64, name: *co
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::UNKNOWN;
 
     fn access(offset: i64, size: u32, ty: FieldType) -> Access {
         Access { offset, size, ty }
@@ -976,7 +977,7 @@ mod tests {
         list.points_to = vec![(8, 0)];
         let plan = registry.plan(&Evidence { function: 0x401000, pointer: 8, objects: vec![list] });
         let xml = registry.xml(8, &plan.structs);
-        let id = FIRST_ID + 1;
+        let id = FIRST_ID + u64::from(UNKNOWN) + 1;
         assert_eq!(
             xml,
             format!(
