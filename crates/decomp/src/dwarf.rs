@@ -10,6 +10,10 @@ use recore::image::Machine;
 
 use crate::types::{Base, Field, Global, Named, Prototype, Type, TypeId, Types, VOID};
 
+mod held;
+
+pub use held::{Held, Holding, held};
+
 /// What the debug info says about one function.
 #[derive(Debug, Clone)]
 pub struct Function {
@@ -264,6 +268,47 @@ fn unpack_sections<'d>(file: &object::File<'d>, needed: &[gimli::SectionId]) -> 
 }
 
 fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Result<Located> {
+    with_reader(path, machine, locations, roots, |_, _| (), |mut reader, surveys, file| {
+        // The compiler's copies of a function that take other parameters than the source says.
+        let clones: HashSet<u64> = file.symbols().filter(|symbol| symbol.name().is_ok_and(|name| [".isra.", ".constprop.", ".part."].iter().any(|mark| name.contains(mark)))).map(|symbol| symbol.address()).collect();
+        let (mut functions, mut globals) = (Vec::new(), Vec::new());
+        for (index, (survey, ())) in surveys.into_iter().enumerate() {
+            functions.extend(survey.functions.into_iter().map(|(offset, addr)| ((index, offset), addr)));
+            globals.extend(survey.globals.into_iter().map(|(offset, addr)| ((index, offset), addr)));
+        }
+        let mut parameters = BTreeMap::new();
+        for (die, addr) in functions {
+            if locations && !parameters.contains_key(&addr) {
+                let found = reader.parameters(die, addr);
+                parameters.insert(addr, found);
+            }
+            if !clones.contains(&addr) {
+                reader.function(die, addr);
+            }
+        }
+        for (die, addr) in globals {
+            reader.global(die, addr);
+        }
+        reader.pending_members();
+        reader.as_passed(machine);
+        reader.types.finish();
+        Ok(Located { types: reader.types, functions: parameters, virtual_bases: reader.virtual_bases })
+    })
+}
+
+/// Opens the debug information of the file at `path` and walks each of its units once, with
+/// `survey` beside the walk every reader needs. Then hands `finish` a reader of its types, what
+/// was found in each unit of the file, and the file. The units of a supplementary file, which
+/// describe nothing that has an address, are left out of what was found. `locations` says
+/// whether variable locations are wanted.
+fn with_reader<S: Send, R>(
+    path: &Path,
+    machine: Machine,
+    locations: bool,
+    roots: &[PathBuf],
+    survey: impl for<'a> Fn(&gimli::Dwarf<Slice<'a>>, &gimli::Unit<Slice<'a>>) -> S + Sync,
+    finish: impl FnOnce(Reader, Vec<(Survey, S)>, &object::File) -> Result<R>,
+) -> Result<R> {
     let pointer = machine.pointer_size();
     let data = recore::relocatable::link(std::fs::read(path).with_context(|| format!("reading {path:?}"))?);
     let file = object::File::parse(&*data)?;
@@ -298,8 +343,6 @@ fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Re
     if let Some(sections) = &sup_sections {
         dwarf.set_sup(sections.borrow(|section| gimli::EndianSlice::new(section, gimli::LittleEndian)));
     }
-    // The compiler's copies of a function that take other parameters than the source says.
-    let clones: HashSet<u64> = file.symbols().filter(|symbol| symbol.name().is_ok_and(|name| [".isra.", ".constprop.", ".part."].iter().any(|mark| name.contains(mark)))).map(|symbol| symbol.address()).collect();
 
     // Walking every entry is most of the work, and each unit can be walked on its own.
     // The units of the supplementary file come after the file's own, flagged.
@@ -313,17 +356,19 @@ fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Re
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8);
-    let mut surveyed: Vec<(bool, usize, gimli::Unit<Slice>, Survey)> = std::thread::scope(|scope| {
+    #[allow(clippy::type_complexity)]
+    let mut surveyed: Vec<(bool, usize, gimli::Unit<Slice>, (Survey, S))> = std::thread::scope(|scope| {
         let work = || {
             let mut done = Vec::new();
             while let Some(&(from_sup, header)) = headers.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                 let Some(start) = header.debug_info_offset() else { continue };
                 let dwarf = if from_sup { sup.as_ref().expect("a header of the supplementary file") } else { &dwarf };
                 let Ok(unit) = dwarf.unit(header) else { continue };
-                let mut survey = Survey::default();
+                let mut found = Survey::default();
                 // A unit that cannot be read to its end still gave what came before.
-                let _ = survey.walk(dwarf, &unit);
-                done.push((from_sup, start.0, unit, survey));
+                let _ = found.walk(dwarf, &unit);
+                let more = survey(dwarf, &unit);
+                done.push((from_sup, start.0, unit, (found, more)));
             }
             done
         };
@@ -334,36 +379,17 @@ fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Re
 
     let sup_from = surveyed.iter().position(|unit| unit.0).unwrap_or(surveyed.len());
     let mut reader = Reader { dwarf, sup, sup_from, variants: locations, virtual_bases: HashSet::new(), units: Vec::new(), starts: Vec::new(), scopes: Vec::new(), seen: HashMap::new(), pending: Vec::new(), by_reference: HashSet::new(), types: Types::new(pointer) };
-    let (mut functions, mut globals) = (Vec::new(), Vec::new());
-    for (index, (from_sup, start, unit, survey)) in surveyed.into_iter().enumerate() {
+    let mut found = Vec::new();
+    for (from_sup, start, unit, (mut survey, more)) in surveyed {
         reader.starts.push(start);
         reader.units.push(unit);
-        reader.scopes.push(survey.scopes);
+        reader.scopes.push(std::mem::take(&mut survey.scopes));
         // The supplementary file holds what units share, which has no address of its own.
         if !from_sup {
-            functions.extend(survey.functions.into_iter().map(|(offset, addr)| ((index, offset), addr)));
-            globals.extend(survey.globals.into_iter().map(|(offset, addr)| ((index, offset), addr)));
+            found.push((survey, more));
         }
     }
-    let mut parameters = BTreeMap::new();
-    for (die, addr) in functions {
-        if locations && !parameters.contains_key(&addr) {
-            let found = reader.parameters(die, addr);
-            parameters.insert(addr, found);
-        }
-        if !clones.contains(&addr) {
-            reader.function(die, addr);
-        }
-    }
-    for (die, addr) in globals {
-        reader.global(die, addr);
-    }
-    while let Some((id, die)) = reader.pending.pop() {
-        reader.members(id, die);
-    }
-    reader.as_passed(machine);
-    reader.types.finish();
-    Ok(Located { types: reader.types, functions: parameters, virtual_bases: reader.virtual_bases })
+    finish(reader, found, &file)
 }
 
 /// What one unit holds that the reader starts from: its scopes in the order they start, and
@@ -657,6 +683,13 @@ impl<'a> Reader<'a> {
             }
         }
         id
+    }
+
+    /// Reads the members of every struct and union met so far, and of the ones those hold.
+    fn pending_members(&mut self) {
+        while let Some((id, die)) = self.pending.pop() {
+            self.members(id, die);
+        }
     }
 
     /// Reads the members and base classes of the struct or union at `die` into the type `id`.

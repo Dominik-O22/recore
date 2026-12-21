@@ -86,6 +86,8 @@ struct RdDecompiled {
   uint32_t return_size;
   const RdGlobal *globals;
   size_t global_count;
+  // What the C names at each load and store, if rd_set_members asked for it: see `dump_members`.
+  const char *members;
 };
 
 // What struct recovery hands to recore and gets back: see `recover_structs`, and
@@ -602,6 +604,7 @@ struct RdSession {
   bool variadic_on_stack = false;  // see rd_variadic_on_stack
   bool want_flow = false;
   bool want_addresses = false;
+  bool want_members = false;
   set<uint64_t> kept;  // functions whose prototype this session locked
   // Functions rd_takes_variable_arguments named: those of the program that take a format and
   // the arguments it asks for.
@@ -634,7 +637,7 @@ struct RdSession {
   map<const Datatype *, bool> recovered;
 
   // Backing storage for the last RdDecompiled, listing and type layout.
-  string c_text, return_type, flow, locals, text;
+  string c_text, return_type, flow, locals, members, text;
   vector<string> strings;
   vector<RdParam> params;
   vector<RdGlobal> globals;
@@ -1395,6 +1398,105 @@ static void dump_flow(const RdSession *session, Funcdata *fd, ostream &out) {
   }
 }
 
+// The name of a struct or union the C shows, behind the typedefs that give a named one another
+// name. One without a name goes by its typedef's.
+static string struct_name(const Datatype *type) {
+  string name = type->getDisplayName();
+  for (const Datatype *under = type->getTypedef(); under != nullptr; under = under->getTypedef())
+    if (under->getDisplayName().compare(0, 5, "anon_") != 0) name = under->getDisplayName();
+  return name;
+}
+
+// A struct or union on the way to the bytes a load or store reaches, and where in it they are.
+// A `width` other than 0 says that an index known only at run time puts them somewhere in the
+// `width` bytes from there.
+struct Within {
+  string name;
+  int8 offset;
+  int8 width;
+};
+
+// What the C names where `op`, a load or store, reaches: the structs its pointer goes through,
+// as `->`, `.` and `[]` print them, from the variable the expression starts at. It ends where
+// the text does, at a value the C keeps in a variable, and at arithmetic that leaves the member
+// it starts from.
+struct Naming {
+  vector<Within> structs;  // the innermost first
+  string member;           // the innermost member's name, empty where the C names none
+  bool stepped = false;    // the outermost struct is one an index steps to from a pointer
+};
+
+static Naming naming(const Funcdata *fd, const PcodeOp *op) {
+  Naming out;
+  int8 past = 0, slack = 0; // from where the pointer at hand points to the bytes reached
+  bool open = false;        // an index known only at run time is part of `past`
+  for (const Varnode *vn = op->getIn(1); vn->isImplied() && vn->isWritten();) {
+    const PcodeOp *def = vn->getDef();
+    const Varnode *from = def->getIn(0);
+    if (def->code() == CPUI_INT_ADD || def->code() == CPUI_PTRADD) {
+      const Varnode *by = def->getIn(1);
+      int8 unit = def->code() == CPUI_PTRADD ? (int8)def->getIn(2)->getOffset() : 1;
+      if (by->isConstant())
+        past += sign_extend((intb)by->getOffset(), 8 * by->getSize() - 1) * unit;
+      else if (def->code() == CPUI_PTRADD)
+        open = true;
+      else
+        break;
+      if (def->code() == CPUI_PTRADD && !out.structs.empty()) {
+        // Over elements that are the struct, not over bytes.
+        const Datatype *pointer = from->getHighTypeReadFacing(def);
+        const Datatype *element = pointer->getMetatype() == TYPE_PTR ? ((const TypePointer *)pointer)->getPtrTo() : pointer;
+        out.stepped |= element->getMetatype() == TYPE_STRUCT || element->getMetatype() == TYPE_UNION;
+      }
+    } else if (def->code() == CPUI_PTRSUB) {
+      // As PrintC::opPtrsub takes it apart.
+      int8 constant = sign_extend((intb)def->getIn(1)->getOffset(), 8 * def->getIn(1)->getSize() - 1);
+      TypePointer *pointer = (TypePointer *)from->getHighTypeReadFacing(def);
+      if (pointer->getMetatype() != TYPE_PTR) break;
+      Datatype *whole = pointer->getPtrTo();
+      int8 at = constant;
+      bool parent = pointer->isFormalPointerRel() && ((TypePointerRel *)pointer)->evaluateThruParent(constant);
+      if (parent) {
+        whole = ((TypePointerRel *)pointer)->getParent();
+        at += ((TypePointerRel *)pointer)->getByteOffset();
+      }
+      const TypeField *field = nullptr;
+      int8 into = 0;
+      if (whole->getMetatype() == TYPE_UNION) {
+        const ResolvedUnion *resolved = fd->getUnionField(pointer, def, -1);
+        if (resolved == nullptr || resolved->getFieldNum() < 0) break;
+        field = ((TypeUnion *)whole)->getField(resolved->getFieldNum());
+      } else if (whole->getMetatype() == TYPE_STRUCT) {
+        field = whole->findTruncation(at, 0, def, 0, into);
+      } else if (whole->getMetatype() != TYPE_ARRAY) {
+        break;
+      }
+      if (whole->getMetatype() != TYPE_ARRAY && !(parent && at == 0)) {
+        int8 size = field != nullptr ? field->type->getSize() : 8;
+        if (open) {
+          past = -into;
+          slack = size;
+          open = false;
+        }
+        // Past the member's end, or before its start, the member names other bytes.
+        if (into + past < 0 || into + past + max<int8>(slack, 1) > size) break;
+        if (out.structs.empty()) {
+          ostringstream name;
+          if (field != nullptr) name << field->name; else name << "field_0x" << hex << at;
+          out.member = name.str();
+        }
+        out.structs.push_back({struct_name(whole), at + past, slack});
+        out.stepped = false;
+      }
+      past += constant;
+    } else if (def->code() != CPUI_COPY && def->code() != CPUI_CAST) {
+      break;
+    }
+    vn = from;
+  }
+  return out;
+}
+
 // The engine allocates and frees small objects by the million: tree nodes for every varnode and
 // operation. These replace the C++ allocation functions for the whole program with mimalloc,
 // which the Rust side links.
@@ -2007,6 +2109,47 @@ class CollectPcode : public PcodeEmit {
   }
 };
 
+// Writes a line of tab-separated fields for each load and store the function is left with, those
+// of one instruction in the order it does them: the instruction's address, `L` or `S`, the size
+// of the value in bytes, which of the instruction's loads it is or -1 where that is not known,
+// whether an index steps to the outermost struct, the innermost member, and then for each struct
+// from the outermost its name, the offset and the width.
+static void dump_members(const RdSession *session, const Funcdata *fd, ostream &out) {
+  if (!fd->isHighOn()) return;
+  AddrSpace *data = session->arch->getDefaultDataSpace();
+  vector<const PcodeOp *> ops;
+  for (auto it = fd->beginOpAlive(); it != fd->endOpAlive(); ++it)
+    if (((*it)->code() == CPUI_LOAD || (*it)->code() == CPUI_STORE) && (*it)->getIn(0)->getSpaceFromConst() == data) ops.push_back(*it);
+  sort(ops.begin(), ops.end(), [](const PcodeOp *a, const PcodeOp *b) { return a->getTime() < b->getTime(); });
+  CollectPcode lifted;
+  for (const PcodeOp *op : ops) {
+    // A load keeps the place its instruction leaves the value in.
+    int4 part = -1;
+    if (op->code() == CPUI_LOAD) {
+      lifted.clear();
+      session->arch->translate->oneInstruction(lifted, op->getAddr());
+      int4 loads = 0;
+      for (const CollectPcode::Op &raw : lifted.ops) {
+        if (raw.code != CPUI_LOAD) continue;
+        if (raw.output.getAddr() == op->getOut()->getAddr()) part = loads;
+        loads += 1;
+      }
+    }
+    Naming found;
+    try {
+      found = naming(fd, op);
+    } catch (const LowlevelError &) {
+    }
+    const Varnode *value = op->code() == CPUI_LOAD ? op->getOut() : op->getIn(2);
+    out << hex << session->offset(op->getAddr()) << (op->code() == CPUI_LOAD ? "\tL\t" : "\tS\t") << dec << value->getSize() << '\t'
+        << part << '\t'
+        << found.stepped << '\t' << found.member;
+    for (auto within = found.structs.rbegin(); within != found.structs.rend(); ++within)
+      out << '\t' << within->name << '\t' << within->offset << '\t' << within->width;
+    out << '\n';
+  }
+}
+
 // How far into `reg` the varnode `vn` reaches, in bytes from the low end: 4 for EAX in RAX, 2
 // for AH. 0 where the two do not overlap.
 static int4 low_bytes(const VarnodeData &reg, const VarnodeData &vn) {
@@ -2406,6 +2549,9 @@ int rd_set_style(RdSession *session, const char *name, char *err, size_t errlen)
 
 // With `on`, each rd_decompile also fills RdDecompiled::flow.
 void rd_set_flow(RdSession *session, int on) { session->want_flow = on != 0; }
+
+// With `on`, each rd_decompile also fills RdDecompiled::members.
+void rd_set_members(RdSession *session, int on) { session->want_members = on != 0; }
 
 // Whether rd_decompile prints, before each line of C, the address of the instruction the line
 // came from, where it came from one.
@@ -3225,6 +3371,9 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     ostringstream flow;
     if (session->want_flow) dump_flow(session, fd, flow);
     session->flow = flow.str();
+    ostringstream members;
+    if (session->want_members) dump_members(session, fd, members);
+    session->members = members.str();
 
     const FuncProto &proto = fd->getFuncProto();
     session->return_type = type_name(proto.getOutputType());
@@ -3286,6 +3435,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       session->outputs[addr] = piece;
     }
     out->flow = session->flow.c_str();
+    out->members = session->members.c_str();
     out->locals = session->locals.c_str();
     spills = spills_a_register_param(fd);
     out->flags = (fd->hasBadData() ? RD_BAD_DATA : 0) |
