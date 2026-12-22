@@ -113,10 +113,12 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   known only at run time still steps over elements, and so does a constant within an array that
   the pointer's container is known to hold. So does a constant multiple of the struct's
   size whose result something else takes for a pointer to the same struct, such as the loop that
-  comes back with it (`AddTreeState::stepsToElement`). The cost is that `p[1].member` of a real
-  array prints as bytes too, where the pointer is not to a declared one: `bpf_insn` in a kernel,
-  or the value stack of an interpreter. The rule is the same for
-  every type, wherever it came from. Marked with `recore:` comments.
+  comes back with it (`AddTreeState::stepsToElement`). A struct or union with the attribute
+  `element="true"` is left out of the rule, and its pointers step as upstream's do: `bpf_insn` in
+  a kernel, or the values on an interpreter's stack (`Datatype::isElement`). `crates/decomp` sets
+  it on what the binary's types hold in arrays and never as a member. The cost is that
+  `p[1].member` of a real array prints as bytes where the struct is a member of another too, as
+  Duktape's `duk_tval` is, or where no type shows the array. Marked with `recore:` comments.
 
 - `cpp/type.hh` and `cpp/type.cc`, `TypeCode::isOffsetValid`: removed, so a PTRSUB off a pointer
   to a function is undone, as one off a number is. A variable can be typed as a pointer to a

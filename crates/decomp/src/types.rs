@@ -323,11 +323,49 @@ fn base_name(base: Base, size: u64) -> String {
     }
 }
 
+/// For each entry, whether it is a struct or union whose pointers step over an array of it: the
+/// table has an array of it, or it is a union, and no struct or union has it as a member. A step
+/// off a pointer to any other reaches what lies around it, as `container_of` does, or behind it.
+///
+/// A union that is in nothing is what a stack or a program is made of, as yacc's `YYSTYPE` and
+/// Lua's `StackValue` are, and memory from an allocator is no array the table shows.
+///
+/// This reads the whole table, and not what a session has been given of it, so that the C of a
+/// function does not depend on the functions decompiled before it.
+fn elements(types: &Types) -> Vec<bool> {
+    let mut in_array: Vec<bool> = types.types.iter().map(|kind| matches!(kind, Type::Composite { union: true, .. })).collect();
+    let mut member = vec![false; types.types.len()];
+    // What an array holds, through arrays of arrays, or `id` itself if it is none.
+    let innermost = |id: TypeId| {
+        let id = types.untypedef(id);
+        std::iter::successors(Some(id), |&id| match types.get(id) {
+            Type::Array { element, .. } => Some(types.untypedef(*element)),
+            _ => None,
+        })
+        .take(16)
+        .last()
+        .filter(|&element| element != id)
+    };
+    let fields = types.types.iter().filter_map(|kind| if let Type::Composite { fields, .. } = kind { Some(fields) } else { None });
+    for field in fields.flatten() {
+        match innermost(field.kind) {
+            Some(element) => in_array[element as usize] = true,
+            None => member[types.untypedef(field.kind) as usize] = true,
+        }
+    }
+    for element in types.globals.iter().filter_map(|global| innermost(global.kind)) {
+        in_array[element as usize] = true;
+    }
+    in_array.iter().zip(member).map(|(&in_array, member)| in_array && !member).collect()
+}
+
 /// Writes what a session is to know as the XML [`crate::Session::add_types`] takes. Every type
 /// is written once, the first time something refers to it, so a writer can be asked again and
 /// again for what the next functions need.
 pub struct Writer<'a> {
     types: &'a Types,
+    /// Per type: see [`elements`].
+    elements: Vec<bool>,
     /// Per type: its definition has been written.
     written: Vec<bool>,
     /// Structs and unions whose fields are still to be written.
@@ -352,7 +390,7 @@ impl<'a> Writer<'a> {
     /// A writer whose types the engine knows by numbers from `first_id` on, to keep them apart
     /// from those of another table given to the same session.
     pub fn numbered_from(types: &'a Types, first_id: u64) -> Writer<'a> {
-        Writer { types, written: vec![false; types.types.len()], pending: Vec::new(), function_types: HashMap::new(), first_id, known: HashMap::new(), labels: HashMap::new(), out: String::new() }
+        Writer { types, elements: elements(types), written: vec![false; types.types.len()], pending: Vec::new(), function_types: HashMap::new(), first_id, known: HashMap::new(), labels: HashMap::new(), out: String::new() }
     }
 
     /// Says that the struct at `id` prints as `label`. The engine still knows it by its name,
@@ -419,7 +457,8 @@ impl<'a> Writer<'a> {
                     // One only declared keeps size 0 in the engine too, as `void` has. At size 1
                     // the engine would print `p + 0xd8` for bytes past a pointer to it, which C
                     // reads as steps over elements.
-                    let _ = writeln!(self.out, r#"<type name="{}"{} id="{}" metatype="{meta}" size="{size}" incomplete="true"/>"#, escaped(name), self.label_attribute(id), self.ident(id));
+                    let element = if self.elements[id as usize] { r#" element="true""# } else { "" };
+                    let _ = writeln!(self.out, r#"<type name="{}"{} id="{}" metatype="{meta}" size="{size}" incomplete="true"{element}/>"#, escaped(name), self.label_attribute(id), self.ident(id));
                     self.pending.push(id);
                 }
             }

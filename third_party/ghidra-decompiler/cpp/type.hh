@@ -38,6 +38,7 @@ extern AttributeId ATTRIB_SIGNED;	///< Marshaling attribute "signed"
 extern AttributeId ATTRIB_STRUCTALIGN;	///< Marshaling attribute "structalign"
 extern AttributeId ATTRIB_UTF;		///< Marshaling attribute "utf"
 extern AttributeId ATTRIB_VARLENGTH;	///< Marshaling attribute "varlength"
+extern AttributeId ATTRIB_ELEMENT;	///< recore: Marshaling attribute "element"
 
 //extern ElementId ELEM_ABSOLUTE_MAX_ALIGNMENT;	///< Marshaling element \<absolute_max_alignment>
 //extern ElementId ELEM_BITFIELD_PACKING;		///< Marshaling element \<bitfield_packing>
@@ -165,7 +166,8 @@ protected:
     truncate_bigendian = 0x8000,	///< Pointer can be truncated and is big endian
     pointer_to_array = 0x10000,	///< Data-type is a pointer to an array
     warning_issued = 0x20000,	///< Data-type has an associated \e warning string
-    has_bitfields = 0x40000	///< Data-type contains bitfields
+    has_bitfields = 0x40000,	///< Data-type contains bitfields
+    array_element = 0x80000	///< recore: Objects of the data-type lie in arrays, not in other structures
   };
   friend class TypeFactory;
   friend struct DatatypeCompare;
@@ -211,6 +213,7 @@ public:
   bool needsResolution(void) const { return (flags & needs_resolution)!=0; }	///< Is \b this a union or a pointer to union
   bool hasWarning(void) const { return (flags & warning_issued)!=0; }	///< Has a \e warning been issued about \b this data-type
   bool hasBitfields(void) const { return (flags & has_bitfields)!=0; }	///< Return \b true if \b this contains/overlaps bitfields
+  bool isElement(void) const { return (flags & array_element)!=0; }	///< recore: Does a step off a pointer to \b this lead to another one
   uint4 inheritForPointer(void) const { return (flags & (coretype|warning_issued)); }	///< Get properties pointers inherit
   uint4 inheritForPartial(void) const { return (flags & warning_issued); }	///< Get properties \e partial data-types inherit
   uint4 getDisplayFormat(void) const;				///< Get the display format for constants with \b this data-type
