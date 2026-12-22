@@ -104,10 +104,14 @@ enum Command {
         /// Decompile only this many functions of each binary, chosen from its debug file in
         /// `--debug-dir`, the same each run. Binaries without one, or whose debug file lists no
         /// function, are left out.
-        #[arg(long, requires = "debug_dir")]
+        #[arg(long, requires = "debug_dir", group = "listed")]
         sample: Option<usize>,
-        /// Where `<name>.debug` of each binary is, for `--sample`.
-        #[arg(long, requires = "sample")]
+        /// Decompile every function the debug file in `--debug-dir` lists, and the other pieces of
+        /// the ones the compiler split. Assembly without debug information is not among them.
+        #[arg(long, requires = "debug_dir", group = "listed")]
+        whole: bool,
+        /// Where `<name>.debug` of each binary is, for `--sample` and `--whole`.
+        #[arg(long, requires = "listed")]
         debug_dir: Option<PathBuf>,
         #[command(flatten)]
         worker: WorkerOptions,
@@ -224,9 +228,9 @@ static ALLOCATOR: recore_decomp::MiMalloc = recore_decomp::MiMalloc;
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Corpus { bin_dir, out_dir, jobs, timeout, shard, sample, debug_dir, worker } => {
-            let sample = sample.zip(debug_dir);
-            run::corpus(&run::Config { bin_dir, out_dir, jobs, timeout: Duration::from_secs_f64(timeout), shard, worker: (&worker).into(), sample })
+        Command::Corpus { bin_dir, out_dir, jobs, timeout, shard, sample, whole, debug_dir, worker } => {
+            let which = if whole { Some(run::Listed::Whole) } else { sample.map(run::Listed::Sample) };
+            run::corpus(&run::Config { bin_dir, out_dir, jobs, timeout: Duration::from_secs_f64(timeout), shard, worker: (&worker).into(), listed: which.zip(debug_dir) })
         }
         Command::Function { binary, functions, all, jobs, timeout, worker } => {
             run::functions(&binary, &functions, all, jobs, Duration::from_secs_f64(timeout), &(&worker).into())

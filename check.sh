@@ -120,11 +120,13 @@ analyze() {
 # of 25 split the largest binaries over several processes. A raw kernel is decompiled whole. Its
 # functions come from the debug file too, so that a function the analysis finds or loses moves no
 # other to another shard, where its C can differ. Loading a kernel takes seconds, so its shards are
-# large. No function of the kernels takes a third of the limit on an idle machine.
+# large. No function of the kernels takes a third of the limit on an idle machine, and one takes
+# past 10 s beside other load.
 signatures() {
-  local in="$1" sample=(--debug-dir "$1/debug" --jobs "$CORES") scores=(params) score
+  local in="$1" sample=(--debug-dir "$1/debug" --jobs "$CORES") scores=(params) which=--sample score
   if [[ "$corpus" == corpus-kernel-*-raw ]]; then
-    sample+=(--sample 1000000 --timeout 30 --shard 9000 --members)
+    which=--whole
+    sample+=(--whole --timeout 30 --shard 9000 --members)
     scores+=(members)
   else
     sample+=(--sample "$SIGNATURE_SAMPLE" --timeout 5 --shard 25)
@@ -140,8 +142,8 @@ signatures() {
     return
   fi
   "$build/recore-decompile" params "$out/signatures" "$in/debug" | sed -n '1p;3,7p'
-  if [ -n "$against" ] && [[ "$("$base/bin/recore-decompile" corpus --help)" != *--sample* ]]; then
-    echo "$out/signatures: the base's decompiler takes no --sample, so nothing to compare with"
+  if [ -n "$against" ] && [[ "$("$base/bin/recore-decompile" corpus --help)" != *"$which"* ]]; then
+    echo "$out/signatures: the base's decompiler takes no $which, so nothing to compare with"
   elif [ -n "$against" ]; then
     # Made again if this checkout decompiles others, or with other limits.
     once "$base_out/signatures" "${sample[*]}" base_signatures "$in" "${sample[@]}"

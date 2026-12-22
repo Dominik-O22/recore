@@ -1,7 +1,7 @@
 //! What DWARF debug information says about a program: the parameter counts that signature
 //! comparisons are scored against, and the data types the decompiler is given.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -27,13 +27,17 @@ pub struct Function {
     /// Whether the function's unit is C. Rust's compiler builtins list no parameters for the
     /// functions that only call one inlined into them.
     pub c: bool,
+    /// Whether its code is in several pieces, as where the compiler moved the cold part away.
+    pub split: bool,
 }
 
 /// The parts of a debug file that signature comparisons need.
 #[derive(Debug, Default)]
 pub struct DebugInfo {
-    /// Every `DW_TAG_subprogram` that has a `DW_AT_low_pc`, by that address.
+    /// Every `DW_TAG_subprogram` that has code, by its entry.
     pub functions: BTreeMap<u64, Function>,
+    /// Where each piece of their code starts: the entries, and the other pieces of split ones.
+    pub pieces: BTreeSet<u64>,
     /// Names of all code symbols, including pieces like `foo.cold` that have no subprogram entry.
     pub symbols: BTreeMap<u64, String>,
 }
@@ -56,7 +60,7 @@ impl DebugInfo {
             Ok(EndianArcSlice::new(data.into(), LittleEndian))
         })?;
 
-        let mut functions = BTreeMap::new();
+        let (mut functions, mut pieces) = (BTreeMap::new(), BTreeSet::new());
         // All of them first: a function's abstract instance may be in another unit.
         let mut headers = dwarf.units();
         let mut units = Vec::new();
@@ -80,14 +84,19 @@ impl DebugInfo {
                 }
                 match entry.tag() {
                     gimli::DW_TAG_subprogram => {
-                        let addr = match entry.attr_value(gimli::DW_AT_low_pc) {
-                            Some(gimli::AttributeValue::Addr(addr)) => Some(addr),
-                            Some(gimli::AttributeValue::DebugAddrIndex(index)) => dwarf.address(unit, index).ok(),
-                            _ => None,
-                        }
-                        .filter(|&addr| addr != 0);
+                        // A function in several pieces lists them, the entry first.
+                        let starts: Vec<u64> = match (entry.attr_value(gimli::DW_AT_low_pc), entry.attr_value(gimli::DW_AT_ranges)) {
+                            (Some(low), _) => dwarf.attr_address(unit, low).ok().flatten().into_iter().collect(),
+                            (None, Some(ranges)) => match dwarf.attr_ranges(unit, ranges) {
+                                Ok(Some(mut ranges)) => std::iter::from_fn(|| ranges.next().ok().flatten()).map(|range| range.begin).collect(),
+                                _ => Vec::new(),
+                            },
+                            (None, None) => Vec::new(),
+                        };
+                        let addr = starts.first().copied().filter(|&addr| addr != 0);
                         if let Some(addr) = addr {
-                            functions.insert(addr, Function { params: 0, variadic: false, returns_value: returns_value(&units, index, entry), c });
+                            pieces.extend(&starts);
+                            functions.insert(addr, Function { params: 0, variadic: false, returns_value: returns_value(&units, index, entry), c, split: starts.len() > 1 });
                         }
                         open.push((entry.depth(), addr));
                     }
@@ -116,7 +125,7 @@ impl DebugInfo {
                 }
             }
         }
-        Ok(DebugInfo { functions, symbols })
+        Ok(DebugInfo { functions, pieces, symbols })
     }
 }
 

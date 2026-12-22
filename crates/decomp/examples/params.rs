@@ -27,7 +27,7 @@ fn main() -> Result<()> {
     let passes: usize = args.iter().find_map(|a| a.strip_prefix("--passes=")).map_or(Ok(1), str::parse)?;
     let list: usize = args.iter().find_map(|a| a.strip_prefix("--list=")).map_or(Ok(30), str::parse)?;
 
-    let DebugInfo { functions: truth, symbols } = DebugInfo::load(Path::new(debug))?;
+    let DebugInfo { functions: truth, symbols, .. } = DebugInfo::load(Path::new(debug))?;
     let image = recore::Image::load(Path::new(binary))?;
     let analysis = recore::analyze(&image);
     let facts = Facts::derive(&image, &analysis);

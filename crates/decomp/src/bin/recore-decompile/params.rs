@@ -704,8 +704,8 @@ mod tests {
 
     #[test]
     fn a_return_gone_wrong_counts_and_a_timeout_counts_for_neither_run() {
-        let function = |params, returns_value| Function { params, variadic: false, returns_value, c: true };
-        let debug = DebugInfo { functions: BTreeMap::from([(0x10, function(1, Some(false))), (0x20, function(2, Some(true))), (0x30, function(0, None))]), symbols: BTreeMap::new() };
+        let function = |params, returns_value| Function { params, variadic: false, returns_value, c: true, split: false };
+        let debug = DebugInfo { functions: BTreeMap::from([(0x10, function(1, Some(false))), (0x20, function(2, Some(true))), (0x30, function(0, None))]), ..DebugInfo::default() };
         let base = run(&[(0x10, Status::Ok, 1, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, true)]);
         // 0x10 now reads as returning a value, and 0x20 timed out.
         let head = run(&[(0x10, Status::Ok, 1, true), (0x20, Status::Timeout, 0, false), (0x30, Status::Ok, 0, false)]);
@@ -732,8 +732,8 @@ mod tests {
 
     #[test]
     fn a_function_made_wrong_shows_beside_one_made_right_in_the_same_binary() {
-        let function = |returns_value| Function { params: 0, variadic: false, returns_value: Some(returns_value), c: true };
-        let debug = DebugInfo { functions: BTreeMap::from([(0x10, function(false)), (0x20, function(true))]), symbols: BTreeMap::new() };
+        let function = |returns_value| Function { params: 0, variadic: false, returns_value: Some(returns_value), c: true, split: false };
+        let debug = DebugInfo { functions: BTreeMap::from([(0x10, function(false)), (0x20, function(true))]), ..DebugInfo::default() };
         // Both are void in the base and return a value in the head: 0x20 is now right, 0x10 wrong.
         let base = run(&[(0x10, Status::Ok, 0, false), (0x20, Status::Ok, 0, false)]);
         let head = run(&[(0x10, Status::Ok, 0, true), (0x20, Status::Ok, 0, true)]);
@@ -781,8 +781,8 @@ mod tests {
     #[test]
     fn types_count_only_where_both_runs_have_them_scored() {
         let shape = |kind, size| Shape { kind, size };
-        let function = |params| Function { params, variadic: false, returns_value: Some(false), c: true };
-        let debug = DebugInfo { functions: BTreeMap::from([(0x10, function(1)), (0x20, function(1))]), symbols: BTreeMap::new() };
+        let function = |params| Function { params, variadic: false, returns_value: Some(false), c: true, split: false };
+        let debug = DebugInfo { functions: BTreeMap::from([(0x10, function(1)), (0x20, function(1))]), ..DebugInfo::default() };
         // Both take a number of 8.
         let typed = Typed { functions: BTreeMap::from([(0x10, (vec![Some(shape(Kind::Int, 8))], None)), (0x20, (vec![Some(shape(Kind::Int, 8))], None))]), ..Typed::default() };
         let run = |shapes: [&[Shape]; 2]| {
@@ -808,7 +808,7 @@ mod tests {
         let mut misses = BTreeMap::new();
         assert_eq!(typed.score(&head.functions[0], &mut misses), Shapes { globals: 2, globals_matched: 1, ..Shapes::default() });
         assert_eq!(misses, BTreeMap::from([("global: a pointer of 8 as a number of 8".to_string(), 1)]));
-        let debug = DebugInfo { functions: BTreeMap::new(), symbols: BTreeMap::new() };
+        let debug = DebugInfo::default();
         // A build that lists no globals has none to compare, so the head's miss is no loss.
         assert_eq!(totals(counted(&run(&[]), &head, &debug, &typed)), ([0; 8], [0; 8], [0, 0, 0, 0]));
         // Against a run that had the pointer right and did not use the number, it is one.

@@ -21,10 +21,18 @@ pub struct Config {
     pub timeout: Duration,
     pub shard: usize,
     pub worker: Options,
-    /// Decompile only this many functions of each binary, the same each run: every so many of
-    /// those the debug file `<dir>/<name>.debug` lists. Binaries without one, or whose debug
-    /// file lists none, are left out.
-    pub sample: Option<(usize, PathBuf)>,
+    /// Decompile what the debug file `<dir>/<name>.debug` of each binary lists, the same each run:
+    /// every so many of its functions, up to this many, or all of its code. Binaries without a
+    /// debug file, or whose debug file lists none, are left out.
+    pub listed: Option<(Listed, PathBuf)>,
+}
+
+/// Which of the functions a debug file lists to decompile.
+#[derive(Clone, Copy)]
+pub enum Listed {
+    Sample(usize),
+    /// All of them, and the other pieces of split ones.
+    Whole,
 }
 
 /// One binary's functions and the results collected for it so far.
@@ -68,8 +76,8 @@ pub fn corpus(config: &Config) -> Result<()> {
     // them. Each child repeats the analysis, which costs far less than shipping the result to it
     // would save.
     let planned: Mutex<Vec<Binary>> = Mutex::new(Vec::new());
-    let functions_of = |path: &PathBuf| match &config.sample {
-        Some((count, debug_dir)) => sampled(path, *count, debug_dir),
+    let functions_of = |path: &PathBuf| match &config.listed {
+        Some((listed, debug_dir)) => listed_in(path, *listed, debug_dir),
         None => plan(path),
     };
     for_each(&paths, config.jobs, |path| match functions_of(path) {
@@ -135,19 +143,26 @@ fn plan(path: &Path) -> Result<Binary> {
     })
 }
 
-/// Every so many of the functions that the debug file of the binary at `path` lists, up to
-/// `count` of them. They come from the debug file and not from the analysis, so that a change
-/// to the analysis does not change which functions are decompiled.
-fn sampled(path: &Path, count: usize, debug_dir: &Path) -> Result<Binary> {
+/// The functions that the debug file of the binary at `path` lists, as `which` says. They come from
+/// the debug file and not from the analysis, so that a change to the analysis changes neither which
+/// functions are decompiled nor which others a worker decompiles before each.
+fn listed_in(path: &Path, which: Listed, debug_dir: &Path) -> Result<Binary> {
     // A raw image goes by the name of its layout, as its debug file does.
     let name = if recore::layout::is_layout(path) { path.file_stem() } else { path.file_name() };
     let name = name.context("no file name")?.to_string_lossy().into_owned();
     let debug = debug_dir.join(format!("{name}.debug"));
     anyhow::ensure!(debug.exists(), "no debug file");
-    let listed: Vec<u64> = recore_decomp::dwarf::DebugInfo::load(&debug)?.functions.into_keys().collect();
+    let debug = recore_decomp::dwarf::DebugInfo::load(&debug)?;
+    let listed: Vec<u64> = match which {
+        Listed::Sample(_) => debug.functions.into_iter().filter(|(_, function)| !function.split).map(|(addr, _)| addr).collect(),
+        Listed::Whole => debug.pieces.into_iter().collect(),
+    };
     // An unstripped Mach-O original has symbols and no DWARF: nothing to sample or to score.
     anyhow::ensure!(!listed.is_empty(), "its debug file lists no function");
-    let taken = count.min(listed.len());
+    let taken = match which {
+        Listed::Sample(count) => count.min(listed.len()),
+        Listed::Whole => listed.len(),
+    };
     let functions = (0..taken).map(|index| listed[index * listed.len() / taken]).collect();
     Ok(Binary { name, path: path.to_path_buf(), functions, fragments: 0, pending: 0, callers: Arc::default(), records: Vec::new(), c_text: Vec::new() })
 }

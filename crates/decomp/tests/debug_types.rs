@@ -176,3 +176,14 @@ fn a_register_holds_every_variable_that_points_to_a_struct_from_it() {
     // `node` is in no register itself: `link`, its member, is 8 bytes past it.
     assert_eq!(at(0x34), [(0, -8, "node", "node"), (0, 0, "link", "entry")]);
 }
+
+/// A function in several pieces has no `DW_AT_low_pc`, only the list of them. It is scored by its
+/// entry like any other, and the piece moved away is no function.
+#[test]
+fn a_split_function_is_listed_by_its_entry() {
+    let debug = recore_decomp::dwarf::DebugInfo::load(&fixture("split.so")).unwrap();
+    let addr = |name: &str| *debug.symbols.iter().find(|(_, found)| *found == name).unwrap().0;
+    let functions: Vec<(u64, usize, bool)> = debug.functions.iter().map(|(&addr, function)| (addr, function.params, function.split)).collect();
+    assert_eq!(functions, [(addr("whole"), 1, false), (addr("split"), 2, true)]);
+    assert_eq!(debug.pieces.into_iter().collect::<Vec<_>>(), [addr("split.cold"), addr("whole"), addr("split")]);
+}
