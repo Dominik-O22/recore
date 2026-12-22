@@ -1,5 +1,6 @@
 //! The tools: what each takes, and the text it answers with.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -10,9 +11,11 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use recore::image::{Format, Machine};
 use recore::program::{Pattern, Program, matches, parse_addr};
 use recore::FxHashMap;
-use recore::arch::FieldUse;
+use recore::arch::{Arch, FieldUse};
+use recore::arm64::Arm64;
+use recore::x86::X86;
 use recore::diff::{Change, Evidence, Pair};
-use recore::report::CallTarget;
+use recore::report::{CallTarget, DataRef};
 use recore::structs::Refusal;
 use recore_decomp::ObjectReport;
 use recore_decomp::isolate::Status;
@@ -198,7 +201,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
         on_binary("function", "One function: its extent, callers, the calls it makes (imports by name), and the strings and globals it refers to. Give `addr` or `name`.", function),
         on_binary(
             "xrefs",
-            "What refers to an address, or with `offset` what uses a field of a structure. For an address: call sites if it is a function or an import slot, and the instructions that read or write it or take its address, with the function each is in. If the address holds pointers, such as a vtable or a table of strings, lists what each entry points to. In a Linux kernel with BTF, a table of functions whose prototypes say which struct it is, such as a `file_operations`, lists each by its member: `.unlocked_ioctl -> binder_ioctl`.",
+            "What refers to an address, or with `offset` what uses a field of a structure. For an address: call sites if it is a function or an import slot, and the instructions that read or write it or take its address, with the function each is in. If the address holds pointers, such as a vtable, a table of strings or a struct of functions, lists each slot to the end of the table with its offset and what it points to, empty slots in a row as one line. In a Linux kernel with BTF, a table of functions whose prototypes say which struct it is, such as a `file_operations`, lists each by its member: `.unlocked_ioctl -> binder_ioctl`.",
             xrefs,
         ),
         on_binary("decompile", "Decompiles functions to C with Ghidra's decompiler. A function that crashes the decompiler or runs out of time is reported and the others still come back.", decompile),
@@ -215,7 +218,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
         ),
         on_binary(
             "addr",
-            "What is at an address: a string, a function, a name, or data told by what it holds, with each pointer in it followed to what it reaches. Also converts between the address and its offset in the file. Give `addr` or `offset`.",
+            "What is at an address: a string, a function, a name, or data told by what it holds, with each pointer in it followed to what it reaches. For a table of pointers, also how many slots it has and how many hold a function. Also converts between the address and its offset in the file. Give `addr` or `offset`.",
             addr,
         ),
         on_binary(
@@ -640,29 +643,33 @@ fn labels(binary: &Binary, entries: &BTreeSet<u64>, rest: &str) -> String {
 
 /// The first slots at `addr` when one of them is a pointer, as `{"files", function 0x1402534f0,
 /// 0x8}`: each pointer as what it reaches, followed `depth` pointers deep, and other values as
-/// numbers. Numbers alone are raw data, which `bytes` shows.
+/// numbers, with `...` where the table goes on. Numbers alone are raw data, which `bytes` shows.
 fn holding(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
-    let table = pointer_table(binary, addr, RECORD, RECORD);
-    if depth == 0 || !table.iter().any(|(_, held)| held.is_ok()) {
+    if depth == 0 {
         return None;
     }
+    let table = Table::at(binary, addr, RECORD);
+    // Imports alone are the GOT, which much position-independent code refers to.
+    table.slots.iter().find(|(_, held)| matches!(held, Held::Pointer(_)))?;
+    let last = table.slots.iter().rposition(|(_, held)| held.is_pointer())?;
     let program = &binary.program;
     let brief = |text: &str| match text.char_indices().nth(BRIEF) {
         Some((end, _)) => format!("{:?}...", &text[..end]),
         None => format!("{text:?}"),
     };
-    let slots: Vec<String> = table
+    let slots: Vec<String> = table.slots[..=last]
         .iter()
         .map(|&(_, held)| match held {
-            Ok(target) if program.function(target).is_some() => format!("function {}", program.label(target)),
-            Ok(target) => match program.string_at(target).map(|string| string.text.clone()).or_else(|| short_text(&program.image, target)) {
+            Held::Pointer(target) if program.function(target).is_some() => format!("function {}", program.label(target)),
+            Held::Pointer(target) => match program.string_at(target).map(|string| string.text.clone()).or_else(|| short_text(&program.image, target)) {
                 Some(text) => brief(&text),
                 None => format!("{target:#x} {}", describe_to(binary, target, depth - 1)),
             },
-            Err(value) => format!("{value:#x}"),
+            Held::Import(name) => format!("import {name}"),
+            Held::Number(value) => format!("{value:#x}"),
         })
         .collect();
-    let more = if table.len() == RECORD { ", ..." } else { "" };
+    let more = if table.end.is_none() { ", ..." } else { "" };
     Some(format!("{{{}{more}}}", slots.join(", ")))
 }
 
@@ -684,6 +691,8 @@ const FOLLOWED: usize = 2;
 /// The slots of a record `describe` shows, and the characters of each string in it.
 const RECORD: usize = 4;
 const BRIEF: usize = 40;
+/// The most slots of a table `addr` counts and `xrefs` lists.
+const LONGEST: usize = 4096;
 
 fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
     let held = || holding(binary, addr, depth).map_or_else(String::new, |record| format!(", holding {record}"));
@@ -747,34 +756,109 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
     }
 }
 
-/// What the data at `addr` holds, a pointer-sized slot at a time: `Ok` a pointer the loader
-/// relocates and `Err` any other value, such as a count, a flag or the null that ends a list.
-/// Stops at `longest` slots, after two that are not pointers in a row, or where something
-/// else in the program begins. Empty when no slot is a pointer.
-fn pointer_table(binary: &Binary, addr: u64, longest: usize, numbers: usize) -> Vec<(u64, Result<u64, u64>)> {
-    let program = &binary.program;
-    let image = &program.image;
-    if image.section_at(addr).is_none_or(|section| section.executable) {
-        return Vec::new();
+/// What a pointer-sized slot of data holds.
+#[derive(Clone, Copy)]
+enum Held<'a> {
+    Pointer(u64),
+    /// The import the loader puts there.
+    Import(&'a str),
+    /// Any other value, such as a count, a flag or a null.
+    Number(u64),
+}
+
+impl Held<'_> {
+    fn is_pointer(self) -> bool {
+        !matches!(self, Held::Number(_))
     }
-    let size = image.machine.pointer_size();
-    let relocated: FxHashMap<u64, u64> = image.relative_targets.iter().copied().collect();
-    let begins_another = |slot: u64| slot != addr && (program.refs_to(slot).next().is_some() || program.string_at(slot).is_some());
-    let mut slots = Vec::new();
-    for slot in (0..longest as u64).map(|index| addr + index * size) {
-        let Some(bytes) = image.bytes_from(slot).and_then(|bytes| bytes.get(..size as usize)).filter(|_| !begins_another(slot)) else { break };
-        let value = bytes.iter().rev().fold(0, |value, &byte| value << 8 | u64::from(byte));
-        // Without relocations to say so, a value that lies in the image is taken for a pointer.
-        let pointer = if relocated.is_empty() { image.section_at(value).is_some() } else { relocated.contains_key(&slot) };
-        slots.push((slot, if pointer { Ok(value) } else { Err(value) }));
-        if slots.len() >= numbers && slots[slots.len() - numbers..].iter().all(|(_, held)| held.is_err()) {
-            break;
+}
+
+/// The data at an address, a pointer-sized slot at a time.
+struct Table<'a> {
+    slots: Vec<(u64, Held<'a>)>,
+    /// Where something else begins, or `None` when the table goes on past the slots read.
+    end: Option<u64>,
+}
+
+impl<'a> Table<'a> {
+    /// The slots from `addr` to the next address that has a name or that code or another pointer
+    /// refers to, `longest` at most. Empty slots do not end it: a struct of functions such as
+    /// Linux's `file_operations` leaves out most of them. Only a class's vtable and an object of a
+    /// known struct say how long they are.
+    fn at(binary: &'a Binary, addr: u64, longest: usize) -> Table<'a> {
+        let program = &binary.program;
+        let image = &program.image;
+        let Some(section) = image.section_at(addr).filter(|section| !section.executable) else { return Table { slots: Vec::new(), end: Some(addr) } };
+        let size = image.machine.pointer_size();
+        let reach = addr.saturating_add(longest as u64 * size);
+        let vtable = || program.analysis.classes.iter().find(|class| class.vtable == addr && !class.objc).map(|class| addr + class.methods.len() as u64 * size);
+        let object = || binary.objects().at(addr).filter(|object| object.0 == addr).map(|(_, _, layout)| addr.saturating_add(layout.size));
+        let known = object().or_else(vtable);
+        // Every slot is read below, so the pointers among them are looked up once, here.
+        let mut end = known.unwrap_or(section.end()).min(section.end());
+        let (mut relocated, mut relocated_to) = (BTreeSet::new(), false);
+        for &(slot, target) in &image.relative_targets {
+            if (addr..reach).contains(&slot) {
+                relocated.insert(slot);
+            }
+            relocated_to |= target == addr;
+            // An empty list's head points to itself, twice.
+            if known.is_none() && target > addr && target < end && slot != target && slot.checked_sub(size) != Some(target) {
+                end = target;
+            }
         }
+        if known.is_none() {
+            // Code reads and writes the fields of an object as it does variables of their own. They
+            // are taken for fields where the same function also refers to the object.
+            let refers = |function: &u64| program.body(*function).iter().any(|&(start, end)| program.refs_in(start, end).any(|reference| reference.to == addr));
+            let object = relocated_to || program.refs_to(addr).any(|reference| !reference.access);
+            let field = |reference: &DataRef| object && reference.access && program.owners(reference.from).iter().any(refers);
+            let strings = &program.analysis.strings;
+            let string = strings.get(strings.partition_point(|string| string.addr <= addr)).map(|string| string.addr);
+            end = string.map_or(end, |string| string.min(end));
+            let begins = |at: &u64| program.refs_to(*at).any(|reference| !field(reference)) || image.symbol_names.contains_key(at);
+            end = (addr + 1..end.min(reach.saturating_add(1))).find(begins).unwrap_or(end);
+        }
+        let stubs = LazyCell::new(|| if image.machine == Machine::Aarch64 { Arm64::plt_stubs(image) } else { X86::<64, false>::plt_stubs(image) });
+        let held = |slot: u64, bytes: &[u8]| {
+            let value = bytes.iter().rev().fold(0, |value, &byte| value << 8 | u64::from(byte));
+            // Without relocations to say so, a value that lies in the image is taken for a pointer.
+            if relocated.contains(&slot) || image.relative_targets.is_empty() && image.section_at(value).is_some() {
+                return Held::Pointer(value);
+            }
+            // What a kernel module takes from the kernel has an address too, which recore gave it:
+            // that of a stub where the module also calls it, and otherwise of memory with its name.
+            let from_kernel = || match image.section_at(value) {
+                _ if !image.kernel_module => None,
+                Some(section) if section.is_stubs() => image.import_slots.get(stubs.get(&value)?),
+                Some(_) => None,
+                None => image.symbol_names.get(&value),
+            };
+            match image.import_slots.get(&slot).or_else(from_kernel) {
+                Some(name) => Held::Import(name),
+                None => Held::Number(value),
+            }
+        };
+        let bytes = image.bytes_from(addr).unwrap_or_default();
+        let slots = bytes.chunks_exact(size as usize).zip((addr..end.min(reach)).step_by(size as usize)).map(|(bytes, slot)| (slot, held(slot, bytes))).collect();
+        Table { slots, end: Some(end).filter(|&end| end <= reach) }
     }
-    while matches!(slots.last(), Some((_, Err(_)))) {
-        slots.pop();
+
+    /// How many slots it has and what they hold, as `20 slots to 0x4978: 4 with a function, 1
+    /// with another pointer`. `None` without a pointer in it.
+    fn count(&self, binary: &Binary) -> Option<String> {
+        let pointers = self.slots.iter().filter(|(_, held)| held.is_pointer()).count();
+        if pointers == 0 {
+            return None;
+        }
+        // A pointer to a Thumb function has its low bit set.
+        let entry = |target: u64| if matches!(binary.program.image.machine, Machine::Arm | Machine::Thumb) { target & !1 } else { target };
+        let functions = self.slots.iter().filter(|(_, held)| matches!(held, Held::Pointer(target) if binary.program.function(entry(*target)).is_some())).count();
+        let imports = self.slots.iter().filter(|(_, held)| matches!(held, Held::Import(_))).count();
+        let end = self.end.map_or_else(|| "or more".to_string(), |end| format!("to {end:#x}"));
+        let counts = [(functions, "a function"), (imports, "an import"), (pointers - functions - imports, "another pointer")];
+        let counts: Vec<String> = counts.into_iter().filter(|(count, _)| *count > 0).map(|(count, what)| format!("{count} with {what}")).collect();
+        Some(format!("{} slot{} {end}: {}", self.slots.len(), if self.slots.len() == 1 { "" } else { "s" }, counts.join(", ")))
     }
-    slots
 }
 
 options! {
@@ -899,15 +983,17 @@ fn strings(binary: &mut Binary, args: Strings) -> Result<String> {
 options! {
     struct Imports {
         pattern: Option<String> = schema::pattern("import name"),
+        limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": "Most rows to return (default all)." }),
     }
 }
 
 fn imports(binary: &mut Binary, args: Imports) -> Result<String> {
     let pattern = args.pattern.as_deref().map(Pattern::new);
     let found: Vec<_> = binary.program.analysis.imports.iter().filter(|i| matches(&i.name, pattern.as_ref())).collect();
+    let limit = args.limit.unwrap_or(found.len());
     let mut out = String::new();
-    writeln!(out, "{} imports", found.len())?;
-    for import in found {
+    writeln!(out, "{} imports{}", found.len(), shown(found.len(), limit))?;
+    for import in found.into_iter().take(limit) {
         let callers = binary.program.users(binary.program.calls_to(import.slot).map(|call| call.at));
         writeln!(out, "{} (slot {:#x}){} called by: {}", import.name, import.slot, if import.noreturn { ", never returns" } else { "" }, labels(binary, &callers, &format!("`xrefs` of {:#x} lists all", import.slot)))?;
     }
@@ -1073,11 +1159,59 @@ fn field_xrefs(binary: &Binary, offset: u64, function: Option<&str>, limit: usiz
     Ok(out)
 }
 
+/// The slots of `table`, one a line with what each holds and `limit` lines at most. Empty slots in
+/// a row share one line, and so do numbers that are too many to be the fields of a struct.
+fn slot_lines(binary: &Binary, table: &Table, limit: usize) -> Result<String> {
+    /// Numbers in a row that still get a line each.
+    const NUMBERS: usize = 4;
+    let program = &binary.program;
+    let start = table.slots[0].0;
+    let mut out = String::new();
+    let kind = |held: Held| match held {
+        Held::Number(0) => 0,
+        Held::Number(_) => 1,
+        _ => 2,
+    };
+    let mut lines = 0;
+    for run in table.slots.chunk_by(|(_, one), (_, next)| kind(*one) == kind(*next)) {
+        let folded = match run[0].1 {
+            Held::Number(0) => Some("empty"),
+            Held::Number(_) if run.len() > NUMBERS => Some("not pointers; `bytes` shows them"),
+            _ => None,
+        };
+        let rows = if folded.is_some() { &run[..1] } else { run };
+        for &(slot, held) in rows {
+            if lines == limit {
+                writeln!(out, "  ... the table goes on; `xrefs` of {slot:#x} reads on")?;
+                return Ok(out);
+            }
+            lines += 1;
+            let at = format!("{slot:#x} +{:#x}", slot - start);
+            match (held, folded) {
+                (_, Some(what)) if run.len() > 1 => writeln!(out, "  {at} to +{:#x}: {} slots {what}", run[run.len() - 1].0 - start, run.len())?,
+                (_, Some(what)) => writeln!(out, "  {at} {what}")?,
+                (Held::Pointer(target), _) => match short_text(&program.image, target).filter(|_| program.string_at(target).is_none() && program.function(target).is_none()) {
+                    // A name too short to be among the strings is still read where a table points to it.
+                    Some(text) => writeln!(out, "  {at} -> {target:#x} text {text:?}")?,
+                    None => writeln!(out, "  {at} -> {target:#x} {}", describe(binary, target))?,
+                },
+                (Held::Import(name), _) => writeln!(out, "  {at} -> import {name}")?,
+                (Held::Number(value), _) => writeln!(out, "  {at} {value:#x}, not a pointer")?,
+            }
+        }
+    }
+    if let (None, Some((last, _))) = (table.end, table.slots.last()) {
+        writeln!(out, "  ... the table may go on; `xrefs` of {:#x} reads on", last + program.image.machine.pointer_size())?;
+    }
+    Ok(out)
+}
+
 fn xrefs(binary: &mut Binary, args: Xrefs) -> Result<String> {
     let addr = match (&args.addr, &args.offset) {
         (Some(addr), None) => addr_arg(addr)?,
         (None, Some(offset)) => return field_xrefs(binary, addr_arg(offset)?, args.function.as_deref(), args.limit.unwrap_or(DEFAULT_LIMIT)),
-        _ => bail!("`xrefs` needs either `addr` or `offset`"),
+        (Some(_), Some(_)) => bail!("`xrefs` takes `addr` or `offset`, not both: `addr` for what refers to an address, `offset` alone for what uses the field at that offset of a structure. For the slot at an offset in a table, give the slot's own address as `addr`"),
+        (None, None) => bail!("`xrefs` needs either `addr` or `offset`"),
     };
     let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
     let program = &binary.program;
@@ -1116,23 +1250,10 @@ fn xrefs(binary: &mut Binary, args: Xrefs) -> Result<String> {
             }
         }
     }
-    let table = if binary.objects().at(addr).is_some() { Vec::new() } else { pointer_table(binary, addr, limit.min(64), 2) };
-    if !table.is_empty() {
-        writeln!(out, "it holds, a slot at a time:")?;
-        for (slot, held) in &table {
-            match held {
-                // A name too short to be among the strings is still read where a table points to it.
-                Ok(target) => match short_text(&program.image, *target).filter(|_| program.string_at(*target).is_none() && program.function(*target).is_none()) {
-                    Some(text) => writeln!(out, "  {slot:#x} -> {target:#x} text {text:?}")?,
-                    None => writeln!(out, "  {slot:#x} -> {target:#x} {}", describe(binary, *target))?,
-                },
-                Err(value) => writeln!(out, "  {slot:#x} {value:#x}, not a pointer")?,
-            }
-        }
-        if table.len() == limit.min(64) {
-            let next = table.last().expect("not empty").0 + program.image.machine.pointer_size();
-            writeln!(out, "  ... the table may go on; `xrefs` of {next:#x} reads on")?;
-        }
+    let table = Table::at(binary, addr, LONGEST);
+    if let Some(count) = table.count(binary).filter(|_| binary.objects().at(addr).is_none()) {
+        writeln!(out, "it holds {count}")?;
+        out += &slot_lines(binary, &table, limit)?;
     }
     if count == 0 {
         writeln!(out, "nothing refers to it directly")?;
@@ -1294,13 +1415,17 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
 options! {
     struct Bytes {
         addr: String = schema::addr("Address of the first byte"),
-        len: Option<usize> = json!({ "type": "integer", "minimum": 1, "maximum": MAX_BYTES, "description": "Number of bytes (default 256)." }),
+        len: Option<usize> = json!({ "type": "integer", "minimum": 1, "maximum": MAX_BYTES, "description": "Number of bytes (default 256, or to the end of a longer table of pointers)." }),
     }
 }
 
 fn bytes(binary: &mut Binary, args: Bytes) -> Result<String> {
     let addr = addr_arg(&args.addr)?;
-    let len = args.len.unwrap_or(256);
+    let len = args.len.unwrap_or_else(|| {
+        let table = Table::at(binary, addr, LONGEST);
+        let end = table.end.filter(|_| table.slots.iter().any(|(_, held)| held.is_pointer())).unwrap_or(addr);
+        ((end - addr) as usize).clamp(256, MAX_BYTES)
+    });
     ensure!((1..=MAX_BYTES).contains(&len), "`len` must be between 1 and {MAX_BYTES}");
     let image = &binary.program.image;
     let Some(section) = image.section_at(addr) else {
@@ -1359,7 +1484,13 @@ fn addr(binary: &mut Binary, args: Addr) -> Result<String> {
         Some(start) => format!("file offset {:#x}", start + (addr - section.addr)),
         None => "not stored in the file as mapped".into(),
     };
-    Ok(format!("address {addr:#x}, {stored}, in {}: {}\n", section.name, describe(binary, addr)))
+    let mut out = format!("address {addr:#x}, {stored}, in {}: {}\n", section.name, describe(binary, addr));
+    // A short one is told whole above.
+    let table = Table::at(binary, addr, LONGEST);
+    if let Some(count) = table.count(binary).filter(|_| table.slots.len() > RECORD) {
+        writeln!(out, "a table of {count}; `xrefs` lists them")?;
+    }
+    Ok(out)
 }
 
 options! {

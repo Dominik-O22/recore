@@ -53,6 +53,9 @@ fn answers_queries_and_reports_bad_input_as_tool_errors() {
     assert!(client.tool("bytes", json!({ "addr": "0" })).unwrap_err().contains("has no bytes"));
     assert!(client.tool("xrefs", json!({ "addr": "main" })).unwrap_err().contains("not a hex address"));
     assert!(client.tool("xrefs", json!({})).unwrap_err().contains("needs either `addr` or `offset`"));
+    assert!(client.tool("xrefs", json!({ "addr": entry, "offset": "8" })).unwrap_err().contains("takes `addr` or `offset`, not both"));
+    let few = client.tool("imports", json!({ "limit": 1 })).unwrap();
+    assert!(few.lines().count() == 2 && few.contains(" imports (1 of "), "{few}");
     let missing = client.request("tools/call", json!({ "name": "summary", "arguments": { "path": "/nonexistent/binary" } }));
     assert_eq!(missing["result"]["isError"], true);
     assert!(missing["result"]["content"][0]["text"].as_str().unwrap().contains("cannot read /nonexistent/binary"));
@@ -290,10 +293,40 @@ fn a_named_struct_reaches_a_caller_and_outlives_the_server() {
 
 #[test]
 fn data_is_told_by_what_its_pointers_reach() {
-    // The fixture's first method record: its name, its function, a number and its documentation.
+    // The fixture's first method record: its name, its function, a number and its documentation. It
+    // opens a table of four records of four slots, the last of them empty.
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/tables.elf");
     let record = Client::start().tool("addr", json!({ "path": path, "addr": "0x3d60" })).unwrap();
-    assert_eq!(record, "address 0x3d60, file offset 0x2d60, in .data.rel.ro: .data.rel.ro holding {\"twice\", function 0x11b0, 0x8, \"Return the value doubled.\", ...}\n");
+    assert_eq!(record, "address 0x3d60, file offset 0x2d60, in .data.rel.ro: .data.rel.ro holding {\"twice\", function 0x11b0, 0x8, \"Return the value doubled.\", ...}\na table of 16 slots to 0x3de0: 3 with a function, 6 with another pointer; `xrefs` lists them\n");
+}
+
+#[test]
+fn a_table_of_pointers_is_told_to_its_end() {
+    // The fixture's first table: empty slots in the middle, slots the kernel fills, a field the
+    // code reads on its own, and another table right behind its last slot.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ops.o");
+    let table = json!({ "path": path, "addr": "0xffffffffc0000048" });
+    let mut client = Client::start();
+    let told = client.tool("addr", table.clone()).unwrap();
+    assert!(told.ends_with(", ...}\na table of 47 slots to 0xffffffffc00001c0: 2 with a function, 3 with an import; `xrefs` lists them\n"), "{told}");
+    let listed = client.tool("xrefs", table.clone()).unwrap();
+    let slots = "it holds 47 slots to 0xffffffffc00001c0: 2 with a function, 3 with an import
+  0xffffffffc0000048 +0x0 -> import owner
+  0xffffffffc0000050 +0x8 -> 0xffffffffc000002c function 0xffffffffc000002c
+  0xffffffffc0000058 +0x10 -> import seq_read
+  0xffffffffc0000060 +0x18 -> import seq_release
+  0xffffffffc0000068 +0x20 to +0x58: 8 slots empty
+  0xffffffffc00000a8 +0x60 -> 0xffffffffc0000030 function 0xffffffffc0000030
+  0xffffffffc00000b0 +0x68 0x6, not a pointer
+  0xffffffffc00000b8 +0x70 to +0x170: 33 slots empty
+";
+    assert!(listed.ends_with(slots), "{listed}");
+    let mut part = table.clone();
+    part["limit"] = json!(4);
+    let part = client.tool("xrefs", part).unwrap();
+    assert!(part.ends_with("+0x18 -> import seq_release\n  ... the table goes on; `xrefs` of 0xffffffffc0000068 reads on\n"), "{part}");
+    // Longer than the 256 bytes shown of anything else.
+    assert!(client.tool("bytes", table).unwrap().starts_with("376 bytes at"));
 }
 
 #[test]

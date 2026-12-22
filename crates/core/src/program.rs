@@ -47,14 +47,16 @@ fn target_addr(target: CallTarget) -> u64 {
 
 /// What a listing is narrowed by: a regular expression matched anywhere in the text, ignoring
 /// case, or the text as it is written. `chr() arg` is a valid expression that finds only
-/// "chr arg", and `c++` is not one at all; both also find what they spell.
+/// "chr arg", and `c++` is not one at all; both also find what they spell. `a\|b` finds either, as
+/// it does in `grep`.
 pub struct Pattern(regex::Regex);
 
 impl Pattern {
     pub fn new(pattern: &str) -> Pattern {
         let build = |source: &str| regex::RegexBuilder::new(source).case_insensitive(true).build();
         let written = regex::escape(pattern);
-        Pattern(build(&format!("(?:{pattern})|{written}")).or_else(|_| build(&written)).expect("an escaped pattern is valid"))
+        let either = pattern.replace(r"\|", "|");
+        Pattern(build(&format!("(?:{either})|{written}")).or_else(|_| build(&written)).expect("an escaped pattern is valid"))
     }
 
     pub fn matches(&self, text: &str) -> bool {
@@ -309,5 +311,7 @@ mod tests {
         assert!(Pattern::new("c++").matches("libc++abi"));
         assert!(Pattern::new("^xml_parse").matches("XML_ParseBuffer"));
         assert!(!Pattern::new("^xml_parse").matches("_XML_Parse"));
+        let either = Pattern::new(r"malloc\|free");
+        assert!(either.matches("kfree") && either.matches(r"malloc\|free") && !either.matches("realloc"));
     }
 }
