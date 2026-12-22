@@ -297,7 +297,7 @@ fn data_is_told_by_what_its_pointers_reach() {
     // opens a table of four records of four slots, the last of them empty.
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/tables.elf");
     let record = Client::start().tool("addr", json!({ "path": path, "addr": "0x3d60" })).unwrap();
-    assert_eq!(record, "address 0x3d60, file offset 0x2d60, in .data.rel.ro: .data.rel.ro holding {\"twice\", function 0x11b0, 0x8, \"Return the value doubled.\", ...}\na table of 16 slots to 0x3de0: 3 with a function, 6 with another pointer; `xrefs` lists them\n");
+    assert_eq!(record, "address 0x3d60, file offset 0x2d60, in .data.rel.ro: .data.rel.ro holding {\"twice\", function 0x11b0, 0x8, \"Return the value doubled.\", ...}\na table of 16 slots to the end of .data.rel.ro, at 0x3de0: 3 with a function, 6 with another pointer; `xrefs` lists them\n");
 }
 
 #[test]
@@ -308,9 +308,9 @@ fn a_table_of_pointers_is_told_to_its_end() {
     let table = json!({ "path": path, "addr": "0xffffffffc0000048" });
     let mut client = Client::start();
     let told = client.tool("addr", table.clone()).unwrap();
-    assert!(told.ends_with(", ...}\na table of 47 slots to 0xffffffffc00001c0: 2 with a function, 3 with an import; `xrefs` lists them\n"), "{told}");
+    assert!(told.ends_with(", ...}\na table of 47 slots to the next name or reference, at 0xffffffffc00001c0: 2 with a function, 3 with an import; `xrefs` lists them\n"), "{told}");
     let listed = client.tool("xrefs", table.clone()).unwrap();
-    let slots = "it holds 47 slots to 0xffffffffc00001c0: 2 with a function, 3 with an import
+    let slots = "it holds 47 slots to the next name or reference, at 0xffffffffc00001c0: 2 with a function, 3 with an import
   0xffffffffc0000048 +0x0 -> import owner
   0xffffffffc0000050 +0x8 -> 0xffffffffc000002c function 0xffffffffc000002c
   0xffffffffc0000058 +0x10 -> import seq_read
@@ -327,6 +327,10 @@ fn a_table_of_pointers_is_told_to_its_end() {
     assert!(part.ends_with("+0x18 -> import seq_release\n  ... the table goes on; `xrefs` of 0xffffffffc0000068 reads on\n"), "{part}");
     // Longer than the 256 bytes shown of anything else.
     assert!(client.tool("bytes", table).unwrap().starts_with("376 bytes at"));
+    // A slot of the loader's table, which `say` calls `puts` through, is not a table.
+    let puts = json!({ "path": concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/tail.so"), "addr": "0x4000" });
+    assert!(!client.tool("xrefs", puts.clone()).unwrap().contains("it holds"));
+    assert!(!client.tool("addr", puts).unwrap().contains("a table of"));
 }
 
 #[test]

@@ -777,6 +777,18 @@ struct Table<'a> {
     slots: Vec<(u64, Held<'a>)>,
     /// Where something else begins, or `None` when the table goes on past the slots read.
     end: Option<u64>,
+    /// How far to trust `end`.
+    extent: Extent,
+}
+
+enum Extent {
+    /// The table says itself how long it is.
+    Known,
+    /// The next address that something names or refers to, or the end of the section.
+    Next,
+    /// The same, and nothing refers to the table's own address either. The tables after it may
+    /// be as unknown, and are then counted with it.
+    Unreferenced,
 }
 
 impl<'a> Table<'a> {
@@ -787,7 +799,11 @@ impl<'a> Table<'a> {
     fn at(binary: &'a Binary, addr: u64, longest: usize) -> Table<'a> {
         let program = &binary.program;
         let image = &program.image;
-        let Some(section) = image.section_at(addr).filter(|section| !section.executable) else { return Table { slots: Vec::new(), end: Some(addr) } };
+        // An import the program calls through is a slot of the loader's table, and not a table.
+        let import = image.import_slots.contains_key(&addr) && program.calls_to(addr).next().is_some();
+        let Some(section) = image.section_at(addr).filter(|section| !section.executable && !import) else {
+            return Table { slots: Vec::new(), end: Some(addr), extent: Extent::Known };
+        };
         let size = image.machine.pointer_size();
         let reach = addr.saturating_add(longest as u64 * size);
         let vtable = || program.analysis.classes.iter().find(|class| class.vtable == addr && !class.objc).map(|class| addr + class.methods.len() as u64 * size);
@@ -823,7 +839,9 @@ impl<'a> Table<'a> {
             let value = bytes.iter().rev().fold(0, |value, &byte| value << 8 | u64::from(byte));
             // Without relocations to say so, a value that lies in the image is taken for a pointer.
             if relocated.contains(&slot) || image.relative_targets.is_empty() && image.section_at(value).is_some() {
-                return Held::Pointer(value);
+                // A pointer to a Thumb function has its low bit set.
+                let thumb = matches!(image.machine, Machine::Arm | Machine::Thumb) && image.is_code(value & !1);
+                return Held::Pointer(if thumb { value & !1 } else { value });
             }
             // What a kernel module takes from the kernel has an address too, which recore gave it:
             // that of a stub where the module also calls it, and otherwise of memory with its name.
@@ -840,24 +858,33 @@ impl<'a> Table<'a> {
         };
         let bytes = image.bytes_from(addr).unwrap_or_default();
         let slots = bytes.chunks_exact(size as usize).zip((addr..end.min(reach)).step_by(size as usize)).map(|(bytes, slot)| (slot, held(slot, bytes))).collect();
-        Table { slots, end: Some(end).filter(|&end| end <= reach) }
+        let named = relocated_to || image.symbol_names.contains_key(&addr) || program.refs_to(addr).next().is_some();
+        let extent = if known.is_some() { Extent::Known } else if named { Extent::Next } else { Extent::Unreferenced };
+        Table { slots, end: Some(end).filter(|&end| end <= reach), extent }
     }
 
-    /// How many slots it has and what they hold, as `20 slots to 0x4978: 4 with a function, 1
-    /// with another pointer`. `None` without a pointer in it.
+    /// How many slots it has and what they hold, as `20 slots to the next name or reference, at
+    /// 0x4978: 4 with a function, 1 with another pointer`. `None` without a pointer in it.
     fn count(&self, binary: &Binary) -> Option<String> {
         let pointers = self.slots.iter().filter(|(_, held)| held.is_pointer()).count();
         if pointers == 0 {
             return None;
         }
-        // A pointer to a Thumb function has its low bit set.
-        let entry = |target: u64| if matches!(binary.program.image.machine, Machine::Arm | Machine::Thumb) { target & !1 } else { target };
-        let functions = self.slots.iter().filter(|(_, held)| matches!(held, Held::Pointer(target) if binary.program.function(entry(*target)).is_some())).count();
+        let functions = self.slots.iter().filter(|(_, held)| matches!(held, Held::Pointer(target) if binary.program.function(*target).is_some())).count();
         let imports = self.slots.iter().filter(|(_, held)| matches!(held, Held::Import(_))).count();
-        let end = self.end.map_or_else(|| "or more".to_string(), |end| format!("to {end:#x}"));
+        let section = |end: u64| binary.program.image.section_at(self.slots[0].0).filter(|section| section.end() == end);
+        let end = match (self.end, &self.extent) {
+            (None, _) => "or more".into(),
+            (Some(end), Extent::Known) => format!("to {end:#x}"),
+            (Some(end), _) => match section(end) {
+                Some(section) => format!("to the end of {}, at {end:#x}", section.name),
+                None => format!("to the next name or reference, at {end:#x}"),
+            },
+        };
+        let several = if matches!(self.extent, Extent::Unreferenced) && self.slots.len() > 1 { "; nothing refers to this address, so they may be several tables" } else { "" };
         let counts = [(functions, "a function"), (imports, "an import"), (pointers - functions - imports, "another pointer")];
         let counts: Vec<String> = counts.into_iter().filter(|(count, _)| *count > 0).map(|(count, what)| format!("{count} with {what}")).collect();
-        Some(format!("{} slot{} {end}: {}", self.slots.len(), if self.slots.len() == 1 { "" } else { "s" }, counts.join(", ")))
+        Some(format!("{} slot{} {end}: {}{several}", self.slots.len(), if self.slots.len() == 1 { "" } else { "s" }, counts.join(", ")))
     }
 }
 
@@ -1415,7 +1442,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
 options! {
     struct Bytes {
         addr: String = schema::addr("Address of the first byte"),
-        len: Option<usize> = json!({ "type": "integer", "minimum": 1, "maximum": MAX_BYTES, "description": "Number of bytes (default 256, or to the end of a longer table of pointers)." }),
+        len: Option<usize> = json!({ "type": "integer", "minimum": 1, "maximum": MAX_BYTES, "description": "Number of bytes (default 256, or to the end of a longer table of pointers, up to 1024)." }),
     }
 }
 
@@ -1424,7 +1451,7 @@ fn bytes(binary: &mut Binary, args: Bytes) -> Result<String> {
     let len = args.len.unwrap_or_else(|| {
         let table = Table::at(binary, addr, LONGEST);
         let end = table.end.filter(|_| table.slots.iter().any(|(_, held)| held.is_pointer())).unwrap_or(addr);
-        ((end - addr) as usize).clamp(256, MAX_BYTES)
+        ((end - addr) as usize).clamp(256, 1024)
     });
     ensure!((1..=MAX_BYTES).contains(&len), "`len` must be between 1 and {MAX_BYTES}");
     let image = &binary.program.image;
