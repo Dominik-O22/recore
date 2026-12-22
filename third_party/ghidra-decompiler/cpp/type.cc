@@ -1230,8 +1230,9 @@ bool TypePointer::isPtrsubMatching(int8 off,int8 extra,int8 multiplier) const
 
 /// recore: A constant step out of a struct reaches what the struct is a member of, as a downcast and
 /// `container_of` do, far more often than another element of an array of it. A data-type that is
-/// known to lie in arrays and in nothing else is the exception, up to 64 KB away. A larger constant
-/// is the address of the table the element lies in, taken from the pointer for the element's index.
+/// known to lie in arrays and in nothing else is the exception, up to 64 KB ahead and 4 KB back.
+/// Further back is most often the address of the table the element lies in, taken from the pointer
+/// for the element's index, which is small in a program that is linked at 0.
 /// \param off is the offset in bytes
 /// \return \b true if \b this points to a struct or union of known size that does not have the offset
 /// and is no element of an array
@@ -1241,7 +1242,7 @@ bool TypePointer::isLeftBy(int8 off) const
   type_metatype meta = ptrto->getMetatype();
   if (meta != TYPE_STRUCT && meta != TYPE_UNION) return false;
   if (ptrto->isVariableLength() || ptrto->getAlignSize() == 0) return false;
-  if (ptrto->isElement() && off > -0x10000 && off < 0x10000) return false;
+  if (ptrto->isElement() && off > -0x1000 && off < 0x10000) return false;
   return off < 0 || off >= ptrto->getAlignSize();
 }
 

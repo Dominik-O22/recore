@@ -20,6 +20,21 @@ namespace ghidra {
 
 // Funcdata members pertaining directly to ops
 
+/// recore: Let the given PTRSUB print, and what reads or writes through it, after it was folded into
+/// the expression of a bitfield that it no longer leads to.
+/// \param op is the PTRSUB
+void Funcdata::opUnfoldPtrsub(PcodeOp *op)
+
+{
+  op->clearFlag(PcodeOp::nonprinting);
+  const Varnode *vn = op->getOut();
+  for(list<PcodeOp *>::const_iterator iter=vn->beginDescend();iter!=vn->endDescend();++iter) {
+    PcodeOp *use = *iter;
+    if (use->code() == CPUI_LOAD) use->clearFlag(PcodeOp::nonprinting);
+    else if (use->code() == CPUI_STORE) use->clearAdditionalFlag(PcodeOp::special_print);
+  }
+}
+
 /// \param op is the given PcodeOp
 /// \param opc is the op-code to set
 void Funcdata::opSetOpcode(PcodeOp *op,OpCode opc)

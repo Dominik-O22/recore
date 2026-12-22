@@ -694,11 +694,13 @@ fn a_store_into_a_struct_of_no_size_is_split_where_it_points() {
 /// `struct item { int8 a, b; }`, `struct table { item head; item rows[4]; }`, `fetch_t`, a
 /// function type, `struct ops { fetch_t *fetch, *store; }`, `struct flags { uint1 low:3, high:5; }`,
 /// `struct packet { packet *next; int8 length; flags bits; }`, `union slot { item whole; ops other; }`
-/// and `struct frame { slot *base, *top, spare; }`; `struct cell { int8 a, b; }`, `struct both { int8 a, b; }`
-/// and `union value { int8 number; item *at; }`. The table also has `cell cells[4]`, a global, and
-/// `struct holder { both one; both more[4]; }`, which the session is not given.
+/// and `struct frame { slot *base, *top, spare; }`; `struct cell { int8 a, b; }`,
+/// `struct both { int8 a, b; }`, `union value { int8 number; item *at; }`,
+/// `struct tail { uint1 rest[]; }` and `struct tailed { int8 a, b; tail tail; }`. The table also
+/// has the types `cell[4]` and `tailed[2]`, and `struct holder { both one; both more[4]; }`, which
+/// the session is not given.
 fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> String {
-    use recore_decomp::types::{Base, Field, Global, Named, Prototype, Type, Types, Writer};
+    use recore_decomp::types::{Base, Field, Named, Prototype, Type, Types, Writer};
     let mut types = Types::new(8);
     let number = types.add(Type::Base { base: Base::Int, size: 8 });
     let byte = types.add(Type::Base { base: Base::Uint, size: 1 });
@@ -727,8 +729,7 @@ fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> 
     types.set_fields(frame, vec![field("base", 0, base), field("top", 8, base), field("spare", 16, slot)]);
     let cell = types.named(Named::Struct, "cell", 16).0;
     types.set_fields(cell, vec![field("a", 0, number), field("b", 8, number)]);
-    let cells = types.add(Type::Array { element: cell, count: 4 });
-    types.globals.push(Global { addr: 0x9000, name: "cells".into(), kind: cells });
+    types.add(Type::Array { element: cell, count: 4 });
     let both = types.named(Named::Struct, "both", 16).0;
     types.set_fields(both, vec![field("a", 0, number), field("b", 8, number)]);
     let more = types.add(Type::Array { element: both, count: 4 });
@@ -737,11 +738,12 @@ fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> 
     let value = types.named(Named::Union, "value", 8).0;
     let at = types.add(Type::Pointer(item));
     types.set_fields(value, vec![field("number", 0, number), field("at", 0, at)]);
+    let tail = types.named(Named::Struct, "tail", 0).0;
+    let rest = types.add(Type::Array { element: byte, count: 0 });
+    types.set_fields(tail, vec![field("rest", 0, rest)]);
     let tailed = types.named(Named::Struct, "tailed", 16).0;
-    let tail = types.add(Type::Array { element: byte, count: 0 });
     types.set_fields(tailed, vec![field("a", 0, number), field("b", 8, number), field("tail", 16, tail)]);
-    let two = types.add(Type::Array { element: tailed, count: 2 });
-    types.globals.push(Global { addr: 0x9100, name: "two".into(), kind: two });
+    types.add(Type::Array { element: tailed, count: 2 });
     let mut writer = Writer::new(&types);
     for id in [table, ops, packet, frame, cell, both, value, tailed] {
         writer.named(id);
@@ -805,7 +807,7 @@ fn a_step_off_what_only_arrays_hold_keeps_its_index() {
     // One that is a member as well can be reached from there.
     let c_text = after("extern int8 f(both *top);");
     assert!(c_text.contains("*(int8 *)((int8)top + 0x28)"), "{c_text}");
-    // What follows a struct that ends in an open array is what that array holds.
+    // What follows a struct that holds an open array is what that array holds.
     let c_text = after("extern int8 f(tailed *top);");
     assert!(c_text.contains("*(int8 *)((int8)top + 0x28)"), "{c_text}");
 }
@@ -813,10 +815,10 @@ fn a_step_off_what_only_arrays_hold_keeps_its_index() {
 /// `p - table` is how a program gets an element's index, and the table's address is no step.
 #[test]
 fn the_address_of_a_table_taken_from_a_pointer_is_no_index() {
-    // mov x8, #0x9008; movk x8, #0x41, lsl #16; sub x0, x0, x8; asr x0, x0, #4; ret
-    let words = [0xd292_0108, 0xf2a0_0828, 0xcb08_0000, 0x9344_fc00, 0xd65f_03c0];
+    // mov x8, #0x4028; sub x0, x0, x8; asr x0, x0, #4; ret
+    let words = [0xd288_0508, 0xcb08_0000, 0x9344_fc00, 0xd65f_03c0];
     let c_text = stepping(&words, &[], &["extern int8 f(cell *at);"]);
-    assert!(c_text.contains("(int8)at + -0x419008 >> 4"), "{c_text}");
+    assert!(c_text.contains("(int8)at + -0x4028 >> 4"), "{c_text}");
 }
 
 /// The load and the store share the operation that computes their address, which is freed once.

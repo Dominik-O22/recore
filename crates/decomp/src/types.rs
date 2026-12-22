@@ -329,7 +329,7 @@ fn base_name(base: Base, size: u64) -> String {
 ///
 /// A union that is in nothing is what a stack or a program is made of, as yacc's `YYSTYPE` and
 /// Lua's `StackValue` are, and memory from an allocator is no array the table shows. A struct that
-/// ends in an array of no size is left out, since that array follows it and not another of it.
+/// holds an array of no size is left out: what follows it is most often what that array holds.
 ///
 /// This reads the whole table, and not what a session has been given of it, so that the C of a
 /// function does not depend on the functions decompiled before it.
@@ -358,16 +358,29 @@ fn elements(types: &Types) -> Vec<bool> {
             _ => {}
         }
     }
-    in_array.iter().zip(member).enumerate().map(|(id, (&in_array, member))| in_array && !member && !open_ended(types, id as TypeId, 8)).collect()
+    let open = open_ended(types);
+    (0..types.types.len()).map(|id| in_array[id] && !member[id] && !open[id]).collect()
 }
 
-/// Whether the struct or union at `id` holds an array of no size, within `depth` structs.
-fn open_ended(types: &Types, id: TypeId, depth: u32) -> bool {
-    match types.get(types.untypedef(id)) {
-        Type::Array { count: 0, .. } => true,
-        Type::Composite { fields, .. } if depth > 0 => fields.iter().any(|field| open_ended(types, field.kind, depth - 1)),
-        _ => false,
+/// For each entry, whether it is a struct or union that holds an array of no size, itself or in a
+/// struct or union within it. Each pass goes at least one level further out, and the passes are
+/// few, so that no table makes this slow.
+fn open_ended(types: &Types) -> Vec<bool> {
+    let mut open = vec![false; types.types.len()];
+    for _ in 0..8 {
+        let mut more = false;
+        for (id, kind) in types.types.iter().enumerate() {
+            let Type::Composite { fields, .. } = kind else { continue };
+            if !open[id] && fields.iter().map(|field| types.untypedef(field.kind)).any(|kind| open[kind as usize] || matches!(types.get(kind), Type::Array { count: 0, .. })) {
+                open[id] = true;
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
     }
+    open
 }
 
 /// Writes what a session is to know as the XML [`crate::Session::add_types`] takes. Every type

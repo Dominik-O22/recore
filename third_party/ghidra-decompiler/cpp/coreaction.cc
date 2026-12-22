@@ -2866,6 +2866,10 @@ int4 ActionSetCasts::apply(Funcdata &data)
     BlockBasic *bb = (BlockBasic *)basicblocks.getBlock(j);
     for(iter=bb->beginOp();iter!=bb->endOp();++iter) {
       op = *iter;
+      // recore: a PTRSUB whose pointer has another type by now leads to no bitfield, so what was folded
+      // into one is printed after all, and needs its casts.
+      if (op->code() == CPUI_PTRSUB && !op->getIn(0)->getTypeReadFacing(op)->isPtrsubMatching(op->getIn(1)->getOffset(),0,0))
+	data.opUnfoldPtrsub(op);
       if (op->notPrinted()) continue;
       OpCode opc = op->code();
       if (opc == CPUI_CAST) continue;

@@ -108,20 +108,21 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `TypeOpIntAdd::propagateAddIn2Out`, and `cpp/ruleaction.cc`, `AddTreeState::calcSubtype`: a
   constant added to a pointer to a struct or union that leads out of it stays arithmetic on
   bytes, and says nothing of the type of what is there. Upstream takes the struct for an element
-  of an array and prints `p[3].member`. In a kernel that is rarely one: the pointer is to the first
-  member of a larger struct (a `sock` of a `tcp_sock`), or to a `list_head` inside one. An index
-  known only at run time still steps over elements, and so does a constant within an array that
-  the pointer's container is known to hold. So does a constant multiple of the struct's
+  of an array and prints `p[3].member`. In a kernel that is rarely one: the pointer is to the
+  first member of a larger struct (a `sock` of a `tcp_sock`), or to a `list_head` inside one. An
+  index known only at run time still steps over elements, and so does a constant within an array
+  that the pointer's container is known to hold. So does a constant multiple of the struct's
   size whose result something else takes for a pointer to the same struct, such as the loop that
   comes back with it (`AddTreeState::stepsToElement`). A struct or union with the attribute
-  `element="true"` is left out of the rule, and its pointers step as upstream's do: `bpf_insn` in
-  a kernel, or the values on an interpreter's stack (`Datatype::isElement`), up to 64 KB away, so
-  that `p - table` names no element. `crates/decomp` sets it on what the binary's types hold in
-  arrays and never as a member, and on a union they hold in nothing, but on nothing that ends in an
-  array of no size. The cost is that `p[1].member` of a real array prints as bytes where the struct
-  is a member of another too, as Duktape's `duk_tval` is, or where no type shows an array of it.
-  And memory allocated behind one element of a static array still prints as the next element, as
-  in sqlite's `vfstrace_register`. Marked with `recore:` comments.
+  `element="true"` is left out of the rule, and its pointers step as upstream's do: `bpf_insn`
+  in a kernel, or the values on an interpreter's stack (`Datatype::isElement`), up to 64 KB
+  ahead and 4 KB back, so that `p - table` names no element unless the table is lower than that.
+  `crates/decomp` sets it on what the binary's types hold in arrays and never as a member, and
+  on a union they hold in nothing, but on nothing that holds an array of no size. The cost is
+  that `p[1].member` of a real array prints as bytes where the struct is a member of another
+  too, as Duktape's `duk_tval` is, or where no type shows an array of it. And memory allocated
+  behind one element of a static array still prints as the next element, as in sqlite's
+  `vfstrace_register`. Marked with `recore:` comments.
 
 - `cpp/type.hh` and `cpp/type.cc`, `TypeCode::isOffsetValid`: removed, so a PTRSUB off a pointer
   to a function is undone, as one off a number is. A variable can be typed as a pointer to a
@@ -135,10 +136,11 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   print that one, but it got no casts, so where its input's variable has another type, such as
   `void *`, the printer throws. Marked with `recore:` comments.
 
-- `cpp/printc.cc`, `PrintC::opPtrsub`: a PTRSUB off what is no pointer prints as an addition, where
-  upstream throws `PTRSUB off of non-pointer type`. A PTRSUB that was folded into a bitfield's store
-  gets no casts, and it prints after all if the pointer's type changes later. Marked with a
-  `recore:` comment.
+- `cpp/coreaction.cc`, `ActionSetCasts::apply`, and `cpp/funcdata.hh` and `cpp/funcdata_op.cc`,
+  `opUnfoldPtrsub`: a PTRSUB folded into the load or store of a bitfield is not printed and gets no
+  casts. Where its pointer has another type by the time casts are set, it leads to no bitfield, the
+  printer prints it after all, and upstream throws `PTRSUB off of non-pointer type`. It is unfolded
+  first now, with the loads and stores through it. Marked with `recore:` comments.
 
 - `cpp/subflow.hh` and `cpp/subflow.cc`, `SplitDatatype::RootPointer::freePointerChain`: where a
   struct is loaded and stored back through one pointer, the load and the store share the operations
