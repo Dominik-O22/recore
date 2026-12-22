@@ -90,6 +90,8 @@ struct RdDecompiled {
   size_t global_count;
   // What the C names at each load and store, if rd_set_members asked for it: see `dump_members`.
   const char *members;
+  // The prototypes that say which argument of a call is which: see `telling_prototypes`.
+  const char *prototypes;
 };
 
 // What struct recovery hands to recore and gets back: see `recover_structs`, and
@@ -639,7 +641,7 @@ struct RdSession {
   map<const Datatype *, bool> recovered;
 
   // Backing storage for the last RdDecompiled, listing and type layout.
-  string c_text, return_type, flow, locals, members, text;
+  string c_text, return_type, flow, locals, members, prototypes, text;
   vector<string> strings;
   vector<RdParam> params;
   vector<RdGlobal> globals;
@@ -1317,6 +1319,44 @@ static vector<RdGlobal> globals_of(const RdSession *session, const Funcdata *fd)
   }
   vector<RdGlobal> out;
   for (const pair<const uint64_t, RdGlobal> &global : found) out.push_back(global.second);
+  return out;
+}
+
+// The functions `fd` calls with a constant that could be one of several parameters, such as the
+// flags or the size of an allocation: a line each, of the name, a tab, and the prototype with its
+// parameter names. Two parameters can be taken for each other when both are numbers, and a
+// prototype tells them apart only if it was given names, not the engine's own `param_1`.
+static string telling_prototypes(const Funcdata *fd) {
+  string out;
+  set<const Funcdata *> told;
+  const auto named = [](const ProtoParameter *param) { return param->isNameLocked() && param->getName().compare(0, 6, "param_") != 0; };
+  const auto declared = [](const Datatype *type, const string &name) {
+    const string text = type_name(type);
+    return text + (name.empty() || text.back() == '*' ? "" : " ") + name;
+  };
+  for (int4 i = 0; i < fd->numCalls(); ++i) {
+    const FuncCallSpecs *call = fd->getCallSpecs(i);
+    const Funcdata *callee = call->getFuncdata();
+    if (callee == nullptr) continue;
+    const FuncProto &proto = callee->getFuncProto();
+    const PcodeOp *op = call->getOp();
+    int4 numbers = 0;
+    bool constant = false;
+    for (int4 j = 0; j < proto.numParams(); ++j) {
+      const ProtoParameter *param = proto.getParam(j);
+      const uint32_t kind = kind_of(param->getType());
+      if ((kind != RD_KIND_INT && kind != RD_KIND_FLOAT) || !named(param)) continue;
+      ++numbers;
+      constant |= j + 1 < op->numInput() && op->getIn(j + 1)->isConstant();
+    }
+    if (numbers < 2 || !constant || !told.insert(callee).second) continue;
+    out += call->getName() + '\t' + declared(proto.getOutputType(), call->getName()) + '(';
+    for (int4 j = 0; j < proto.numParams(); ++j) {
+      const ProtoParameter *param = proto.getParam(j);
+      out += (j == 0 ? "" : ", ") + declared(param->getType(), named(param) ? param->getName() : "");
+    }
+    out += proto.isDotdotdot() ? ", ...)\n" : ")\n";
+  }
   return out;
 }
 
@@ -3407,6 +3447,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     ostringstream members;
     if (session->want_members) dump_members(session, fd, members);
     session->members = members.str();
+    session->prototypes = session->print_c ? telling_prototypes(fd) : "";
 
     const FuncProto &proto = fd->getFuncProto();
     session->return_type = type_name(proto.getOutputType());
@@ -3470,6 +3511,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     }
     out->flow = session->flow.c_str();
     out->members = session->members.c_str();
+    out->prototypes = session->prototypes.c_str();
     out->locals = session->locals.c_str();
     spills = spills_a_register_param(fd);
     out->flags = (fd->hasBadData() ? RD_BAD_DATA : 0) |

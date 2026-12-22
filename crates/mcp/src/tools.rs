@@ -204,7 +204,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
             "What refers to an address, or with `offset` what uses a field of a structure. For an address: call sites if it is a function or an import slot, and the instructions that read or write it or take its address, with the function each is in. If the address holds pointers, such as a vtable, a table of strings or a struct of functions, lists each slot to the end of the table with its offset and what it points to, empty slots in a row as one line. In a Linux kernel with BTF, a table of functions whose prototypes say which struct it is, such as a `file_operations`, lists each by its member: `.unlocked_ioctl -> binder_ioctl`.",
             xrefs,
         ),
-        on_binary("decompile", "Decompiles functions to C with Ghidra's decompiler. A function that crashes the decompiler or runs out of time is reported and the others still come back.", decompile),
+        on_binary("decompile", "Decompiles functions to C with Ghidra's decompiler. After a function come the prototypes that say which argument is which, one line for each callee that is passed a constant and takes several numbers. A function that crashes the decompiler or runs out of time is reported and the others still come back.", decompile),
         on_binary(
             "unnamed",
             "The data addresses the code reads or writes that have no name, the most accessed first, with how many instructions read and write each and the functions they are in. In firmware these are the chip's registers and the program's variables: name the first few with `rename`, or in the names file of the layout, and the code that uses them reads by name.",
@@ -1422,7 +1422,14 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
                 for (addr, comment) in comments(binary, &binary.program.body(entry)).into_iter().filter(|(_, comment)| !text.contains(comment)) {
                     writeln!(out, "// {addr:#x}: {comment}")?;
                 }
-                writeln!(out, "{}\n", text.trim_matches('\n'))?;
+                writeln!(out, "{}", text.trim_matches('\n'))?;
+                // With `around`, only those of the calls it shows.
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                let shown = |name: &str| text.match_indices(name).any(|(at, _)| !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word));
+                for (_, prototype) in record.prototypes.iter().filter(|(name, _)| shown(name)) {
+                    writeln!(out, "// {prototype}")?;
+                }
+                writeln!(out)?;
             }
             (status, _) => {
                 failed += 1;

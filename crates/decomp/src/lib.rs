@@ -366,6 +366,10 @@ pub struct Decompiled {
     /// What the C names at each load and store, if [`Session::keep_members`] asked for it.
     pub members: Vec<members::Access>,
     pub locals: Vec<Local>,
+    /// The functions it calls with a constant that could be one of several parameters, each with
+    /// its prototype, whose parameter names say which. Empty unless the session's style is
+    /// [`Style::Decompile`].
+    pub prototypes: Vec<(String, String)>,
 }
 
 /// One disassembled instruction.
@@ -1103,6 +1107,7 @@ impl Session {
                 locals,
                 flow: if flow.is_empty() { None } else { Some(Flow::parse(&flow)?) },
                 members: members::parse(&text(out.members))?,
+                prototypes: text(out.prototypes).lines().filter_map(|line| line.split_once('\t')).map(|(name, prototype)| (name.into(), prototype.into())).collect(),
                 c_text: text(out.c_text),
                 params,
                 return_type: text(out.return_type),

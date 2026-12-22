@@ -337,6 +337,28 @@ fn a_table_of_pointers_is_told_to_its_end() {
 }
 
 #[test]
+fn a_call_that_passes_a_constant_says_which_parameter_it_is() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/calls.o");
+    let mut client = Client::start();
+    let mut prototypes = |mut arguments: Value| {
+        arguments["path"] = path.into();
+        let text = client.tool("decompile", arguments).unwrap();
+        text.lines().skip(1).filter_map(|line| line.strip_prefix("// ")).map(str::to_owned).collect::<Vec<_>>()
+    };
+    let allocation = "void *kmalloc_trace(void *s, uint4 gfpflags, size_t size)";
+    // Once for two calls. `memset` needs no telling, `usb_submit_urb` takes a single number, and
+    // the module's own function has no names to tell.
+    assert_eq!(prototypes(json!({ "functions": ["allocates"] })), [allocation]);
+    assert_eq!(prototypes(json!({ "around": "0xffffffffc0000037" })), [allocation]);
+    assert!(prototypes(json!({ "around": "0xffffffffc00000b3" })).is_empty());
+    assert_eq!(prototypes(json!({ "functions": ["adds"] })), ["int4 idr_alloc(void *idr, void *ptr, int4 start, int4 end, uint4 gfp)"]);
+    // Kernels disagree on its parameters: in 5.15 the flags came first.
+    assert!(prototypes(json!({ "functions": ["reserves"] })).is_empty());
+    // Every number it passes is a variable.
+    assert!(prototypes(json!({ "functions": ["passes"] })).is_empty());
+}
+
+#[test]
 fn a_struct_printed_under_a_declared_name_answers_to_that_name() {
     // `poll` at 0x401000 and `reset` at 0x40100c take a `struct device *` that the program
     // declares and never defines, and read fields through it.
