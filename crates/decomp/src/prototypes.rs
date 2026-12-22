@@ -7,9 +7,10 @@
 //! `data/win32.protos` from the 32-bit Windows archive, `data/clib.protos` from the 64-bit C
 //! library archive (glibc and what Linux programs commonly link) and `data/macos.protos` from
 //! the macOS archive. `ghidra/ExportPrototypes.java` writes those files. A kernel module's
-//! imports are the Linux kernel's exports instead, which `data/kernel.protos` describes, made
-//! from kernels' BTF and older kernels' headers by `data/kernel_protos.py`. A C++ import that
-//! none of them lists takes the parameters its mangled name gives.
+//! imports are the Linux kernel's exports instead, which `data/kernel.protos` describes by the
+//! kernel's version, made from kernels' BTF and older kernels' headers by
+//! `data/kernel_protos.py`. A C++ import that none of them lists takes the parameters its mangled
+//! name gives.
 
 use std::collections::HashSet;
 
@@ -46,6 +47,8 @@ const TYPES: &[&str] = &[
 ];
 
 /// The exported archives: one `<convention> <prototype>` per line, sorted by function name.
+/// The kernel's has the versions a prototype holds for in place of a convention, `5.10-6.1` or
+/// `6.12`, and a line for each prototype a function has had, oldest first.
 const WINDOWS: &str = include_str!("../data/win32.protos");
 const CLIB: &str = include_str!("../data/clib.protos");
 const MACOS: &str = include_str!("../data/macos.protos");
@@ -56,8 +59,9 @@ const KERNEL: &str = include_str!("../data/kernel.protos");
 pub enum Platform {
     Windows,
     Linux,
-    /// A Linux kernel module, which can call the kernel's functions and no library's.
-    LinuxKernel,
+    /// A Linux kernel module, which can call the kernel's functions and no library's, and the
+    /// release of the kernel it was built for, if it says.
+    LinuxKernel(Option<Release>),
     MacOs,
     /// A raw image, which imports nothing.
     Bare,
@@ -67,7 +71,7 @@ impl Platform {
     pub fn of(image: &Image) -> Platform {
         match image.format {
             Format::Pe => Platform::Windows,
-            Format::Elf if image.kernel_module => Platform::LinuxKernel,
+            Format::Elf if image.kernel_module => Platform::LinuxKernel(built_for(image)),
             Format::Elf => Platform::Linux,
             Format::MachO => Platform::MacOs,
             Format::Raw => Platform::Bare,
@@ -75,12 +79,30 @@ impl Platform {
     }
 }
 
+/// A Linux version as a count of releases, so that 5.19 is next to 6.0: a major version has
+/// about twenty.
+type Release = u32;
+
+/// The release `version` starts with, such as `6.1` or `6.1.99-android14`.
+fn release(version: &str) -> Option<Release> {
+    let (major, rest) = version.split_once('.')?;
+    let minor = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    major.parse::<Release>().ok()?.checked_mul(20)?.checked_add(minor.parse().ok()?)
+}
+
+/// The release of the kernel a module was built for, from the `vermagic` in its `.modinfo`.
+fn built_for(module: &Image) -> Option<Release> {
+    let modinfo = module.sections.iter().find(|section| section.name == ".modinfo")?;
+    let vermagic = modinfo.data.split(|&byte| byte == 0).find_map(|field| field.strip_prefix(b"vermagic="))?;
+    release(std::str::from_utf8(vermagic).ok()?)
+}
+
 /// The archives that describe the imports of `platform`, the most trusted first.
 fn archives(platform: Platform) -> &'static [&'static str] {
     match platform {
         Platform::Windows => &[WINDOWS],
         Platform::Linux => &[CLIB],
-        Platform::LinuxKernel => &[KERNEL],
+        Platform::LinuxKernel(_) => &[KERNEL],
         // The C library archive covers libraries the macOS one lacks, such as OpenSSL's newer
         // functions, and both describe the same C interface.
         Platform::MacOs => &[MACOS, CLIB],
@@ -89,9 +111,12 @@ fn archives(platform: Platform) -> &'static [&'static str] {
 }
 
 /// The entry for a function in the archives of `platform`, as (convention, prototype); the
-/// convention is `-` if unknown, and `~` if unknown and kernels disagree on the prototype.
+/// convention is `-` if unknown.
 fn archived(platform: Platform, name: &str) -> Option<(&'static str, &'static str)> {
-    let mut found = archives(platform).iter().filter_map(|archive| entry(archive, name));
+    if let Platform::LinuxKernel(built_for) = platform {
+        return kernel(built_for, name).map(|(prototype, _)| ("-", prototype));
+    }
+    let mut found = archives(platform).iter().filter_map(|archive| entries(archive, name).next());
     let first = found.next()?;
     // The macOS headers declare some functions in the old style, without parameters, which the
     // archive records as taking none. Another archive that lists parameters knows better.
@@ -101,23 +126,46 @@ fn archived(platform: Platform, name: &str) -> Option<(&'static str, &'static st
     Some(first)
 }
 
-/// The line of `archive` for a function. Found by bisecting the text, so that a session pays
+/// The prototype of a kernel function for a module built for the release `built_for`, and whether
+/// it is known to be that release's. The nearest release that is known decides, and the older of
+/// two as near. For a module that does not say, the newest does, and the prototype counts as known
+/// where every release passes the same arguments.
+fn kernel(built_for: Option<Release>, name: &str) -> Option<(&'static str, bool)> {
+    let lines = entries(KERNEL, name);
+    let Some(built_for) = built_for else {
+        let prototypes: Vec<&str> = lines.map(|(_, prototype)| prototype).collect();
+        let newest = *prototypes.last()?;
+        return Some((newest, prototypes.iter().all(|prototype| numbers(prototype).eq(numbers(newest)))));
+    };
+    let distance = |versions: &str| {
+        let (oldest, newest) = versions.split_once('-').unwrap_or((versions, versions));
+        Some(release(oldest)?.saturating_sub(built_for) + built_for.saturating_sub(release(newest)?))
+    };
+    let (distance, prototype) = lines.filter_map(|(versions, prototype)| Some((distance(versions)?, prototype))).min_by_key(|line| line.0)?;
+    Some((prototype, distance == 0))
+}
+
+/// The parameters of a prototype, each as its name if it is a number and as `None` if a pointer.
+fn numbers(prototype: &str) -> impl Iterator<Item = Option<&str>> {
+    let parameters = prototype.split_once('(').map_or("", |(_, parameters)| parameters);
+    let pointer = |parameter: &str| parameter.contains('*') || parameter.starts_with("...");
+    parameters.split(", ").map(move |parameter| parameter.rsplit(' ').next().filter(|_| !pointer(parameter)))
+}
+
+/// The lines of `archive` for a function. Found by bisecting the text, so that a session pays
 /// for the imports it has and not for an index of all twenty thousand.
-fn entry(archive: &'static str, name: &str) -> Option<(&'static str, &'static str)> {
+fn entries(archive: &'static str, name: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
     let bytes = archive.as_bytes();
     let (mut low, mut high) = (0, bytes.len());
     while low < high {
         let middle = (low + high) / 2;
         let start = bytes[..middle].iter().rposition(|&byte| byte == b'\n').map_or(0, |at| at + 1);
         let end = bytes[start..].iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |at| start + at);
-        let (convention, prototype) = archive.get(start..end)?.split_once(' ')?;
-        match name_of(prototype).cmp(name) {
-            std::cmp::Ordering::Less => low = end + 1,
-            std::cmp::Ordering::Greater => high = start,
-            std::cmp::Ordering::Equal => return Some((convention, prototype)),
-        }
+        let listed = archive[start..end].split_once(' ').map_or("", |(_, prototype)| name_of(prototype));
+        if listed < name { low = end + 1 } else { high = start }
     }
-    None
+    let lines = archive.get(low..).unwrap_or_default().lines().filter_map(|line| line.split_once(' '));
+    lines.take_while(move |(_, prototype)| name_of(prototype) == name)
 }
 
 /// C runtime functions, `__cdecl` on 32-bit Windows. These go before the archives on every
@@ -503,7 +551,7 @@ fn declaration(target: Target, convention: &str, prototype: &str) -> String {
 }
 
 /// Every prototype of the first archive for `platform` by function name, as the declaration
-/// [`declare`] would make for it on `target`.
+/// [`declare`] would make for it on `target`. A kernel function that changed has several.
 pub fn archive_declarations(target: Target, platform: Platform) -> impl Iterator<Item = (&'static str, String)> {
     let entries = archives(platform)[0].lines().filter_map(|line| line.split_once(' '));
     entries.map(move |(convention, prototype)| (name_of(prototype), declaration(target, convention, prototype)))
@@ -531,10 +579,14 @@ pub fn source(platform: Platform, name: &str) -> Option<&'static str> {
 }
 
 /// Whether the prototype of the import `name` is worth printing next to a call: not for a routine
-/// of the C library that every reader of C knows, nor for one of the kernel's that changed between
-/// versions, since the module may be built for another than the archive describes.
+/// of the C library that every reader of C knows, nor for one of the kernel's that is not known to
+/// be that of the kernel the module was built for.
 pub(crate) fn explains(platform: Platform, name: &str) -> bool {
-    !C_RUNTIME.iter().any(|prototype| name_of(prototype) == name) && archived(platform, name).is_none_or(|(convention, _)| convention != "~")
+    let known = match platform {
+        Platform::LinuxKernel(built_for) => kernel(built_for, name).is_none_or(|(_, known)| known),
+        _ => true,
+    };
+    known && !C_RUNTIME.iter().any(|prototype| name_of(prototype) == name)
 }
 
 /// The function name in a prototype: the identifier before the parameter list.
@@ -587,12 +639,43 @@ pub fn declare<'a>(session: &mut Session, target: Target, platform: Platform, im
 
 #[cfg(test)]
 mod tests {
-    use super::stdcall_words;
+    use super::{Platform, archived, explains, release, stdcall_words};
 
     #[test]
     fn a_decorated_stdcall_name_gives_the_words_it_pops() {
         let names = ["_AIL_startup@0", "_AIL_set_sample_volume@8", "?_Throw_C_error@std@@YAXH@Z", "@fastcall@8", "_odd@6", "_name@", "GetTickCount"];
         let words: Vec<Option<usize>> = names.iter().map(|name| stdcall_words(name)).collect();
         assert_eq!(words, [Some(0), Some(2), None, None, None, None, None]);
+    }
+
+    /// `bio_alloc_bioset` changed by 5.15, in a width, and by 6.1. `memdup_user` never did, and
+    /// 6.12 no longer exports `__alloc_percpu`.
+    #[test]
+    fn a_kernel_function_takes_the_prototype_of_the_nearest_release_and_is_explained_within_what_is_known() {
+        let of = |version: Option<&str>, name| {
+            let platform = Platform::LinuxKernel(version.map(|version| release(version).unwrap()));
+            let (_, prototype) = archived(platform, name).unwrap();
+            (prototype.split_once('(').unwrap().1, explains(platform, name))
+        };
+        let [v5_10, v5_15, v6_1] = ["uint4 gfp_mask, uint4 nr_iovecs, void *bs)", "uint4 gfp_mask, uint2 nr_iovecs, void *bs)", "void *bdev, uint2 nr_vecs, uint4 opf, uint4 gfp_mask, void *bs)"];
+        let versions = ["4.19.294-g1", "5.4", "5.10.198-android13", "5.12", "5.13", "5.15.178", "5.18", "5.19", "6.1.99", "6.6", "6.12.107+deb13-amd64", "6.18"];
+        let found = versions.map(|version| of(Some(version), "bio_alloc_bioset"));
+        let known = [(v5_10, false), (v5_10, false), (v5_10, true), (v5_10, false), (v5_15, false), (v5_15, true), (v5_15, false), (v6_1, false), (v6_1, true), (v6_1, true), (v6_1, true), (v6_1, false)];
+        assert_eq!(found, known);
+        assert_eq!(of(None, "bio_alloc_bioset"), (v6_1, false));
+
+        let explained = |name| [Some("5.4"), Some("5.10"), Some("6.6"), Some("6.12"), None].map(|version| of(version, name).1);
+        assert_eq!(explained("memdup_user"), [false, true, true, true, true]);
+        assert_eq!(explained("__alloc_percpu"), [false, true, false, false, true]);
+    }
+
+    /// Without a version, a name keeps being explained where only a pointer's name or a width
+    /// changed, and not where a number moved.
+    #[test]
+    fn a_module_that_names_no_kernel_is_explained_what_every_kernel_agrees_on() {
+        let numbers = |prototype| super::numbers(prototype).collect::<Vec<_>>();
+        assert_eq!(numbers("void f(void *a, uint4 n, ...)"), numbers("int4 f(char *b, uint8 n, ...)"));
+        assert_ne!(numbers("void f(void *a, uint4 n)"), numbers("void f(uint4 n, void *a)"));
+        assert_ne!(numbers("void f(void)"), numbers("void f(void *a)"));
     }
 }
