@@ -660,8 +660,8 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
     // A head that hangs on a callee leaves the rest of the shard out of the comparison, and a slower
     // one more functions at the time limit, so many more left out here than in the base can hide
     // what changed. One timeout leaves out up to a shard of 25, which has come to 1% of a corpus by
-    // the load alone. So a sample can pass with a callee outside it that hangs. A whole run has none
-    // outside it.
+    // the load alone. So a sample can pass with a callee outside it that hangs. A whole run has few
+    // outside it, those the debug file does not list.
     let left_out = format!("for a timeout or after a lost worker, {} in the base and {} here", both(2), both(3));
     if both(2) + both(3) > 0 {
         println!("  left out {left_out}");

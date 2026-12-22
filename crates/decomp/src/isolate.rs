@@ -113,8 +113,8 @@ pub struct FunctionRecord {
     /// back the parameters kept so far. A comparison of two runs leaves the function out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_failure: bool,
-    /// The functions that took a child down before this one, sorted. No later child decompiles them
-    /// ahead of a caller or in a replay, and what they would have told it can change the C of any
+    /// The functions that took a child down before this one, sorted. No later child is asked for
+    /// them ahead of a caller or in a replay, and what they would have told it can change the C of any
     /// other function, so two runs compare where this is the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<u64>,
@@ -1083,6 +1083,9 @@ impl Worker {
                 (FunctionRecord::failed(addr, failure.status, failure.message, took.as_secs_f64() * 1e3), None)
             }
         };
+        // One that took a child down can work when asked for again. This child then knows what
+        // `without` says it does not, so it counts as lost, and the next is made without.
+        self.lost |= without.contains(&addr);
         (FunctionRecord { after_failure: record.after_failure || lost_before, without, crashed: std::mem::take(&mut self.crashed), ..record }, c_text)
     }
 

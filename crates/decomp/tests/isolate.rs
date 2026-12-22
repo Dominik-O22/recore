@@ -89,6 +89,36 @@ fn a_replay_asks_a_new_child_for_what_the_lost_one_had_done() {
     assert_eq!(requests.lines().collect::<Vec<_>>(), ["start", r#"{"Decompile":1}"#, "start", r#"{"Decompile":1}"#, r#"{"Decompile":3}"#]);
 }
 
+/// A function that hung ahead of its caller can work when it is asked for itself. The child then
+/// knows more than its records say, so it is replaced as a lost one is.
+#[test]
+fn a_child_that_did_a_function_lost_before_is_replaced() {
+    let record = serde_json::to_string(&FunctionRecord::failed(0, Status::Ok, String::new(), 0.0)).unwrap();
+    // Stands in for the engine: 1 calls 2, which hangs when asked for ahead of a caller.
+    let script = r#"echo '"Ready"'; while read -r line; do
+        case "$line" in
+            "") ;;
+            *Callees*:1}) echo '{"Callees":[2]}' ;;
+            *Callees*) echo '{"Callees":[]}' ;;
+            *Parameters*) exec sleep 600 ;;
+            *) printf '{"Done":{"record":%s,"c_text":null}}\n' "$0" ;;
+        esac; done"#;
+    let command = move || {
+        let mut command = Command::new("sh");
+        command.args(["-c", script, &record]);
+        command
+    };
+    let timeout = Duration::from_secs(2);
+    let mut worker = Worker::new(command, Path::new(RUNNER), &Options::default());
+    let (record, _) = worker.decompile(1, timeout);
+    assert_eq!((record.status, record.after_failure, record.without), (Status::Ok, true, vec![2]));
+    worker.replay([1], timeout);
+    assert!(!worker.lost());
+    let (record, _) = worker.decompile(2, timeout);
+    assert_eq!((record.status, record.after_failure, record.without), (Status::Ok, false, vec![2]));
+    assert!(worker.lost());
+}
+
 /// A child whose parent is killed exits, though its stdin stays open as it does while the
 /// child is busy with a function and not reading it.
 #[test]
