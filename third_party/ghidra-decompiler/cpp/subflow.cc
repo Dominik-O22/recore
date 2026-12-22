@@ -2253,11 +2253,16 @@ void SplitDatatype::RootPointer::duplicateToTemp(Funcdata &data,PcodeOp *followO
 /// which will be either an INT_ADD or PTRSUB, until the root \b pointer is reached or
 /// a Varnode still being used is encountered.
 /// \param data is the containing function
-void SplitDatatype::RootPointer::freePointerChain(Funcdata &data)
+/// \param other is a chain still to be freed that may share Varnodes with this one, or null
+void SplitDatatype::RootPointer::freePointerChain(Funcdata &data,RootPointer *other)
 
 {
   while (firstPointer != pointer && !firstPointer->isAddrTied() && firstPointer->hasNoDescend()) {
     PcodeOp *tmpOp = firstPointer->getDef();
+    // recore: a value stored back through the pointer it was loaded from shares the chain, and
+    // the other one would start at the Varnode that is destroyed here.
+    if (other != (RootPointer *)0 && other->firstPointer == firstPointer)
+      other->firstPointer = tmpOp->getIn(0);
     firstPointer = tmpOp->getIn(0);
     data.opDestroy(tmpOp);
   }
@@ -2963,7 +2968,7 @@ bool SplitDatatype::splitStore(PcodeOp *storeOp,Datatype *outType)
 
   if (loadOp != (PcodeOp *)0) {
     data.opDestroy(loadOp);
-    loadRoot.freePointerChain(data);
+    loadRoot.freePointerChain(data,&storeRoot);
   }
   storeRoot.freePointerChain(data);
   return true;

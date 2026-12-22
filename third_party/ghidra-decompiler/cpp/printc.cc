@@ -960,8 +960,15 @@ void PrintC::opPtrsub(const PcodeOp *op)
   in1const = op->getIn(1)->getOffset();
   ptype = (TypePointer *)in0->getHighTypeReadFacing(op);
   if (ptype->getMetatype() != TYPE_PTR) {
-    clear();
-    throw LowlevelError("PTRSUB off of non-pointer type");
+    // recore: a PTRSUB folded into a bitfield's store gets no casts. If the pointer turns out to be
+    // no pointer after that, the store is no bitfield's either, and prints this address as well.
+    if ((mods & (print_load_value|print_store_value)) != 0)
+      pushOp(&dereference,op);
+    m = mods & ~(print_load_value|print_store_value);
+    pushOp(&binary_plus,op);
+    pushVn(op->getIn(1),op,m);
+    pushVn(in0,op,m);
+    return;
   }
   if (ptype->isFormalPointerRel() && ((TypePointerRel *)ptype)->evaluateThruParent(in1const)) {
     ptrel = (TypePointerRel *)ptype;
