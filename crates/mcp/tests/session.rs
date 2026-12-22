@@ -308,9 +308,9 @@ fn a_table_of_pointers_is_told_to_its_end() {
     let table = json!({ "path": path, "addr": "0xffffffffc0000048" });
     let mut client = Client::start();
     let told = client.tool("addr", table.clone()).unwrap();
-    assert!(told.ends_with(", ...}\na table of 47 slots to the next name or reference, at 0xffffffffc00001c0: 2 with a function, 3 with an import; `xrefs` lists them\n"), "{told}");
+    assert!(told.ends_with(", ...}\na table of 47 slots to the next name, reference or string, at 0xffffffffc00001c0: 2 with a function, 3 with an import; `xrefs` lists them\n"), "{told}");
     let listed = client.tool("xrefs", table.clone()).unwrap();
-    let slots = "it holds 47 slots to the next name or reference, at 0xffffffffc00001c0: 2 with a function, 3 with an import
+    let slots = "it holds 47 slots to the next name, reference or string, at 0xffffffffc00001c0: 2 with a function, 3 with an import
   0xffffffffc0000048 +0x0 -> import owner
   0xffffffffc0000050 +0x8 -> 0xffffffffc000002c function 0xffffffffc000002c
   0xffffffffc0000058 +0x10 -> import seq_read
@@ -325,6 +325,9 @@ fn a_table_of_pointers_is_told_to_its_end() {
     part["limit"] = json!(4);
     let part = client.tool("xrefs", part).unwrap();
     assert!(part.ends_with("+0x18 -> import seq_release\n  ... the table goes on; `xrefs` of 0xffffffffc0000068 reads on\n"), "{part}");
+    // Code refers to the second table by its start, and to nothing inside it.
+    let inside = client.tool("addr", json!({ "path": path, "addr": "0xffffffffc00001c8" })).unwrap();
+    assert!(inside.contains("; nothing refers to this address, so they may be several tables; `xrefs`"), "{inside}");
     // Longer than the 256 bytes shown of anything else.
     assert!(client.tool("bytes", table).unwrap().starts_with("376 bytes at"));
     // A slot of the loader's table, which `say` calls `puts` through, is not a table.

@@ -784,7 +784,7 @@ struct Table<'a> {
 enum Extent {
     /// The table says itself how long it is.
     Known,
-    /// The next address that something names or refers to, or the end of the section.
+    /// The next address that has a name, a reference or a string, or the end of the section.
     Next,
     /// The same, and nothing refers to the table's own address either. The tables after it may
     /// be as unknown, and are then counted with it.
@@ -799,7 +799,8 @@ impl<'a> Table<'a> {
     fn at(binary: &'a Binary, addr: u64, longest: usize) -> Table<'a> {
         let program = &binary.program;
         let image = &program.image;
-        // An import the program calls through is a slot of the loader's table, and not a table.
+        // An import the program calls through is nearly always a slot of the loader's table, whose
+        // other slots say nothing of it. A table of the program's own that starts so is not listed.
         let import = image.import_slots.contains_key(&addr) && program.calls_to(addr).next().is_some();
         let Some(section) = image.section_at(addr).filter(|section| !section.executable && !import) else {
             return Table { slots: Vec::new(), end: Some(addr), extent: Extent::Known };
@@ -863,8 +864,8 @@ impl<'a> Table<'a> {
         Table { slots, end: Some(end).filter(|&end| end <= reach), extent }
     }
 
-    /// How many slots it has and what they hold, as `20 slots to the next name or reference, at
-    /// 0x4978: 4 with a function, 1 with another pointer`. `None` without a pointer in it.
+    /// How many slots it has and what they hold, as `20 slots to the next name, reference or
+    /// string, at 0x4978: 4 with a function, 1 with another pointer`. `None` without a pointer in it.
     fn count(&self, binary: &Binary) -> Option<String> {
         let pointers = self.slots.iter().filter(|(_, held)| held.is_pointer()).count();
         if pointers == 0 {
@@ -878,7 +879,7 @@ impl<'a> Table<'a> {
             (Some(end), Extent::Known) => format!("to {end:#x}"),
             (Some(end), _) => match section(end) {
                 Some(section) => format!("to the end of {}, at {end:#x}", section.name),
-                None => format!("to the next name or reference, at {end:#x}"),
+                None => format!("to the next name, reference or string, at {end:#x}"),
             },
         };
         let several = if matches!(self.extent, Extent::Unreferenced) && self.slots.len() > 1 { "; nothing refers to this address, so they may be several tables" } else { "" };
