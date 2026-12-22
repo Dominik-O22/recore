@@ -15,12 +15,12 @@ use object::Object;
 use recore::image::Machine;
 use recore::structs::auto_function;
 use recore_decomp::dwarf::{self, Held, Holding};
-use recore_decomp::isolate::Status;
+use recore_decomp::isolate::{FunctionRecord, Status};
 use recore_decomp::members::{Access, Within};
 use recore_decomp::types::{Type, TypeId, Types};
 
 use crate::params::{LOSSES_ONLY, reports};
-use crate::report::BinaryReport;
+use crate::report::{BinaryReport, alike};
 
 /// Bytes an instruction loads or stores at a fixed distance from a register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,11 +321,10 @@ fn classify<'a>(known: &Known, truth: &Truth, accesses: &HashMap<u64, Vec<&'a Ac
     judged.min_by_key(|(class, _)| *class as usize).unwrap_or((Class::Unseen, None))
 }
 
-/// How the function that holds `known` came out in a run, `None` where the run has no such
-/// function.
-fn status(report: &BinaryReport, known: &Known) -> Option<Status> {
+/// What a run made of the function that holds `known`, `None` where the run has no such function.
+fn record<'a>(report: &'a BinaryReport, known: &Known) -> Option<&'a FunctionRecord> {
     let index = report.functions.partition_point(|function| function.addr <= known.at).checked_sub(1)?;
-    Some(&report.functions[index]).filter(|function| function.addr >= known.function).map(|function| function.status)
+    Some(&report.functions[index]).filter(|function| function.addr >= known.function)
 }
 
 /// Counts over the binaries of a run.
@@ -454,7 +453,7 @@ pub fn score(out_dir: &Path, debug_dir: &Path, base: Option<&Path>, list: &List)
                 let candidates: Vec<&[Level]> = known.candidates.iter().map(|&place| truth.places[place].2.as_slice()).collect();
                 tally.unconfirmed += usize::from(!source.inside(access, &candidates));
             }
-            tally.failed += usize::from(class == Class::Unseen && status(&scored.report, known) != Some(Status::Ok));
+            tally.failed += usize::from(class == Class::Unseen && record(&scored.report, known).is_none_or(|function| function.status != Status::Ok));
             if class == list.class {
                 listed.push((scored, truth, known, access));
             }
@@ -480,10 +479,10 @@ pub fn score(out_dir: &Path, debug_dir: &Path, base: Option<&Path>, list: &List)
 }
 
 /// Prints how many accesses moved from each class in the run in `base_dir` to each other in the
-/// one in `head_dir`, whose binaries are `head`. Leaves out functions that reached the time limit
-/// in either run, which depends on the load. Fails when more functions failed, and otherwise
-/// with exit status [`LOSSES_ONLY`] when fewer accesses are right or more are wrong, each a
-/// `Worse:` line as [`crate::params::against`] prints them.
+/// one in `head_dir`, whose binaries are `head`. Leaves out functions that in either run reached the
+/// time limit or came after a lost worker, which depends on the load. Fails when more functions
+/// failed, and otherwise with exit status [`LOSSES_ONLY`] when fewer accesses are right or more are
+/// wrong, each a `Worse:` line as [`crate::params::against`] prints them.
 fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) -> Result<()> {
     let mut moved = [[0usize; 5]; 5];
     let (mut left_out, mut failed) = (0, [0; 2]);
@@ -493,11 +492,13 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
         let (source, truth) = scored.truth();
         let runs = [&base, &scored.report];
         for (failed, run) in failed.iter_mut().zip(runs) {
-            *failed += run.functions.iter().filter(|function| matches!(function.status, Status::Error | Status::Crash)).count();
+            *failed += run.failed().len();
         }
         let accesses = runs.map(by_instruction);
         for known in truth.accesses.iter().filter(|known| !known.candidates.is_empty()) {
-            if runs.iter().any(|run| status(run, known) == Some(Status::Timeout)) {
+            let records = runs.map(|run| record(run, known));
+            let lost = records.iter().flatten().any(|function| function.status == Status::Timeout || function.after_failure);
+            if lost || matches!(records, [Some(base), Some(head)] if !alike(base, head)) {
                 left_out += 1;
                 continue;
             }
@@ -506,18 +507,19 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
         }
     }
     let total = |class: Class| -> (usize, usize) { (moved[class as usize].iter().sum(), moved.iter().map(|to| to[class as usize]).sum()) };
-    println!("{} accesses with a candidate compared, {left_out} left out in functions that timed out", moved.iter().flatten().sum::<usize>());
+    println!("{} accesses with a candidate compared, {left_out} left out in functions that timed out or came after a lost worker", moved.iter().flatten().sum::<usize>());
     for (class, name) in CLASSES {
         let (from, to) = total(class);
         println!("  {name:<27} {from:>7} -> {to:>7} ({:+})", to as i64 - from as i64);
     }
-    println!("moved:");
     let mut moves: Vec<(usize, &str, &str)> = CLASSES.iter().flat_map(|&(from, before)| CLASSES.iter().filter(move |(to, _)| *to != from).map(move |&(to, after)| (from, to, before, after))).map(|(from, to, before, after)| (moved[from as usize][to as usize], before, after)).collect();
     moves.sort_by_key(|&(count, ..)| std::cmp::Reverse(count));
-    for (count, before, after) in moves.into_iter().filter(|&(count, ..)| count > 0) {
+    moves.retain(|&(count, ..)| count > 0);
+    // The words land.sh knows a comparison by in which nothing moved.
+    println!("{}", if moves.is_empty() { "  no count changed" } else { "moved:" });
+    for (count, before, after) in moves {
         println!("  {count:>7} {before} -> {after}");
     }
-    anyhow::ensure!(failed[1] <= failed[0], "{} functions failed or crashed in {}, {} in {}", failed[1], head_dir.display(), failed[0], base_dir.display());
     let name = |path: &Path| path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let run = format!("{}/{}", debug_dir.parent().map(name).unwrap_or_default(), name(head_dir));
     let mut worse = false;
@@ -528,6 +530,7 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
             worse = true;
         }
     }
+    anyhow::ensure!(failed[1] <= failed[0], "{} functions failed or crashed in {}, {} in {}", failed[1], head_dir.display(), failed[0], base_dir.display());
     if worse {
         std::process::exit(LOSSES_ONLY);
     }
@@ -537,7 +540,6 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use recore_decomp::isolate::FunctionRecord;
     use recore_decomp::types::{Base, Field, Named};
 
     /// The kernel's shapes in small: `list_head { next, prev }`, `inode { mode; list_head io;

@@ -1,7 +1,7 @@
 //! What DWARF debug information says about a program: the parameter counts that signature
 //! comparisons are scored against, and the data types the decompiler is given.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -27,15 +27,28 @@ pub struct Function {
     /// Whether the function's unit is C. Rust's compiler builtins list no parameters for the
     /// functions that only call one inlined into them.
     pub c: bool,
+    /// Whether its code is in several pieces, as where the compiler moved the cold part away.
+    pub split: bool,
 }
 
 /// The parts of a debug file that signature comparisons need.
 #[derive(Debug, Default)]
 pub struct DebugInfo {
-    /// Every `DW_TAG_subprogram` that has a `DW_AT_low_pc`, by that address.
+    /// Every `DW_TAG_subprogram` that has code, by its entry.
     pub functions: BTreeMap<u64, Function>,
+    /// Where each piece of their code starts: the entries, and the other pieces of split ones.
+    pub pieces: BTreeSet<u64>,
     /// Names of all code symbols, including pieces like `foo.cold` that have no subprogram entry.
     pub symbols: BTreeMap<u64, String>,
+}
+
+/// The entry of a function whose pieces start at `starts`: the first with a symbol that is no cold
+/// part's. gcc lists the entry first, and clang may list a cold part there. Without symbols it is
+/// the first.
+fn entry_of<S: AsRef<str>>(starts: &[u64], symbol: impl Fn(u64) -> Option<S>) -> Option<u64> {
+    // A Thumb function's symbol has the low bit set.
+    let entry = |&at: &u64| [at, at | 1].into_iter().filter_map(&symbol).any(|name| !name.as_ref().contains(".cold"));
+    starts.iter().copied().find(entry).or(starts.first().copied())
 }
 
 impl DebugInfo {
@@ -43,7 +56,7 @@ impl DebugInfo {
         use gimli::{EndianArcSlice, LittleEndian};
         let data = recore::relocatable::link(std::fs::read(path).with_context(|| format!("reading {path:?}"))?);
         let debug = object::File::parse(&*data)?;
-        let symbols = debug
+        let symbols: BTreeMap<u64, String> = debug
             .symbols()
             .filter(|s| s.kind() == object::SymbolKind::Text)
             .filter_map(|s| Some((s.address(), s.name().ok()?.to_string())))
@@ -56,7 +69,7 @@ impl DebugInfo {
             Ok(EndianArcSlice::new(data.into(), LittleEndian))
         })?;
 
-        let mut functions = BTreeMap::new();
+        let (mut functions, mut pieces) = (BTreeMap::new(), BTreeSet::new());
         // All of them first: a function's abstract instance may be in another unit.
         let mut headers = dwarf.units();
         let mut units = Vec::new();
@@ -80,14 +93,19 @@ impl DebugInfo {
                 }
                 match entry.tag() {
                     gimli::DW_TAG_subprogram => {
-                        let addr = match entry.attr_value(gimli::DW_AT_low_pc) {
-                            Some(gimli::AttributeValue::Addr(addr)) => Some(addr),
-                            Some(gimli::AttributeValue::DebugAddrIndex(index)) => dwarf.address(unit, index).ok(),
-                            _ => None,
-                        }
-                        .filter(|&addr| addr != 0);
+                        // A function in several pieces lists them.
+                        let starts: Vec<u64> = match (entry.attr_value(gimli::DW_AT_low_pc), entry.attr_value(gimli::DW_AT_ranges)) {
+                            (Some(low), _) => dwarf.attr_address(unit, low).ok().flatten().into_iter().collect(),
+                            (None, Some(ranges)) => match dwarf.attr_ranges(unit, ranges) {
+                                Ok(Some(mut ranges)) => std::iter::from_fn(|| ranges.next().ok().flatten()).map(|range| range.begin).collect(),
+                                _ => Vec::new(),
+                            },
+                            (None, None) => Vec::new(),
+                        };
+                        let addr = entry_of(&starts, |at| symbols.get(&at)).filter(|&addr| addr != 0);
                         if let Some(addr) = addr {
-                            functions.insert(addr, Function { params: 0, variadic: false, returns_value: returns_value(&units, index, entry), c });
+                            pieces.extend(&starts);
+                            functions.insert(addr, Function { params: 0, variadic: false, returns_value: returns_value(&units, index, entry), c, split: starts.len() > 1 });
                         }
                         open.push((entry.depth(), addr));
                     }
@@ -116,7 +134,7 @@ impl DebugInfo {
                 }
             }
         }
-        Ok(DebugInfo { functions, symbols })
+        Ok(DebugInfo { functions, pieces, symbols })
     }
 }
 
@@ -354,6 +372,8 @@ fn with_reader<S: Send, R>(
             headers.push((from_sup, header));
         }
     }
+    // Read only for a function in several pieces, which most files have none of.
+    let symbols = std::sync::LazyLock::new(|| file.symbols().filter(|s| s.kind() == object::SymbolKind::Text).filter_map(|s| Some((s.address(), s.name().ok()?))).collect::<HashMap<u64, &str>>());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8);
     #[allow(clippy::type_complexity)]
@@ -366,7 +386,7 @@ fn with_reader<S: Send, R>(
                 let Ok(unit) = dwarf.unit(header) else { continue };
                 let mut found = Survey::default();
                 // A unit that cannot be read to its end still gave what came before.
-                let _ = found.walk(dwarf, &unit);
+                let _ = found.walk(dwarf, &unit, |at| symbols.get(&at).copied());
                 let more = survey(dwarf, &unit);
                 done.push((from_sup, start.0, unit, (found, more)));
             }
@@ -404,7 +424,7 @@ struct Survey {
 impl Survey {
     /// Walks every entry of `unit` once. Only scopes, functions and variables have their
     /// attributes read; everything else, which is nearly everything, is skipped over.
-    fn walk<'a>(&mut self, dwarf: &gimli::Dwarf<Slice<'a>>, unit: &gimli::Unit<Slice<'a>>) -> gimli::Result<()> {
+    fn walk<'a, 's>(&mut self, dwarf: &gimli::Dwarf<Slice<'a>>, unit: &gimli::Unit<Slice<'a>>, symbol: impl Fn(u64) -> Option<&'s str>) -> gimli::Result<()> {
         // The scopes around the current entry, as (depth, index into `scopes`).
         let mut open: Vec<(isize, usize)> = Vec::new();
         let mut attrs = Vec::new();
@@ -429,8 +449,11 @@ impl Survey {
                 gimli::DW_TAG_subprogram => {
                     let addr = match (value(gimli::DW_AT_low_pc), value(gimli::DW_AT_ranges)) {
                         (Some(low), _) => dwarf.attr_address(unit, low).ok().flatten(),
-                        // A function in several pieces lists them, the entry first.
-                        (None, Some(ranges)) => dwarf.attr_ranges(unit, ranges).ok().flatten().and_then(|mut ranges| ranges.next().ok().flatten()).map(|range| range.begin),
+                        // A function in several pieces lists them.
+                        (None, Some(ranges)) => dwarf.attr_ranges(unit, ranges).ok().flatten().and_then(|mut ranges| {
+                            let starts: Vec<u64> = std::iter::from_fn(|| ranges.next().ok().flatten()).map(|range| range.begin).collect();
+                            entry_of(&starts, &symbol)
+                        }),
                         (None, None) => None,
                     };
                     if let Some(addr) = addr.filter(|&addr| addr != 0) {
@@ -939,5 +962,20 @@ impl<'a> Reader<'a> {
         if !name.is_empty() {
             self.types.globals.push(Global { addr, name, kind });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_entry_is_the_piece_whose_symbol_is_no_cold_parts() {
+        let entry = |symbols: &[(u64, &'static str)]| entry_of(&[0x10, 0x20], |at| symbols.iter().find(|symbol| symbol.0 == at).map(|symbol| symbol.1));
+        assert_eq!(entry(&[(0x10, "f.cold"), (0x20, "f")]), Some(0x20));
+        assert_eq!(entry(&[(0x10, "f"), (0x20, "f.cold.1")]), Some(0x10));
+        // Thumb code, whose symbols have the low bit set.
+        assert_eq!(entry(&[(0x11, "f.cold"), (0x21, "f")]), Some(0x20));
+        assert_eq!(entry(&[]), Some(0x10));
     }
 }

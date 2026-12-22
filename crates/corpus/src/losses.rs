@@ -7,8 +7,8 @@ use std::fmt;
 
 /// A total that got worse in one run of a corpus, as a `Worse:` line names it:
 /// `Worse: <corpus>/<run> <count> <base> -> <head> (<difference>)`, and in a description a
-/// reason after it in the record. `recore-decompile params --against` prints its losses in the
-/// same form.
+/// reason after it in the record. `recore-decompile params --against` and
+/// `members --against` print their losses in the same form.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Loss<'a> {
     /// `<corpus>/<run>`, such as `corpus-thumb/recore-noframes` or `corpus-thumb/signatures`.
@@ -170,16 +170,19 @@ mod tests {
     #[test]
     fn a_loss_is_accepted_when_a_line_the_change_added_names_it_with_a_reason() {
         let found = "Worse: corpus-thumb/signatures global types right 812 -> 811 (-1)\n\
-                     Worse: corpus/recore noreturn extra, uncorroborated 40 -> 42 (+2)";
+                     Worse: corpus/recore noreturn extra, uncorroborated 40 -> 42 (+2)\n\
+                     Worse: corpus-kernel-android-raw/signatures members wrong 2394 -> 2396 (+2)";
         let after = adding(
             "Worse: corpus-thumb/signatures global types right 812 -> 811 (-1) a knock-on of the right return\n\
-             Worse: corpus/recore noreturn extra, uncorroborated 40 -> 42 (+2) the truth misses two",
+             Worse: corpus/recore noreturn extra, uncorroborated 40 -> 42 (+2) the truth misses two\n\
+             Worse: corpus-kernel-android-raw/signatures members wrong 2394 -> 2397 (+3) a union read as its other half",
         );
         assert_eq!(
             standings(&judge(found, BEFORE, &after)),
             [
                 (Standing::Accepted, "Worse: corpus-thumb/signatures global types right 812 -> 811 (-1) a knock-on of the right return".into()),
                 (Standing::Accepted, "Worse: corpus/recore noreturn extra, uncorroborated 40 -> 42 (+2) the truth misses two".into()),
+                (Standing::Accepted, "Worse: corpus-kernel-android-raw/signatures members wrong 2394 -> 2396 (+2) a union read as its other half".into()),
             ]
         );
     }

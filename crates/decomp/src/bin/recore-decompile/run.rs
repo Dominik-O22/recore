@@ -21,10 +21,18 @@ pub struct Config {
     pub timeout: Duration,
     pub shard: usize,
     pub worker: Options,
-    /// Decompile only this many functions of each binary, the same each run: every so many of
-    /// those the debug file `<dir>/<name>.debug` lists. Binaries without one, or whose debug
-    /// file lists none, are left out.
-    pub sample: Option<(usize, PathBuf)>,
+    /// Decompile what the debug file `<dir>/<name>.debug` of each binary lists, the same each run:
+    /// every so many of its functions, up to this many, or all of its code. Binaries without a
+    /// debug file, or whose debug file lists none, are left out.
+    pub listed: Option<(Listed, PathBuf)>,
+}
+
+/// Which of the functions a debug file lists to decompile.
+#[derive(Clone, Copy)]
+pub enum Listed {
+    Sample(usize),
+    /// All of them, and the other pieces of split ones.
+    Whole,
 }
 
 /// One binary's functions and the results collected for it so far.
@@ -68,8 +76,8 @@ pub fn corpus(config: &Config) -> Result<()> {
     // them. Each child repeats the analysis, which costs far less than shipping the result to it
     // would save.
     let planned: Mutex<Vec<Binary>> = Mutex::new(Vec::new());
-    let functions_of = |path: &PathBuf| match &config.sample {
-        Some((count, debug_dir)) => sampled(path, *count, debug_dir),
+    let functions_of = |path: &PathBuf| match &config.listed {
+        Some((listed, debug_dir)) => listed_in(path, *listed, debug_dir),
         None => plan(path),
     };
     for_each(&paths, config.jobs, |path| match functions_of(path) {
@@ -100,7 +108,7 @@ pub fn corpus(config: &Config) -> Result<()> {
             let binary = binaries[*index].lock().unwrap();
             (binary.path.clone(), binary.callers.clone())
         };
-        let (records, c_text) = run_shard(&config.worker, config.timeout, &path, addrs, &callers);
+        let (records, c_text) = run_shard(worker(&config.worker, &path), config.timeout, addrs, &callers);
         let mut binary = binaries[*index].lock().unwrap();
         binary.records.extend(records);
         binary.c_text.extend(c_text);
@@ -135,19 +143,26 @@ fn plan(path: &Path) -> Result<Binary> {
     })
 }
 
-/// Every so many of the functions that the debug file of the binary at `path` lists, up to
-/// `count` of them. They come from the debug file and not from the analysis, so that a change
-/// to the analysis does not change which functions are decompiled.
-fn sampled(path: &Path, count: usize, debug_dir: &Path) -> Result<Binary> {
+/// The functions that the debug file of the binary at `path` lists, as `which` says. They come from
+/// the debug file and not from the analysis, so that a change to the analysis changes neither which
+/// functions are decompiled nor which others a worker decompiles before each.
+fn listed_in(path: &Path, which: Listed, debug_dir: &Path) -> Result<Binary> {
     // A raw image goes by the name of its layout, as its debug file does.
     let name = if recore::layout::is_layout(path) { path.file_stem() } else { path.file_name() };
     let name = name.context("no file name")?.to_string_lossy().into_owned();
     let debug = debug_dir.join(format!("{name}.debug"));
     anyhow::ensure!(debug.exists(), "no debug file");
-    let listed: Vec<u64> = recore_decomp::dwarf::DebugInfo::load(&debug)?.functions.into_keys().collect();
+    let debug = recore_decomp::dwarf::DebugInfo::load(&debug)?;
+    let listed: Vec<u64> = match which {
+        Listed::Sample(_) => debug.functions.into_iter().filter(|(_, function)| !function.split).map(|(addr, _)| addr).collect(),
+        Listed::Whole => debug.pieces.into_iter().collect(),
+    };
     // An unstripped Mach-O original has symbols and no DWARF: nothing to sample or to score.
     anyhow::ensure!(!listed.is_empty(), "its debug file lists no function");
-    let taken = count.min(listed.len());
+    let taken = match which {
+        Listed::Sample(count) => count.min(listed.len()),
+        Listed::Whole => listed.len(),
+    };
     let functions = (0..taken).map(|index| listed[index * listed.len() / taken]).collect();
     Ok(Binary { name, path: path.to_path_buf(), functions, fragments: 0, pending: 0, callers: Arc::default(), records: Vec::new(), c_text: Vec::new() })
 }
@@ -182,17 +197,27 @@ fn callers_of(path: &Path, functions: &[u64]) -> Callers {
     functions.iter().map(|&addr| (addr, returning_callers(&program, addr))).collect()
 }
 
-/// Decompiles `addrs` in a worker process, each given its calls from `callers`. A worker that
-/// dies or stalls costs only the function it was working on: that one is recorded as crashed or
-/// timed out.
-pub fn run_shard(options: &Options, timeout: Duration, binary: &Path, addrs: &[u64], callers: &Callers) -> (Vec<FunctionRecord>, Vec<(u64, String)>) {
+/// How often a shard makes up for a lost child. Each time costs up to as long as the shard took so
+/// far. One bad function can take two: ahead of a caller and when it is asked for itself. Past the
+/// last, the rest of the shard is marked as decompiled after a loss.
+const REPLAYS: usize = 4;
+
+/// A worker for the binary at `path`, which is this program again.
+fn worker(options: &Options, path: &Path) -> Worker {
     let command = || {
         // Without the path of this program no child starts, and each function reports that.
         let mut command = Command::new(std::env::current_exe().unwrap_or_default());
         command.arg("worker");
         command
     };
-    let mut worker = Worker::new(command, binary, options);
+    Worker::new(command, path, options)
+}
+
+/// Decompiles `addrs` with `worker`, each given its calls from `callers`. A child that
+/// dies or stalls costs only the function it was working on: that one is recorded as crashed or
+/// timed out. The C of a function can depend on the ones its worker decompiled before it, so the
+/// next child first decompiles those again.
+fn run_shard(mut worker: Worker, timeout: Duration, addrs: &[u64], callers: &Callers) -> (Vec<FunctionRecord>, Vec<(u64, String)>) {
     for &addr in addrs {
         if let Some(calls) = callers.get(&addr) {
             worker.callers(addr, || calls.clone());
@@ -200,7 +225,13 @@ pub fn run_shard(options: &Options, timeout: Duration, binary: &Path, addrs: &[u
     }
     let mut records = Vec::new();
     let mut c_texts = Vec::new();
+    let mut replays = 0;
     for &addr in addrs {
+        // Before the next function and not after the last, which would be for nothing.
+        if worker.lost() && replays < REPLAYS {
+            replays += 1;
+            worker.replay(records.iter().map(|record: &FunctionRecord| record.addr), timeout);
+        }
         let (record, c_text) = worker.decompile(addr, timeout);
         c_texts.extend(c_text.map(|text| (addr, text)));
         records.push(record);
@@ -249,8 +280,8 @@ fn print_summary(s: &Summary) {
 
 /// Prints the C of chosen functions, or of all of them. Each argument is a hex address or a
 /// name the image carries for a function, mangled or demangled.
-pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeout: Duration, worker: &Options) -> Result<()> {
-    let worker = Options { emit_c: true, ..worker.clone() };
+pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeout: Duration, options: &Options) -> Result<()> {
+    let options = Options { emit_c: true, ..options.clone() };
     let shards: Vec<Vec<u64>> = if all {
         // Listing every function means analyzing here as well as in the children.
         let functions = plan(binary)?.functions;
@@ -269,7 +300,7 @@ pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeo
     let callers = callers_of(binary, &shards.concat());
     let results: Mutex<Vec<(FunctionRecord, Option<String>)>> = Mutex::new(Vec::new());
     for_each(&shards, jobs, |addrs| {
-        let (records, mut texts) = run_shard(&worker, timeout, binary, addrs, &callers);
+        let (records, mut texts) = run_shard(worker(&options, binary), timeout, addrs, &callers);
         let with_text = records.into_iter().map(|record| {
             let text = texts.iter().position(|text| text.0 == record.addr).map(|index| texts.swap_remove(index).1);
             (record, text)
@@ -288,4 +319,35 @@ pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeo
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every third function hangs its child. The first four losses are made up for, so what comes
+    /// after them is marked no more than what came before. What comes after the fifth is marked.
+    #[test]
+    fn a_shard_makes_up_for_four_lost_children() {
+        let record = serde_json::to_string(&FunctionRecord::failed(0, Status::Ok, String::new(), 0.0)).unwrap();
+        // Stands in for the engine: hangs on 2, 5, 8 and so on, and answers any other.
+        let script = r#"echo '"Ready"'; while read -r line; do
+            addr=${line##*:}; addr=${addr%\}}
+            case "$addr" in "") continue ;; esac
+            [ $((addr % 3)) -ne 2 ] || exec sleep 600
+            printf '{"Done":{"record":%s,"c_text":null}}\n' "$0"; done"#;
+        let command = move || {
+            let mut command = Command::new("sh");
+            command.args(["-c", script, &record]);
+            command
+        };
+        let worker = Worker::new(command, Path::new("none"), &Options { callees_first: false, ..Options::default() });
+        let addrs: Vec<u64> = (1..=16).collect();
+        let (records, _) = run_shard(worker, Duration::from_secs(1), &addrs, &Callers::new());
+        let hung: Vec<bool> = records.iter().map(|record| record.status == Status::Timeout).collect();
+        assert_eq!(hung, addrs.iter().map(|addr| addr % 3 == 2).collect::<Vec<_>>());
+        let marked: Vec<bool> = records.iter().map(|record| record.after_failure).collect();
+        assert_eq!(marked, addrs.iter().map(|&addr| addr > 14).collect::<Vec<_>>());
+        assert_eq!(records[6].without, [2, 5]);
+    }
 }
