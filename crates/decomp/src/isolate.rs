@@ -109,7 +109,8 @@ pub struct FunctionRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<Access>,
     /// The functions whose prototypes say which argument of its calls is which, as
-    /// [`Decompiled::prototypes`] has them, without the C library's best known. Sent with the C.
+    /// [`Decompiled::prototypes`] has them, without those that would tell a reader nothing or
+    /// something wrong. Sent with the C.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prototypes: Vec<(String, String)>,
     pub c_len: usize,
@@ -261,6 +262,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     let give_back = crate::GiveBackFreed::after(0);
     let options: Options = serde_json::from_str(options)?;
     let image = recore::Image::load(binary)?;
+    let platform = crate::prototypes::Platform::of(&image);
     // The engine reads its language files, and debug information is read if there is any,
     // while the analysis runs.
     let (session, mut analysis, debug) = std::thread::scope(|scope| {
@@ -727,7 +729,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                     return_shape: function.returns_value.then_some(function.return_shape),
                     globals: function.globals,
                     members: function.members,
-                    prototypes: function.prototypes.into_iter().filter(|(name, _)| options.emit_c && !crate::prototypes::well_known(name)).collect(),
+                    prototypes: function.prototypes.into_iter().filter(|(name, _)| options.emit_c && crate::prototypes::explains(platform, name)).collect(),
                     c_len: function.c_text.len(),
                     // The parent knows whether a child was lost before this one.
                     after_failure: false,

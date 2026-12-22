@@ -1,6 +1,6 @@
 """Writes kernel.protos: the prototypes of the functions Linux kernels export to their modules.
 
-    python3 -I kernel_protos.py <kernel> <exports> [--modules <dir>] [<kernel> <exports> ...] [--headers <file>] > kernel.protos
+    python3 -I kernel_protos.py <kernel> <exports> [--modules <dir>] [<kernel> <exports> ...] [--compare <kernel> <exports> ...] [--headers <file>] > kernel.protos
 
 Each kernel is a raw `Image` or a `vmlinux`, both of which carry the kernel's BTF. Its exports
 are a `vmlinux.symvers`, or a `System.map` or `nm vmlinux` listing, whose `__ksymtab_` symbols
@@ -21,7 +21,11 @@ made from these, newest first:
 
 An old module's call to a function whose prototype changed takes the newest kernel's line. Of the
 4,244 names the 5.10 kernel shares with the newer two, 95 differ in their parameter count or in
-whether they return a value.
+whether they return a value. A line starts with `~` in place of `-` where two kernels disagree on
+what an argument is, as `disagree` has it, so that recore does not explain an old module's
+arguments with a new kernel's names. A kernel after `--compare` is only read for that and gives no
+line: android13-5.15, build 17303523, `Image` and `nm vmlinux`. 210 lines have the mark. The
+kernels before 5.2 cannot be asked, so a name that changed before 5.10 has none.
 
 GKI's modules add 416 names and change 5 lines the 5.10 kernel gave, such as `can_put_echo_skb`,
 which gained a frame length. GKI builds no mac80211 or cfg80211 and the Pixel 9's modules have no
@@ -43,7 +47,7 @@ spell them, `long`, `ulong` and `size_t` by name, with `ssize_t` as `long`, poin
 and every other pointer as `void *`. Every other width is a 64-bit kernel's, such as the 8 bytes
 of `phys_addr_t`, so the table does not describe a 32-bit kernel. A function that takes or returns a
 struct by value has no such spelling and is left out. Lines read `- <return> <name>(<params>)`,
-sorted by name.
+or `~` where kernels disagree, sorted by name.
 
 With `--kcfi`, writes kcfi.protos instead: every function type a kernel's BTF holds, by its kCFI
 hash, so that the hash clang puts before a module's function names that function's type.
@@ -264,6 +268,19 @@ def table(btf, exported):
             found[name] = proto
     lines = {name: btf.prototype(name, proto) for name, proto in found.items()}
     return {name: line for name, line in lines.items() if line is not None}
+
+
+def numbers(line):
+    """The parameters of a line, each as its name if it is a number and as None if a pointer."""
+    params = line[line.index("(") + 1 : -1].split(", ")
+    return [None if param.endswith("...") or "*" in param else param.rsplit(" ", 1)[-1] for param in params]
+
+
+def disagree(one, other):
+    """Whether two kernels' lines for a function say different things of an argument: they take
+    another number of them, or have a number of another name, or a pointer, in the same place. A
+    pointer's name is left out, since it is not what tells a call's arguments apart."""
+    return numbers(one) != numbers(other)
 
 
 def xxh64(data):
@@ -537,8 +554,10 @@ def main():
     args, headers = sys.argv[1:], None
     if args[-2:-1] == ["--headers"]:
         args, headers = args[:-2], args[-1]
-    lines = {}
+    lines, changed, compared = {}, set(), False
     while args:
+        if args[0] == "--compare":
+            compared, args = True, args[1:]
         if args[0] == "--modules":
             modules = sorted(os.path.join(args[1], name) for name in os.listdir(args[1]) if name.endswith(".ko"))
             sources, args = [module(path, btf) for path in modules], args[2:]
@@ -548,11 +567,14 @@ def main():
             sources, args = [(btf, exports(args[1]))], args[2:]
         for source, exported in sources:
             for name, line in table(source, exported).items():
-                lines.setdefault(name, line)
+                if name in lines and disagree(lines[name], line):
+                    changed.add(name)
+                if not compared:
+                    lines.setdefault(name, line)
     for name, line in (written(headers) if headers else {}).items():
         lines.setdefault(name, line)
     for name in sorted(lines):
-        print(lines[name])
+        print("~" + lines[name][1:] if name in changed else lines[name])
 
 
 if __name__ == "__main__":

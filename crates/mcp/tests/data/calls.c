@@ -5,6 +5,7 @@ typedef unsigned long size_t;
 static const char modinfo[] __attribute__((section(".modinfo"), used)) = "license=GPL";
 extern void *kmalloc_trace(void *cache, unsigned flags, size_t size);
 extern int idr_alloc(void *idr, void *ptr, int start, int end, unsigned flags);
+extern void *bio_alloc_bioset(void *bdev, unsigned short vecs, unsigned opf, unsigned flags, void *set);
 extern int usb_submit_urb(void *urb, unsigned flags);
 extern int step(void *of);
 extern void *memset(void *to, int value, size_t size);
@@ -22,3 +23,5 @@ int allocates(void *cache) {
 }
 int adds(void *idr, void *item, int start, int end) { return idr_alloc(idr, item, start, end, 0xcc0); }
 int passes(void *idr, void *item, int start, int end, unsigned flags) { return idr_alloc(idr, item, start, end, flags) + 1; }
+// 5.15 took the flags first here, and no block device.
+void *reserves(void *set) { return bio_alloc_bioset(0, 1, 0, 0xcc0, set); }

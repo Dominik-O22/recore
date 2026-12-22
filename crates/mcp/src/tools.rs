@@ -1275,7 +1275,9 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
                 }
                 writeln!(out, "{}", text.trim_matches('\n'))?;
                 // With `around`, only those of the calls it shows.
-                for (_, prototype) in record.prototypes.iter().filter(|(name, _)| text.contains(name.as_str())) {
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                let shown = |name: &str| text.match_indices(name).any(|(at, _)| !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word));
+                for (_, prototype) in record.prototypes.iter().filter(|(name, _)| shown(name)) {
                     writeln!(out, "// {prototype}")?;
                 }
                 writeln!(out)?;

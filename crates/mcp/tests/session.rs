@@ -312,6 +312,8 @@ fn a_call_that_passes_a_constant_says_which_parameter_it_is() {
     assert_eq!(prototypes(json!({ "around": "0xffffffffc0000037" })), [allocation]);
     assert!(prototypes(json!({ "around": "0xffffffffc00000b3" })).is_empty());
     assert_eq!(prototypes(json!({ "functions": ["adds"] })), ["int4 idr_alloc(void *idr, void *ptr, int4 start, int4 end, uint4 gfp)"]);
+    // Kernels disagree on its parameters: in 5.15 the flags came first.
+    assert!(prototypes(json!({ "functions": ["reserves"] })).is_empty());
     // Every number it passes is a variable.
     assert!(prototypes(json!({ "functions": ["passes"] })).is_empty());
 }
