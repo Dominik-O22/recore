@@ -694,9 +694,11 @@ fn a_store_into_a_struct_of_no_size_is_split_where_it_points() {
 /// `struct item { int8 a, b; }`, `struct table { item head; item rows[4]; }`, `fetch_t`, a
 /// function type, `struct ops { fetch_t *fetch, *store; }`, `struct flags { uint1 low:3, high:5; }`,
 /// `struct packet { packet *next; int8 length; flags bits; }`, `union slot { item whole; ops other; }`
-/// and `struct frame { slot *base, *top; }`.
+/// and `struct frame { slot *base, *top, spare; }`; `struct cell { int8 a, b; }`, `struct both { int8 a, b; }`
+/// and `union value { int8 number; item *at; }`. The table also has `cell cells[4]`, a global, and
+/// `struct holder { both one; both more[4]; }`, which the session is not given.
 fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> String {
-    use recore_decomp::types::{Base, Field, Named, Prototype, Type, Types, Writer};
+    use recore_decomp::types::{Base, Field, Global, Named, Prototype, Type, Types, Writer};
     let mut types = Types::new(8);
     let number = types.add(Type::Base { base: Base::Int, size: 8 });
     let byte = types.add(Type::Base { base: Base::Uint, size: 1 });
@@ -721,10 +723,22 @@ fn stepping(words: &[u32], functions: &[(u64, &str)], declarations: &[&str]) -> 
     let slot = types.named(Named::Union, "slot", 16).0;
     types.set_fields(slot, vec![field("whole", 0, item), field("other", 0, ops)]);
     let base = types.add(Type::Pointer(slot));
-    let frame = types.named(Named::Struct, "frame", 16).0;
-    types.set_fields(frame, vec![field("base", 0, base), field("top", 8, base)]);
+    let frame = types.named(Named::Struct, "frame", 32).0;
+    types.set_fields(frame, vec![field("base", 0, base), field("top", 8, base), field("spare", 16, slot)]);
+    let cell = types.named(Named::Struct, "cell", 16).0;
+    types.set_fields(cell, vec![field("a", 0, number), field("b", 8, number)]);
+    let cells = types.add(Type::Array { element: cell, count: 4 });
+    types.globals.push(Global { addr: 0x9000, name: "cells".into(), kind: cells });
+    let both = types.named(Named::Struct, "both", 16).0;
+    types.set_fields(both, vec![field("a", 0, number), field("b", 8, number)]);
+    let more = types.add(Type::Array { element: both, count: 4 });
+    let holder = types.named(Named::Struct, "holder", 80).0;
+    types.set_fields(holder, vec![field("one", 0, both), field("more", 16, more)]);
+    let value = types.named(Named::Union, "value", 8).0;
+    let at = types.add(Type::Pointer(item));
+    types.set_fields(value, vec![field("number", 0, number), field("at", 0, at)]);
     let mut writer = Writer::new(&types);
-    for id in [table, ops, packet, frame] {
+    for id in [table, ops, packet, frame, cell, both, value] {
         writer.named(id);
     }
     let mut code = vec![0u8; 0x300];
@@ -766,6 +780,26 @@ fn an_array_of_structs_keeps_its_index() {
     // add x8, x0, x1, lsl #4; ldr x0, [x8, #0x18]; ret: past an element known only at run time
     let c_text = stepping(&[0x8b01_1008, 0xf940_0d00, 0xd65f_03c0], &[], &["extern int8 f(item *items, int8 at);"]);
     assert!(c_text.contains("items[at + 1].b"), "{c_text}");
+}
+
+/// What only arrays hold is an element of one behind any pointer to it. The array need not have
+/// been given to the session, whose C would otherwise depend on what it decompiled before.
+#[test]
+fn a_step_off_what_only_arrays_hold_keeps_its_index() {
+    // ldr x0, [x0, #0x28]; ret
+    let after = |declaration: &str| stepping(&[0xf940_1400, 0xd65f_03c0], &[], &[declaration]);
+    // ldur x0, [x0, #-8]; ret
+    let before = |declaration: &str| stepping(&[0xf85f_8000, 0xd65f_03c0], &[], &[declaration]);
+    let c_text = after("extern int8 f(cell *top);");
+    assert!(c_text.contains("top[2].b"), "{c_text}");
+    let c_text = before("extern int8 f(cell *top);");
+    assert!(c_text.contains("top[-1].b"), "{c_text}");
+    // A stack of unions is allocated, and no type shows the array.
+    let c_text = before("extern int8 f(value *top);");
+    assert!(c_text.contains("top[-1].number"), "{c_text}");
+    // One that is a member as well can be reached from there.
+    let c_text = after("extern int8 f(both *top);");
+    assert!(c_text.contains("*(int8 *)((int8)top + 0x28)"), "{c_text}");
 }
 
 /// A loop that comes back with the pointer a whole struct further walks an array.
