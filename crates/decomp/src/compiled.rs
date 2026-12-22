@@ -1,0 +1,376 @@
+//! The prototype a kernel function was compiled with, from the one its source declares.
+//!
+//! BTF lists what the source declares. Clang drops an argument nothing reads, or one every caller
+//! passes the same constant for, from a function whose callers it all sees, and keeps the
+//! function's name: `binder_ioctl_write_read(filp, cmd, arg, thread)` may arrive as `x0` = filp,
+//! `x1` = arg, `x2` = thread. The code then reads fewer argument registers than BTF lists, it has
+//! callers and none sets the last of those, and no pointer reaches the function, since a call
+//! through one passes what the source says.
+//!
+//! That says how many arguments are left and not which, so each register keeps the parameter that
+//! every way to leave some out agrees on. The code rules ways out: a parameter read as 64 bits has
+//! as many, a pointer that is read is read whole, and what is loaded from is a pointer. A register
+//! that could hold either of two parameters gets no name, because a wrong one cannot be told from a
+//! right one, and a type only where both have it.
+//!
+//! A drop from a function that lists more arguments than fit in registers and still reads all
+//! eight is not seen.
+
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+
+use recore::Image;
+use recore::arguments::{Arguments, Registers, arguments, set_before};
+use recore::image::Machine;
+use recore::report::{Analysis, CallTarget};
+
+use crate::types::{Base, Function, Prototype, Type, TypeId, Types, UNKNOWN};
+
+/// The registers integer and pointer arguments arrive in.
+const REGISTERS: usize = 8;
+
+/// How many functions are read to learn what becomes of the arguments one hands on. One whose
+/// arguments go farther is taken to read them all.
+const REACH: usize = 512;
+
+/// The most calls to a function looked at for one that sets its last argument.
+const CALLERS: usize = 32;
+
+/// The first `count` registers.
+fn first(count: usize) -> Registers {
+    ((1u32 << count) - 1) as Registers
+}
+
+/// What the prototype a name has in the source is worth for the function that has the name.
+pub enum Compiled {
+    /// The function takes what the source declares.
+    AsDeclared,
+    /// It takes this instead.
+    As(Prototype),
+    /// It is no function of that prototype, or nothing says what is left of it.
+    Unknown,
+}
+
+/// Works out what the functions of an arm64 kernel were compiled to take, each when it is asked
+/// for.
+pub struct Compiler<'a> {
+    image: &'a Image,
+    analysis: &'a Analysis,
+    /// The pieces of functions apart from their entry, as `(owner, start, end)`.
+    fragments: Vec<(u64, u64, u64)>,
+    /// The names of functions that `<name>.cfi_jt` stands for in a jump table of Clang's CFI, or
+    /// that modules import.
+    reached: OnceCell<HashSet<&'a str>>,
+    read: HashMap<u64, Arguments>,
+}
+
+/// A parameter as it is passed.
+#[derive(Clone, Copy)]
+struct Passed {
+    /// How many registers it takes.
+    registers: usize,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Pointer,
+    /// A number of 64 bits or more.
+    Whole,
+    /// A smaller number. What the upper bits of its register hold is anything.
+    Narrow,
+    /// A struct in registers, which may hold any of the others.
+    Struct,
+}
+
+impl Passed {
+    /// `None` for a parameter that does not go in a general register.
+    fn of(types: &Types, kind: TypeId) -> Option<Passed> {
+        let kind = types.untypedef(kind);
+        let (registers, kind) = match (types.get(kind), types.size(kind)) {
+            (Type::Base { base: Base::Float, .. }, _) | (_, 0) => return None,
+            // The address of a struct that is too large is passed.
+            (Type::Pointer(_), _) | (_, 17..) => (1, Kind::Pointer),
+            (Type::Composite { .. }, size) => (size.div_ceil(8) as usize, Kind::Struct),
+            (_, size @ 8..) => (size.div_ceil(8) as usize, Kind::Whole),
+            _ => (1, Kind::Narrow),
+        };
+        Some(Passed { registers, kind })
+    }
+
+    /// Whether it can be what arrives from `register` on.
+    fn fits(self, register: usize, taken: &Taken) -> bool {
+        let own = first(self.registers) << register;
+        match self.kind {
+            Kind::Pointer => taken.wide & own == taken.read & own,
+            Kind::Whole => taken.address & own == 0,
+            Kind::Narrow => taken.wide & own == 0,
+            Kind::Struct => true,
+        }
+    }
+}
+
+/// The argument registers a function reads, itself or through a function it hands them on to, as
+/// [`Arguments`] has them.
+#[derive(Default, Clone, Copy)]
+struct Taken {
+    read: Registers,
+    wide: Registers,
+    address: Registers,
+}
+
+impl Taken {
+    /// How many arguments that takes: those before one that is read are there, read or not.
+    fn count(self) -> usize {
+        REGISTERS - self.read.leading_zeros() as usize
+    }
+}
+
+/// For each of the first `count` registers, those of `params` that some ordered choice of them
+/// that fills the registers has there, each with the register it starts in. `None` where no
+/// choice does.
+fn candidates(params: &[Passed], count: usize, taken: &Taken) -> Option<Vec<Vec<(usize, usize)>>> {
+    // Whether the first `n` parameters can fill the first `at` registers, and whether those from
+    // `n` on can fill the ones from `at` on.
+    let mut before = vec![vec![false; count + 1]; params.len() + 1];
+    let mut after = before.clone();
+    before[0][0] = true;
+    after[params.len()][count] = true;
+    let place = |n: usize, at: usize| Some(at + params[n].registers).filter(|&end| end <= count && params[n].fits(at, taken));
+    for n in 0..params.len() {
+        for at in 0..=count {
+            if before[n][at] {
+                before[n + 1][at] = true;
+                if let Some(end) = place(n, at) {
+                    before[n + 1][end] = true;
+                }
+            }
+        }
+    }
+    for n in (0..params.len()).rev() {
+        for at in 0..=count {
+            after[n][at] = after[n + 1][at] || place(n, at).is_some_and(|end| after[n + 1][end]);
+        }
+    }
+    after[0][0].then(|| {
+        let mut found: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
+        for n in 0..params.len() {
+            for at in (0..count).filter(|&at| before[n][at]) {
+                if let Some(end) = place(n, at).filter(|&end| after[n + 1][end]) {
+                    (at..end).for_each(|register| found[register].push((n, at)));
+                }
+            }
+        }
+        found
+    })
+}
+
+impl<'a> Compiler<'a> {
+    /// `None` for an image that does not mark the functions pointers reach, as an arm64 kernel
+    /// built with either of Clang's CFIs does: with a hash before the function, or with a stub
+    /// that has the function's name and `.cfi_jt`.
+    pub fn new(image: &'a Image, analysis: &'a Analysis, types: &Types) -> Option<Compiler<'a>> {
+        /// One function in this many is reached by a pointer in any kernel.
+        const REACHED: usize = 10;
+        let marks = || {
+            let named = types.functions.iter().filter(|function| !function.name.is_empty());
+            let (functions, marked) = named.fold((0, 0), |(functions, marked), function| (functions + 1, marked + usize::from(function.name.ends_with(".cfi_jt") || crate::kcfi::is_hashed(image, function.addr))));
+            marked > 0 && marked * REACHED >= functions
+        };
+        if !image.kernel_image || image.machine != Machine::Aarch64 || !marks() {
+            return None;
+        }
+        let pieces = analysis.functions.iter().filter_map(|function| Some((function.fragment_of?, function)));
+        let fragments = pieces.flat_map(|(owner, function)| function.ranges.iter().map(move |&(start, end)| (owner, start, end))).collect();
+        Some(Compiler { image, analysis, fragments, reached: OnceCell::new(), read: HashMap::new() })
+    }
+
+    fn body(&self, entry: u64) -> Vec<(u64, u64)> {
+        let own = self.analysis.functions.binary_search_by_key(&entry, |function| function.addr).map_or(&[][..], |index| &self.analysis.functions[index].ranges);
+        own.iter().copied().chain(self.fragments.iter().filter(|fragment| fragment.0 == entry).map(|&(_, start, end)| (start, end))).collect()
+    }
+
+    /// Whether a pointer may reach the function at `entry`, so that it takes what its source
+    /// says.
+    fn is_reached(&self, entry: u64, name: &str) -> bool {
+        let names = || self.image.symbol_names.values().filter_map(|name| name.strip_suffix(".cfi_jt").or_else(|| name.strip_prefix("__ksymtab_"))).collect();
+        name.ends_with(".cfi") || name.ends_with(".cfi_jt") || crate::kcfi::is_hashed(self.image, entry) || self.reached.get_or_init(names).contains(name)
+    }
+
+    fn arguments(&mut self, function: u64) -> &Arguments {
+        if !self.read.contains_key(&function) {
+            let found = arguments(self.image, self.analysis, function, &self.body(function));
+            self.read.insert(function, found);
+        }
+        &self.read[&function]
+    }
+
+    /// The argument registers the function at `entry` reads, whose source lists arguments for
+    /// `listed` of them. What a callee reads may be on a path this function never takes, so the
+    /// registers past those count only where its own code reads them. `None` if arguments go
+    /// farther than [`REACH`] functions. A function that takes variable arguments, as `types`
+    /// says, saves all registers and reads what its caller passed. `returned` is the size of what
+    /// the function returns.
+    fn taken(&mut self, types: &Types, entry: u64, listed: usize, returned: u64) -> Option<Taken> {
+        let own = self.arguments(entry);
+        let mut taken = Taken { read: own.read, wide: own.wide, address: own.address };
+        // An argument it returns is read, and as much of it as the value has.
+        if own.returned && returned > 0 && listed > 0 {
+            taken.read |= 1;
+            taken.wide |= u8::from(returned >= 8);
+        }
+        let mut open = own.passed.clone();
+        // The registers each function was handed with what they held at `entry`.
+        let mut handed: HashMap<u64, Registers> = HashMap::new();
+        while taken.count() < listed
+            && let Some((function, held)) = open.pop()
+        {
+            let before = handed.entry(function).or_default();
+            let held = *before | held & first(listed);
+            if held == *before {
+                continue;
+            }
+            *before = held;
+            if handed.len() > REACH {
+                return None;
+            }
+            if let Some(Type::Function(Prototype { variadic: true, params, .. })) = types.function_at(function).map(|function| types.get(function.prototype)) {
+                taken.read |= held & first(params.len().min(REGISTERS));
+                continue;
+            }
+            let found = self.arguments(function);
+            taken.read |= found.read & held;
+            taken.wide |= found.wide & held;
+            taken.address |= found.address & held;
+            open.extend(found.passed.iter().map(|&(callee, passed)| (callee, passed & held)).filter(|passed| passed.1 != 0));
+        }
+        Some(taken)
+    }
+
+    /// Whether a caller sets `register` straight before it calls the function at `entry`, or none
+    /// is found: a function without callers is there for one that is not seen.
+    fn is_passed(&self, entry: u64, register: usize) -> bool {
+        let mut calls = self.analysis.calls.iter().filter(|call| call.target == CallTarget::Function(entry)).take(CALLERS).peekable();
+        calls.peek().is_none() || calls.any(|call| set_before(self.image, call.at) >> register & 1 == 1)
+    }
+
+    /// What the function at `function.addr` takes, whose name has the prototype in the source
+    /// that `function` gives.
+    pub fn prototype(&mut self, types: &Types, function: &Function) -> Compiled {
+        let Type::Function(declared) = types.get(function.prototype) else { return Compiled::AsDeclared };
+        let entry = function.addr;
+        // A prototype without a name is of the hash of the function itself.
+        if function.name.is_empty() || declared.variadic {
+            return Compiled::AsDeclared;
+        }
+        let Some(params) = declared.params.iter().map(|param| Passed::of(types, param.1)).collect::<Option<Vec<Passed>>>() else { return Compiled::AsDeclared };
+        let registers = params.iter().map(|param| param.registers).sum::<usize>().min(REGISTERS);
+        if self.is_reached(entry, &function.name) {
+            return Compiled::AsDeclared;
+        }
+        let Some(taken) = self.taken(types, entry, registers, types.size(declared.returns)) else { return Compiled::AsDeclared };
+        let count = taken.count();
+        if count == registers || (count < registers && self.is_passed(entry, registers - 1)) {
+            return Compiled::AsDeclared;
+        }
+        let Some(candidates) = candidates(&params, count, &taken) else { return Compiled::Unknown };
+        let mut left = Vec::with_capacity(count);
+        for (register, candidates) in candidates.iter().enumerate() {
+            let kind = |param: usize| types.untypedef(declared.params[param].1);
+            match candidates[..] {
+                [(param, start)] if start == register => left.push(declared.params[param].clone()),
+                [(_, _)] => {}
+                [(first, _), ..] if candidates.iter().all(|&(param, _)| params[param].registers == 1 && kind(param) == kind(first)) => left.push((String::new(), kind(first))),
+                _ => left.push((String::new(), UNKNOWN)),
+            }
+        }
+        Compiled::As(Prototype { params: left, ..declared.clone() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use recore::image::{Format, Section};
+
+    use super::*;
+    use crate::types::Named;
+
+    const BASE: u64 = 0xffff_ffc0_8000_0000;
+    /// The function under test, after eight words of another that has a hash.
+    const ENTRY: u64 = BASE + 32;
+
+    /// `f(filp, cmd, arg, thread)` as compiled to `code`, which returns, and a caller that calls
+    /// it after `set`, or does not call it. `hashed` puts a hash before `f`.
+    fn compiled(code: &[u32], set: Option<u32>, hashed: bool) -> Compiled {
+        const RET: u32 = 0xd65f_03c0;
+        const NOP: u32 = 0xd503_201f;
+        let mut words = vec![0x1234_5678, RET, NOP, NOP, NOP, NOP, NOP, if hashed { 0x1234_5678 } else { RET }];
+        words.extend(code);
+        words.push(RET);
+        let caller = BASE + 4 * words.len() as u64;
+        let back = (ENTRY.wrapping_sub(caller + 8) / 4) as u32 & 0x3ff_ffff;
+        words.extend([0xa9bf_7bfd, set.unwrap_or(NOP), set.map_or(NOP, |_| 0x9400_0000 | back), 0xa8c1_7bfd, RET]);
+        let data = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let text = Section { name: ".text".into(), addr: BASE, data, file_offset: None, executable: true, writable: false };
+        let mut image = Image::bare("Image".into(), Format::Raw, Machine::Aarch64, BASE, vec![text]);
+        image.kernel_image = true;
+        image.marked_data = [BASE, ENTRY - 4][..1 + usize::from(hashed)].iter().map(|&at| (at, at + 4)).collect();
+        for (addr, end, name) in [(BASE + 4, BASE + 8, "reached"), (ENTRY, caller, "f"), (caller, BASE + 4 * words.len() as u64, "caller")] {
+            image.symbol_names.insert(addr, name.into());
+            image.symbol_extents.push((addr, end));
+            image.exports.push(addr);
+        }
+        let analysis = recore::analyze(&image);
+
+        let mut types = Types::new(8);
+        let mut pointer = |name| {
+            let (target, _) = types.named(Named::Struct, name, 8);
+            types.add(Type::Pointer(target))
+        };
+        let (filp, thread) = (pointer("file"), pointer("binder_thread"));
+        let cmd = types.add(Type::Base { base: Base::Uint, size: 4 });
+        let arg = types.add(Type::Base { base: Base::Uint, size: 8 });
+        let params = [("filp", filp), ("cmd", cmd), ("arg", arg), ("thread", thread)].map(|(name, kind)| (name.to_string(), kind)).to_vec();
+        let prototype = types.add(Type::Function(Prototype { returns: cmd, params, variadic: false, convention: None }));
+        types.functions = [(BASE + 4, "reached"), (ENTRY, "f")].map(|(addr, name)| Function { addr, name: name.into(), prototype }).to_vec();
+        types.finish();
+        let function = types.function_at(ENTRY).unwrap();
+        Compiler::new(&image, &analysis, &types).unwrap().prototype(&types, function)
+    }
+
+    fn names(compiled: Compiled) -> Vec<String> {
+        let Compiled::As(prototype) = compiled else { panic!("the prototype is left as it is or withheld") };
+        prototype.params.into_iter().map(|param| param.0).collect()
+    }
+
+    /// `ldr x8, [x0]`, `ldr x9, [x2]`.
+    const POINTERS: [u32; 2] = [0xf940_0008, 0xf940_0049];
+    /// `mov x2, x19`, which leaves `x3` as it came.
+    const THREE: Option<u32> = Some(0xaa13_03e2);
+
+    #[test]
+    fn a_dropped_argument_moves_those_after_it_a_register_down() {
+        // `str x1, [x2]` reads all of `x1`, so it is not the 32-bit `cmd`.
+        assert_eq!(names(compiled(&[POINTERS[0], POINTERS[1], 0xf900_0041], THREE, false)), ["filp", "arg", "thread"]);
+        // `ldr x10, [x1]` loads from `x1`, so it is `thread`, which leaves nothing for `x2`.
+        assert!(matches!(compiled(&[POINTERS[0], POINTERS[1], 0xf940_002a], THREE, false), Compiled::Unknown));
+        // `str w1, [x2]` may be of either number.
+        assert_eq!(names(compiled(&[POINTERS[0], POINTERS[1], 0xb900_0041], THREE, false)), ["filp", "", "thread"]);
+    }
+
+    #[test]
+    fn an_argument_the_function_returns_is_read() {
+        // `f` returns 32 bits and leaves `x0` as it came, so `x0` is the 32-bit `cmd`.
+        assert_eq!(names(compiled(&[POINTERS[1], 0xf900_0041], THREE, false)), ["cmd", "arg", "thread"]);
+    }
+
+    #[test]
+    fn a_function_keeps_the_prototype_a_pointer_or_a_caller_passes() {
+        let code = [POINTERS[0], POINTERS[1], 0xf900_0041];
+        assert!(matches!(compiled(&code, THREE, true), Compiled::AsDeclared));
+        // `mov x3, x19`: the caller sets the last argument, though `f` does not read it.
+        assert!(matches!(compiled(&code, Some(0xaa13_03e3), false), Compiled::AsDeclared));
+        // Nothing says what a caller that is not seen passes.
+        assert!(matches!(compiled(&code, None, false), Compiled::AsDeclared));
+    }
+}

@@ -271,6 +271,7 @@ pub fn read(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64,
             types.functions.push(Function { addr, name, prototype });
         }
     }
+    types.functions_by_name = true;
     types.finish();
     Ok(types)
 }

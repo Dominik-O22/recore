@@ -20,6 +20,7 @@ pub struct RdSection {
 pub struct RdParam {
     pub type_name: *const c_char,
     pub storage: *const c_char,
+    pub name: *const c_char,
     pub size: u32,
     /// One of the shim's `RD_KIND_*`: see [`crate::Kind`].
     pub kind: u32,

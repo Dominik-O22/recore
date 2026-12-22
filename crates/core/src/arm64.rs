@@ -186,10 +186,153 @@ impl Insn {
         is_memory && !is_exclusive && !(is_load && self.word >> 26 & 1 == 0)
     }
 
+    /// The general registers the instruction reads and writes. Those a call or a trap to another
+    /// exception level may use are none of its own. Forms of the floating-point and vector unit
+    /// are told apart only as far as they move values from or to a general register.
+    pub(crate) fn registers(self) -> Registers {
+        // Register 31 is the zero register or the stack pointer.
+        let bit = |low: u32| 1u32 << (self.word >> low & 31) & !(1 << 31);
+        let (rd, rn, ra, rm) = (bit(0), bit(5), bit(10), bit(16));
+        let flag = |at: u32| self.word >> at & 1 == 1;
+        // The bits of `reads`, of which the forms of 64 bits read all.
+        let sized = |reads: u32, written: u32| Registers { read: reads, wide: if flag(31) { reads } else { 0 }, address: 0, written };
+        let narrow = |read: u32, written: u32| Registers { read, written, ..Registers::default() };
+        match self.word >> 25 & 0xF {
+            // Arithmetic with an immediate.
+            0b1000 | 0b1001 => match self.word >> 23 & 7 {
+                0 | 1 => narrow(0, rd),
+                2..=4 => sized(rn, rd),
+                // `movk` keeps the rest of its register.
+                5 => narrow(if self.word >> 29 & 3 == 3 { rd } else { 0 }, rd),
+                // A bitfield, whose last bit bits 10 to 15 number. `bfm` keeps the rest of its
+                // register.
+                6 => {
+                    let kept = if self.word >> 29 & 3 == 1 { rd } else { 0 };
+                    Registers { read: rn | kept, wide: if flag(31) && flag(15) { rn } else { 0 }, address: 0, written: rd }
+                }
+                _ => sized(rn | rm, rd),
+            },
+            0b1010 | 0b1011 => {
+                if self.word & 0x7E00_0000 == 0x3400_0000 {
+                    sized(rd, 0)
+                } else if self.word & 0x7E00_0000 == 0x3600_0000 {
+                    // `tbz` and `tbnz`, which test a bit of the upper half with bit 31 set.
+                    sized(rd, 0)
+                } else if self.word & 0xFE00_0000 == 0xD600_0000 {
+                    sized(rn, 0)
+                } else if self.word & 0xFFF0_0000 == 0xD510_0000 || self.word & 0xFFF8_0000 == 0xD508_0000 {
+                    // `msr` and `sys`.
+                    sized(rd, 0)
+                } else if self.word & 0xFFF0_0000 == 0xD530_0000 {
+                    // `mrs`.
+                    narrow(0, rd)
+                } else {
+                    Registers::default()
+                }
+            }
+            0b0100 | 0b0110 | 0b1100 | 0b1110 => self.memory_registers(rd, rn, ra, rm),
+            // Arithmetic on registers: an operand that is extended is read as far as the
+            // extension takes it.
+            0b0101 => {
+                let extended = self.word & 0x1F20_0000 == 0x0B20_0000 && self.word >> 13 & 3 != 3;
+                Registers { read: rn | rm, wide: if !flag(31) { 0 } else if extended { rn } else { rn | rm }, address: 0, written: rd }
+            }
+            0b1101 if flag(24) => {
+                // `madd` and its like; those of `smaddl`'s kind take two halves.
+                let halves = self.word >> 21 & 3 == 1;
+                Registers { read: rn | rm | ra, wide: if !flag(31) { 0 } else if halves { ra } else { rn | rm | ra }, address: 0, written: rd }
+            }
+            0b1101 => match self.word >> 21 & 7 {
+                // `ccmp`, with a register or an immediate, writes only the flags.
+                2 => sized(if flag(11) { rn } else { rn | rm }, 0),
+                // One source, where `rm`'s bits are part of the operation. Those that sign or
+                // check a pointer read `rd` too.
+                6 if flag(30) => sized(rn | if flag(16) { rd } else { 0 }, rd),
+                _ => sized(rn | rm, rd),
+            },
+            _ => {
+                if self.word & 0x5F20_FC00 == 0x1E20_0000 {
+                    // `fmov`, `scvtf` and `ucvtf` from a general register, and the moves back.
+                    if matches!(self.word >> 16 & 7, 2 | 3 | 7) { sized(rn, 0) } else { narrow(0, rd) }
+                } else if self.word & 0xBFE0_FC00 == 0x0E00_0C00 || self.word & 0xFFE0_FC00 == 0x4E00_1C00 {
+                    // `dup` and `ins`.
+                    narrow(rn, 0)
+                } else if self.word & 0xBFE0_DC00 == 0x0E00_1C00 || self.word & 0xBFE0_FC00 == 0x0E00_3C00 {
+                    // `smov` and `umov`.
+                    narrow(0, rd)
+                } else {
+                    Registers::default()
+                }
+            }
+        }
+    }
+
+    /// [`Insn::registers`] of a load or a store.
+    fn memory_registers(self, rd: u32, rn: u32, ra: u32, rm: u32) -> Registers {
+        let flag = |at: u32| self.word >> at & 1 == 1;
+        let (vector, size) = (flag(26), self.word >> 30);
+        // The base is an address, and `reads` are read whole where `wide`.
+        let access = |reads: u32, wide: bool, written: u32| Registers { read: rn | reads, wide: rn | if wide { reads } else { 0 }, address: rn, written };
+        match (self.word >> 27 & 7, flag(24)) {
+            // Loads and stores that are exclusive or ordered, and `cas`, whose `rm` is written
+            // with a status or with what was there.
+            (1, false) if !vector => match (flag(23), flag(22), flag(21)) {
+                (true, _, true) => access(rm | rd, size == 3, rm),
+                (false, _, true) if size < 2 => access(rm | rm << 1 | rd | rd << 1, flag(30), rm | rm << 1),
+                (_, true, pair) => access(0, false, rd | if pair { ra } else { 0 }),
+                (ordered, false, pair) => access(rd | if pair { ra } else { 0 }, size == 3, if ordered { 0 } else { rm }),
+            },
+            // Vectors, which may move the base.
+            (1, _) => access(0, false, if flag(23) { rn } else { 0 }),
+            // From a literal.
+            (3, false) => Registers { written: if vector || size == 3 { 0 } else { rd }, ..Registers::default() },
+            // Memory tags, and unscaled loads and stores that are ordered.
+            (3, true) if flag(21) => access(rd, true, if flag(10) { rn } else { 0 }),
+            (3, true) => if self.word >> 22 & 3 == 0 { access(rd, size == 3, 0) } else { access(0, false, rd) },
+            (5, _) => {
+                let (pair, base) = (if vector { 0 } else { rd | ra }, if flag(23) { rn } else { 0 });
+                if flag(22) { access(0, false, pair | base) } else { access(pair, flag(31), base) }
+            }
+            (7, scaled) => {
+                let form = self.word >> 10 & 3;
+                // The atomic operations, such as `ldadd` and `swp`.
+                if !scaled && flag(21) && form == 0 && !vector {
+                    return access(rm, size == 3, rd);
+                }
+                let base = if !scaled && !flag(21) && flag(10) { rn } else { 0 };
+                let mut used = match self.word >> 22 & 3 {
+                    _ if vector => access(0, false, base),
+                    0 => access(rd, size == 3, base),
+                    // `prfm`.
+                    2.. if size == 3 => access(0, false, base),
+                    _ => access(0, false, rd | base),
+                };
+                if !scaled && flag(21) && form == 2 {
+                    used.read |= rm;
+                    // An index that is not extended.
+                    used.wide |= if flag(13) { rm } else { 0 };
+                }
+                used
+            }
+            _ => access(0, false, 0),
+        }
+    }
+
     /// `mov xd, xm`, encoded as `orr xd, xzr, xm`.
     fn register_move(self) -> Option<usize> {
         (self.word & 0x7FE0_FFE0 == 0x2A00_03E0).then(|| self.rm())
     }
+}
+
+/// The general registers an instruction uses, `x0` in bit 0.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Registers {
+    pub(crate) read: u32,
+    /// Those read as 64 bits, all of which count.
+    pub(crate) wide: u32,
+    /// The one that holds the address of a load or a store, before any index.
+    pub(crate) address: u32,
+    pub(crate) written: u32,
 }
 
 /// What a register is known to hold.

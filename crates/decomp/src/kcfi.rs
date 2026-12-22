@@ -65,6 +65,15 @@ pub fn hashes(image: &Image) -> Vec<(u64, u32)> {
     .collect()
 }
 
+/// Whether a hash marked in `image` stands before the function at `entry`, with only the `nop`s
+/// of ftrace between.
+pub fn is_hashed(image: &Image, entry: u64) -> bool {
+    let is_nop = |at: &u64| image.bytes_from(*at).is_some_and(|code| code.starts_with(&NOP));
+    let end = (1..).map_while(|back| entry.checked_sub(4 * back)).take_while(is_nop).last().unwrap_or(entry);
+    let after = image.marked_data.partition_point(|data| data.1 <= end);
+    after.checked_sub(1).is_some_and(|index| image.marked_data[index] == (end.saturating_sub(4), end))
+}
+
 /// The prototype the table gives `hash` in `spelling`, found by bisecting the text, so that a
 /// kernel pays for the hashes it has and not for an index of all of them.
 fn lookup(hash: u32, spelling: Spelling) -> Option<&'static str> {
@@ -97,7 +106,8 @@ pub fn types(image: &Image) -> Option<(Spelling, Types)> {
 }
 
 /// Adds to `types` the prototypes the kCFI hashes of `image` name for the functions `types` has
-/// none for, and says in which spelling. A struct a prototype names by a name `types` has is
+/// none for, and for those of a name that several functions have where the hash names other types
+/// than the prototype of the name, which is one function's. Says in which spelling. A struct a prototype names by a name `types` has is
 /// that struct, so a kernel's own BTF gives it its layout.
 pub fn add(image: &Image, types: &mut Types) -> Option<Spelling> {
     let hashes = hashes(image);
@@ -107,16 +117,48 @@ pub fn add(image: &Image, types: &mut Types) -> Option<Spelling> {
     if found.is_empty() {
         return None;
     }
-    let described = |addr: u64| types.functions.binary_search_by_key(&addr, |function| function.addr).is_ok();
-    let found: Vec<(u64, &str)> = found.into_iter().filter(|&(addr, _)| !described(addr)).collect();
-    let mut reader = Reader { types, spelled: HashMap::new() };
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for function in &types.functions {
+        *named.entry(&function.name).or_default() += 1;
+    }
+    // Each function to look at, with its place among those `types` describes.
+    let mut wanted = Vec::new();
     for (addr, text) in found {
-        if let Some(prototype) = reader.prototype(text) {
-            reader.types.functions.push(Function { addr, name: String::new(), prototype });
+        match types.functions.binary_search_by_key(&addr, |function| function.addr) {
+            Ok(index) if named[types.functions[index].name.as_str()] == 1 => {}
+            described => wanted.push((addr, text, described.ok())),
+        }
+    }
+    let mut reader = Reader { types, spelled: HashMap::new() };
+    for (addr, text, described) in wanted {
+        let Some(prototype) = reader.prototype(text) else { continue };
+        let function = Function { addr, name: String::new(), prototype };
+        match described {
+            None => reader.types.functions.push(function),
+            Some(index) if differ(reader.types, reader.types.functions[index].prototype, prototype) => reader.types.functions[index] = function,
+            Some(_) => {}
         }
     }
     reader.types.finish();
     Some(spelling)
+}
+
+/// Whether the prototype `hashed`, which a hash names, is of another type than `named`: it takes
+/// another number of parameters, or one of another size or that points to another struct. A hash
+/// names a struct that has no name by its typedef, so that one can be any.
+fn differ(types: &Types, named: TypeId, hashed: TypeId) -> bool {
+    let (Type::Function(named), Type::Function(hashed)) = (types.get(named), types.get(hashed)) else { return false };
+    // The struct at the end of a pointer, and nothing for any other type.
+    let pointee = |mut kind: TypeId| loop {
+        kind = types.untypedef(kind);
+        match types.get(kind) {
+            Type::Pointer(target) => kind = *target,
+            Type::Composite { name, .. } => return name.as_str(),
+            _ => return "",
+        }
+    };
+    let differ = |named: TypeId, hashed: TypeId| types.size(named) != types.size(hashed) || !pointee(named).starts_with("anon_") && pointee(named) != pointee(hashed);
+    named.params.len() != hashed.params.len() || named.params.iter().zip(&hashed.params).any(|(named, hashed)| differ(named.1, hashed.1))
 }
 
 /// Builds the types the table's prototypes spell, each spelling once.

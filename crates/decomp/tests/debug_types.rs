@@ -144,6 +144,17 @@ fn a_complex_number_is_bytes_and_no_integer() {
     assert_eq!(debug.get(prototype.params[0].1), &Type::Base { base: Base::Unknown, size: 8 });
 }
 
+/// `bool` is the engine's own, so a typedef of that name is the type it stands for. Left out, it
+/// would move every parameter after it a register down.
+#[test]
+fn a_typedef_called_as_a_type_of_the_engine_is_what_it_stands_for() {
+    let path = fixture("boolean.elf");
+    let debug = types::load(&path, &recore::Image::load(&path).unwrap()).expect("the fixture has debug information");
+    let pick = debug.functions.iter().find(|found| found.name == "pick").expect("the function is described");
+    let Type::Function(prototype) = debug.get(pick.prototype) else { panic!("pick has no prototype") };
+    assert_eq!(debug.get(prototype.params[0].1), &Type::Base { base: Base::Bool, size: 1 });
+}
+
 #[test]
 fn a_register_holds_every_variable_that_points_to_a_struct_from_it() {
     let holding = recore_decomp::dwarf::held(&fixture("held.o"), recore::image::Machine::Aarch64).unwrap();

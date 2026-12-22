@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use object::{Object, ObjectSection};
 use recore::Image;
 use recore::image::Format;
+use recore::report::Analysis;
+
+use crate::compiled::{Compiled, Compiler};
 
 /// An index into [`Types::types`].
 pub type TypeId = u32;
@@ -106,6 +109,9 @@ pub struct Types {
     /// needs. Code compiled from C or Rust also reaches globals through pointers the engine
     /// reads from memory.
     pub globals_by_reference: bool,
+    /// Whether a function with a name has the prototype the source gives that name, as BTF lists
+    /// them, which need not be what the function at the address was compiled to take.
+    pub functions_by_name: bool,
     /// Bytes in a pointer.
     pub pointer: u64,
     /// The named types so far, by name, with their kind and size. The engine knows a type by
@@ -113,8 +119,9 @@ pub struct Types {
     names: HashMap<String, (TypeId, Named, u64)>,
 }
 
-/// The entry every table starts with.
+/// The entries every table starts with: `void`, and eight bytes of which nothing is known.
 pub const VOID: TypeId = 0;
+pub const UNKNOWN: TypeId = 1;
 
 /// The size recorded for a name the engine has from the start, which no type may take.
 const TAKEN: u64 = u64::MAX;
@@ -125,7 +132,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, pointer, names }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, pointer, names }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
@@ -220,6 +227,12 @@ impl Types {
     /// The type at `id`, behind any aliases.
     pub fn get(&self, id: TypeId) -> &Type {
         &self.types[self.resolve(id) as usize]
+    }
+
+    /// The function at `addr`, if the table gives it a prototype.
+    pub fn function_at(&self, addr: u64) -> Option<&Function> {
+        let index = self.functions.binary_search_by_key(&addr, |function| function.addr).ok()?;
+        Some(&self.functions[index])
     }
 
     /// The entry `id` stands for behind any aliases and typedefs.
@@ -621,13 +634,11 @@ impl<'a> Writer<'a> {
         self.drain();
     }
 
-    /// Writes the prototype of `function` and the types it is built from.
-    pub fn function(&mut self, function: &Function) {
-        let types = self.types;
-        let Type::Function(prototype) = types.get(function.prototype) else { return };
+    /// Writes that the function at `addr` has `prototype`, and the types it is built from.
+    pub fn function(&mut self, addr: u64, prototype: &Prototype) {
         self.define_prototype(prototype);
         self.drain();
-        let _ = write!(self.out, r#"<function addr="{:x}""#, function.addr);
+        let _ = write!(self.out, r#"<function addr="{addr:x}""#);
         self.prototype(prototype);
         self.out.push_str("</function>\n");
     }
@@ -661,6 +672,8 @@ impl<'a> Writer<'a> {
 pub struct Importer<'a> {
     types: &'a Types,
     writer: Writer<'a>,
+    /// What says which prototypes hold for the code, for a kernel's.
+    compiler: Option<Compiler<'a>>,
     /// Functions that only jump to another one, as an incremental linker's stubs do, each with
     /// the function it jumps to, whose prototype is its own.
     stubs: HashMap<u64, u64>,
@@ -672,15 +685,20 @@ pub struct Importer<'a> {
 
 impl<'a> Importer<'a> {
     pub fn new(types: &'a Types, stubs: HashMap<u64, u64>) -> Importer<'a> {
-        Importer { types, writer: Writer::new(types), stubs, given: HashSet::new(), given_globals: HashSet::new() }
+        Importer { types, writer: Writer::new(types), compiler: None, stubs, given: HashSet::new(), given_globals: HashSet::new() }
+    }
+
+    /// Has each prototype that is a function's by its name alone checked against the function's
+    /// code: see [`crate::compiled`].
+    pub fn check_against(&mut self, image: &'a Image, analysis: &'a Analysis) {
+        self.compiler = self.types.functions_by_name.then(|| Compiler::new(image, analysis, self.types)).flatten();
     }
 
     /// What the debug information says about the function at `addr`, or about the function it
     /// only jumps to.
     pub fn describes(&self, addr: u64) -> Option<&'a Function> {
         let described = self.stubs.get(&addr).copied().unwrap_or(addr);
-        let index = self.types.functions.binary_search_by_key(&described, |function| function.addr).ok()?;
-        Some(&self.types.functions[index])
+        self.types.function_at(described)
     }
 
     /// Hands over what was written, reporting what the engine rejects on stderr.
@@ -737,7 +755,12 @@ impl<'a> Importer<'a> {
             if let Some(function) = self.describes(addr)
                 && self.given.insert(addr)
             {
-                self.writer.function(&Function { addr, ..function.clone() });
+                let compiled = self.compiler.as_mut().map_or(Compiled::AsDeclared, |compiler| compiler.prototype(self.types, function));
+                match (compiled, self.types.get(function.prototype)) {
+                    (Compiled::AsDeclared, Type::Function(prototype)) => self.writer.function(addr, prototype),
+                    (Compiled::As(prototype), _) => self.writer.function(addr, &prototype),
+                    _ => {}
+                }
             }
         }
         self.flush(session);
