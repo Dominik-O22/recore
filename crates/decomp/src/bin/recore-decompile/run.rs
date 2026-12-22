@@ -291,8 +291,15 @@ pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeo
         // Loading without analyzing is enough to resolve names, and takes milliseconds.
         let image = recore::Image::load(binary)?;
         let resolve = |text: &String| {
-            let by_name = || image.symbol_names.iter().find(|(_, name)| *name == text || recore::names::display_name(name) == *text).map(|(&addr, _)| addr);
-            u64::from_str_radix(text.trim_start_matches("0x"), 16).ok().or_else(by_name).with_context(|| format!("{text} is neither a hex address nor a known name"))
+            if let Ok(addr) = u64::from_str_radix(text.trim_start_matches("0x"), 16) {
+                return Ok(addr);
+            }
+            let named = image.symbol_names.iter().filter(|(addr, name)| image.is_code(**addr) && (*name == text || recore::names::display_name(name) == *text));
+            match named.map(|(&addr, _)| addr).collect::<Vec<u64>>()[..] {
+                [addr] => Ok(addr),
+                [] => anyhow::bail!("{text} is neither a hex address nor the name of a function"),
+                ref several => anyhow::bail!("{text} names several functions: {several:#x?}; ask for one by address"),
+            }
         };
         vec![wanted.iter().map(resolve).collect::<Result<_>>()?]
     };

@@ -348,12 +348,14 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     }
     // Data the image has a name for, such as a variable a library exports, goes by that name
     // in the C, unless the debug information gave it a type as well. An edit, which follows,
-    // has the last word.
+    // has the last word. Text that nothing writes keeps its characters, which say more than a name
+    // such as `__func__.12`.
+    let is_text = |addr: u64| analysis.strings.binary_search_by_key(&addr, |string| string.addr).is_ok() && image.section_at(addr).is_some_and(|section| !section.writable);
     let typed = |addr: u64| debug.as_ref().is_some_and(|debug| debug.globals.binary_search_by_key(&addr, |global| global.addr).is_ok());
     let is_function = |addr: u64| analysis.functions.binary_search_by_key(&addr, |function| function.addr).is_ok();
     // A Cortex-M's registers, the system's and a device's, are words.
     let register = (image.machine == Machine::Thumb).then_some("uint");
-    for (&addr, name) in image.symbol_names.iter().filter(|(addr, _)| !is_function(**addr) && !image.is_code(**addr) && !typed(**addr)) {
+    for (&addr, name) in image.symbol_names.iter().filter(|(addr, _)| !is_function(**addr) && !image.is_code(**addr) && !typed(**addr) && !is_text(**addr)) {
         // One the engine does not take is only left without its name.
         let _ = session.add_global(addr, name, register.filter(|_| image.is_zero_filled(addr)));
     }
@@ -799,7 +801,7 @@ fn edit_in_place(session: &mut Session, analysis: &Analysis, aliases: &HashSet<u
 
 /// The names of the functions whose prototypes `declarations` set: those of `extern`
 /// declarations.
-fn declared_functions(declarations: &[String]) -> HashSet<&str> {
+pub fn declared_functions(declarations: &[String]) -> HashSet<&str> {
     let statements = declarations.iter().flat_map(|text| text.split(';')).map(str::trim);
     let heads = statements.filter(|statement| statement.starts_with("extern")).filter_map(|statement| statement.split_once('(').map(|head| head.0));
     heads.filter_map(|head| head.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).find(|word| !word.is_empty())).collect()

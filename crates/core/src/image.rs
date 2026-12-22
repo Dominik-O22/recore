@@ -158,7 +158,8 @@ pub struct Image {
     /// the entry points its layout lists after the first, the interrupt vectors of an 8051,
     /// the functions its trampolines reach, and the stubs they go through.
     pub exports: Vec<u64>,
-    /// Names the image itself carries for addresses in it: exports, as written in the file. In
+    /// Names the image itself carries for addresses in it: exports, as written in the file, and
+    /// in an ELF image that is not stripped, what else `.symtab` names (see [`crate::symtab`]). In
     /// a raw image, what its layout says the trampoline tables and stubs are. In an IL2CPP
     /// build, also its methods and usage slots, as its metadata names them.
     pub symbol_names: FxHashMap<u64, String>,
@@ -388,6 +389,7 @@ impl Image {
             _ => {}
         }
         if !is_pe {
+            crate::symtab::name(&file, &mut image);
             crate::kernel::read(&mut image);
         }
         Ok(image)
