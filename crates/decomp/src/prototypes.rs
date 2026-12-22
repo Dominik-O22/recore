@@ -89,7 +89,7 @@ fn archives(platform: Platform) -> &'static [&'static str] {
 }
 
 /// The entry for a function in the archives of `platform`, as (convention, prototype); the
-/// convention is `-` if unknown.
+/// convention is `-` if unknown, and `~` if unknown and kernels disagree on the prototype.
 fn archived(platform: Platform, name: &str) -> Option<(&'static str, &'static str)> {
     let mut found = archives(platform).iter().filter_map(|archive| entry(archive, name));
     let first = found.next()?;
@@ -528,6 +528,13 @@ pub fn source(platform: Platform, name: &str) -> Option<&'static str> {
     } else {
         archived(platform, name).map(|_| "archive").or_else(|| (!mangled::declarations(&[name], Target::X86_64Gcc).is_empty()).then_some("mangled name"))
     }
+}
+
+/// Whether the prototype of the import `name` is worth printing next to a call: not for a routine
+/// of the C library that every reader of C knows, nor for one of the kernel's that changed between
+/// versions, since the module may be built for another than the archive describes.
+pub(crate) fn explains(platform: Platform, name: &str) -> bool {
+    !C_RUNTIME.iter().any(|prototype| name_of(prototype) == name) && archived(platform, name).is_none_or(|(convention, _)| convention != "~")
 }
 
 /// The function name in a prototype: the identifier before the parameter list.

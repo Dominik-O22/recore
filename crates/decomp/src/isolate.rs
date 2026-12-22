@@ -108,6 +108,11 @@ pub struct FunctionRecord {
     /// What the C names at each load and store, where [`Options::members`] asked for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<Access>,
+    /// The functions whose prototypes say which argument of its calls is which, as
+    /// [`Decompiled::prototypes`] has them, without those that would tell a reader nothing or
+    /// something wrong. Sent with the C.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prototypes: Vec<(String, String)>,
     pub c_len: usize,
     /// Decompiled by a child that took over from a lost one, and [`Worker::replay`] did not bring
     /// back the parameters kept so far. A comparison of two runs leaves the function out.
@@ -127,7 +132,7 @@ pub struct FunctionRecord {
 impl FunctionRecord {
     /// A record for a function that produced no result.
     pub fn failed(addr: u64, status: Status, message: String, ms: f64) -> FunctionRecord {
-        FunctionRecord { addr, status, message: Some(message), ms, params: 0, storage: Vec::new(), names: Vec::new(), shapes: Vec::new(), returns_value: false, return_shape: None, globals: Vec::new(), members: Vec::new(), c_len: 0, after_failure: false, without: Vec::new(), crashed: Vec::new() }
+        FunctionRecord { addr, status, message: Some(message), ms, params: 0, storage: Vec::new(), names: Vec::new(), shapes: Vec::new(), returns_value: false, return_shape: None, globals: Vec::new(), members: Vec::new(), prototypes: Vec::new(), c_len: 0, after_failure: false, without: Vec::new(), crashed: Vec::new() }
     }
 }
 
@@ -136,7 +141,7 @@ impl FunctionRecord {
 enum Event {
     /// The binary is loaded and the session is set up.
     Ready,
-    Done { record: FunctionRecord, c_text: Option<String> },
+    Done { record: Box<FunctionRecord>, c_text: Option<String> },
     /// The functions a function calls whose parameters the session does not hold yet.
     Callees(Vec<u64>),
     Listing(Result<Vec<Instruction>, String>),
@@ -257,6 +262,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     let give_back = crate::GiveBackFreed::after(0);
     let options: Options = serde_json::from_str(options)?;
     let image = recore::Image::load(binary)?;
+    let platform = crate::prototypes::Platform::of(&image);
     // The engine reads its language files, and debug information is read if there is any,
     // while the analysis runs.
     let (session, mut analysis, debug) = std::thread::scope(|scope| {
@@ -710,7 +716,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         let ms = start.elapsed().as_secs_f64() * 1e3;
         let event = match result {
             Ok(function) => Event::Done {
-                record: FunctionRecord {
+                record: Box::new(FunctionRecord {
                     addr,
                     status: Status::Ok,
                     message: None,
@@ -723,15 +729,16 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                     return_shape: function.returns_value.then_some(function.return_shape),
                     globals: function.globals,
                     members: function.members,
+                    prototypes: function.prototypes.into_iter().filter(|(name, _)| options.emit_c && crate::prototypes::explains(platform, name)).collect(),
                     c_len: function.c_text.len(),
                     // The parent knows whether a child was lost before this one.
                     after_failure: false,
                     without: Vec::new(),
                     crashed: Vec::new(),
-                },
+                }),
                 c_text: (options.emit_c && (keep || matches!(request, Request::Decompile(_)))).then_some(function.c_text),
             },
-            Err(error) => Event::Done { record: FunctionRecord::failed(addr, Status::Error, error.to_string(), ms), c_text: None },
+            Err(error) => Event::Done { record: Box::new(FunctionRecord::failed(addr, Status::Error, error.to_string(), ms)), c_text: None },
         };
         if keep {
             // The caller only waits for this to finish.
@@ -1077,7 +1084,7 @@ impl Worker {
         }
         let (record, c_text) = match result {
             // A retry that succeeded ran in a child that knew none of the kept parameters.
-            Ok(Event::Done { record, c_text }) => (FunctionRecord { after_failure: self.lost, ..record }, c_text),
+            Ok(Event::Done { record, c_text }) => (FunctionRecord { after_failure: self.lost, ..*record }, c_text),
             Ok(_) => (FunctionRecord::failed(addr, Status::Crash, "worker answered something else".into(), 0.0), None),
             Err(failure) => {
                 // The time a new child took to set up is not the function's.

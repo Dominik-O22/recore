@@ -9,15 +9,15 @@ Every tool takes `path`, the binary to analyze, and answers with text. Addresses
 | Tool | Arguments | Answer |
 |---|---|---|
 | `summary` | | Format, machine, image base, entry, sections, counts of functions, imports, strings and jump tables, analysis time. |
-| `strings` | `pattern`?, `limit`? (100) | Each string with its address and the functions that use it. Strings in the data sections that nothing found refers to are listed too, with `used by: none`. `pattern` is a regular expression matched anywhere, ignoring case, and also matches the text as written, so `chr() arg` finds "chr() arg". |
-| `imports` | `pattern`? | Each imported function with its slot and the functions that call it. |
+| `strings` | `pattern`?, `limit`? (100) | Each string with its address and the functions that use it. Strings in the data sections that nothing found refers to are listed too, with `used by: none`. `pattern` is a regular expression matched anywhere, ignoring case, and also matches the text as written, so `chr() arg` finds "chr() arg". `a\\|b` finds either, as in `grep`. |
+| `imports` | `pattern`?, `limit`? (all) | Each imported function with its slot and the functions that call it. |
 | `functions` | `pattern`?, `limit`? (100), `sort`? (`address` or `size`) | Address, size in bytes, number of calling functions, name. `pattern` matches names. |
 | `function` | `addr` or `name` | Extent, callers, calls made (imports by name, Objective-C message sends by selector), strings and globals referred to. `addr` is any address inside the function. |
 | `xrefs` | `addr`, or `offset` with `function`? and `limit`? | Call sites if it is a function or import slot, and the message sends only it implements if it is an Objective-C method. For data, the instructions that read or write it or take its address, and the pointers in data that hold it. |
 | `decompile` | `functions` (list), `addresses`?, `around`?, `timeout`? | C for each function. With `addresses`, each line of C follows the address of the instruction it came from. With `around`, only the lines near that address are shown. |
-| `bytes` | `addr`, `len`? (256, at most 4096) | Hex dump of the bytes mapped at the address. |
+| `bytes` | `addr`, `len`? (256, or to the end of a longer table of pointers up to 1024; at most 4096) | Hex dump of the bytes mapped at the address. |
 | `classes` | `pattern`? | C++ classes from MSVC and Itanium (GCC, Clang) type information: base classes, vtable address, virtual functions in vtable order. Objective-C classes and categories from a Mach-O image's metadata: superclasses, instance methods, then class methods. |
-| `addr` | `addr` or `offset` | What is at the address: a string, a function, a name, or data told by its first slots, each pointer followed to the string, function or record it reaches, two deep. Also the offset in the file of the same byte. |
+| `addr` | `addr` or `offset` | What is at the address: a string, a function, a name, or data told by its first slots, each pointer followed to the string, function or record it reaches, two deep. For more than four slots, also how many there are to the end of the table and how many hold a function. Also the offset in the file of the same byte. |
 | `disassemble` | `function` or `addr`, `count`?, `pcode`? | Instructions as Ghidra's listing prints them, in basic blocks with each block's successors. Each line has the bytes and what the analysis knows: call target, string or data referred to, switch targets, comment. `pcode` adds each instruction's raw p-code. |
 | `pcode` | `function`, `limit`? (400), `timeout`? | The function's data flow after the decompiler has simplified it: blocks, and operations over values assigned once each. |
 | `trace` | `function`, then `param`, `returns`, or `call` with `arg`; `depth`? (2), `timeout`? | One value followed through the code and across calls: a parameter forward, or a returned value or call argument back to where it comes from. |
@@ -31,13 +31,15 @@ Every tool takes `path`, the binary to analyze, and answers with text. Addresses
 | `type` | `name`? | Size, alignment and fields with offsets of a struct or union, or the values of an enum. A struct kept with `rename` also lists the functions passed a pointer to it. Without `name`, what `declare` and `rename` have recorded. |
 | `structs` | `function`, `refused`?, `timeout`? | The structs a function's pointer parameters got, and the pointers their fields hold. With `refused`, also each pointer read through that got none, and why. |
 
+Under a function's C, `decompile` lists the prototypes that tell its arguments apart, such as `// void *kmalloc_trace(void *s, uint4 gfpflags, size_t size)` for a call that reads `kmalloc_trace(cache,0xdc0,0x168)`. A callee gets a line when it is passed a constant for a number and takes at least two numbers whose names are known. The best known functions of the C library, such as `memset`, get none, and neither does a kernel function whose parameters changed between the kernels recore knows, since recore does not read which kernel a module was built for.
+
 The decompiler prints unnamed functions as `func_0x10001000`. Every address argument accepts that form.
 
 From a universal Mach-O file the arm64 slice is analyzed, or the x86-64 one if there is no other. A message send to an object shows as `calls -[? selector]`, since the class of the receiver is only known when the program runs; when the binary implements the selector exactly once, that method is named too, and counts the send among its callers. A send to a class loaded right before it shows as `calls +[NSString stringWithFormat:]`.
 
 In decompiled C a send through one of the linker's selector stubs reads `objc_msgSend$addSubview:(view, child)`, with the receiver and one argument per colon. Selector and class references print as `sel_init` and `class_NSString`. Swift names are demangled with Swift's own demangler.
 
-`xrefs` on a data address that holds pointers, such as a vtable, also lists what each entry points to. `bytes` and `summary` give file offsets next to addresses.
+`xrefs` on a data address that holds pointers, such as a vtable or a Linux `file_operations`, also lists what each slot points to, with its offset. Empty slots in a row share a line. The table ends at the next address that has a name, that another pointer or an instruction refers to, or that a string starts at, or with its section. An instruction that reads or writes a slot does not end it when its function also refers to the table: that is a field of the same struct. So a field that some other function reads directly ends the table early, and data that nothing refers to is counted with the table before it. The answer says what the end is, and says so where nothing refers to the table itself. The slot of an import that the program calls is no table. `bytes` and `summary` give file offsets next to addresses.
 
 ## Edits
 

@@ -56,6 +56,7 @@ pub struct RdDecompiled {
     pub globals: *const RdGlobal,
     pub global_count: usize,
     pub members: *const c_char,
+    pub prototypes: *const c_char,
 }
 
 /// One object of [`RdEvidence`]: the lowest and highest offset a member points to, and flags

@@ -127,6 +127,9 @@ pub fn run(tool: &str, binary: &str, rest: &[String]) -> Result<String> {
     if binary == "--help" || rest.iter().any(|argument| argument == "--help") {
         return Ok(tool_usage(tool, &described, properties));
     }
+    if binary.starts_with("--") {
+        bail!("`{tool}` needs the binary before its options: recore-mcp {tool} <binary> {}", [binary].into_iter().chain(rest.iter().map(String::as_str)).collect::<Vec<_>>().join(" "));
+    }
     let arguments = arguments(tool, properties, binary, rest)?;
     tools::call(&mut Cache::new(tool == "decompile"), tool, arguments).with_context(|| format!("there is no tool `{tool}`"))?
 }
@@ -151,6 +154,12 @@ mod tests {
     fn an_unknown_option_is_refused_from_a_shell() {
         let error = run("functions", "/nonexistent/binary", &["--limt".into(), "2".into()]).unwrap_err();
         assert_eq!(error.to_string(), "`functions` has no option `--limt` (did you mean `--limit`?). Its options: `--limit`, `--pattern`, `--sort`.");
+    }
+
+    #[test]
+    fn options_without_a_binary_say_where_it_goes() {
+        let error = run("type", "--name", &["T".into()]).unwrap_err();
+        assert_eq!(error.to_string(), "`type` needs the binary before its options: recore-mcp type <binary> --name T");
     }
 
     /// The schema says how each option's value is read: a flag, a number, or a list.
