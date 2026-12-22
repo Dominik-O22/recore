@@ -47,14 +47,32 @@ fn target_addr(target: CallTarget) -> u64 {
 
 /// What a listing is narrowed by: a regular expression matched anywhere in the text, ignoring
 /// case, or the text as it is written. `chr() arg` is a valid expression that finds only
-/// "chr arg", and `c++` is not one at all; both also find what they spell.
+/// "chr arg", and `c++` is not one at all; both also find what they spell. `a\|b` finds either, as
+/// it does in `grep`.
 pub struct Pattern(regex::Regex);
+
+/// `pattern` with each `\|` as `|`. The second backslash of `\\|` belongs to the first.
+fn either_of(pattern: &str) -> String {
+    let mut out = String::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.as_str().chars().next()) {
+            ('\\', Some('|')) => {}
+            ('\\', Some(_)) => out.extend([c].into_iter().chain(chars.next())),
+            _ => out.push(c),
+        }
+    }
+    out
+}
 
 impl Pattern {
     pub fn new(pattern: &str) -> Pattern {
         let build = |source: &str| regex::RegexBuilder::new(source).case_insensitive(true).build();
         let written = regex::escape(pattern);
-        Pattern(build(&format!("(?:{pattern})|{written}")).or_else(|_| build(&written)).expect("an escaped pattern is valid"))
+        // `operator\|\|` has nothing on one side, which would match everything: it means itself.
+        let empty = |source: &str| build(source).is_ok_and(|regex| regex.is_match(""));
+        let either = Some(either_of(pattern)).filter(|either| either == pattern || !empty(either)).unwrap_or_else(|| pattern.into());
+        Pattern(build(&format!("(?:{either})|{written}")).or_else(|_| build(&written)).expect("an escaped pattern is valid"))
     }
 
     pub fn matches(&self, text: &str) -> bool {
@@ -309,5 +327,12 @@ mod tests {
         assert!(Pattern::new("c++").matches("libc++abi"));
         assert!(Pattern::new("^xml_parse").matches("XML_ParseBuffer"));
         assert!(!Pattern::new("^xml_parse").matches("_XML_Parse"));
+        let either = Pattern::new(r"malloc\|free");
+        assert!(either.matches("kfree") && either.matches(r"malloc\|free") && !either.matches("realloc"));
+        let operator = Pattern::new(r"operator\|\|");
+        assert!(operator.matches("operator||") && !operator.matches("operator+") && !Pattern::new(r"\|").matches("free"));
+        // A backslash, or `free`.
+        let backslash = Pattern::new(r"\\|free");
+        assert!(backslash.matches(r"C:\") && backslash.matches("kfree") && !backslash.matches("malloc|"));
     }
 }
