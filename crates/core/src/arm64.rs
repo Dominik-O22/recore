@@ -187,8 +187,9 @@ impl Insn {
     }
 
     /// The general registers the instruction reads and writes. Those a call may use are none of
-    /// its own, nor those a trap to another exception level may read. Forms of the floating-point and vector unit
-    /// are told apart only as far as they move values from or to a general register.
+    /// its own, nor those a trap to another exception level may read. Forms of the floating-point
+    /// and vector unit are told apart only as far as they move values from or to a general
+    /// register.
     pub(crate) fn registers(self) -> Registers {
         // Register 31 is the zero register or the stack pointer.
         let bit = |low: u32| 1u32 << (self.word >> low & 31) & !(1 << 31);

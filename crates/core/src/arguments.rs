@@ -24,9 +24,17 @@ pub struct Arguments {
     /// Whether it returns with what it came with in `x0`, so that a function that returns a value
     /// returns its first argument.
     pub returned: bool,
-    /// Each function it calls or jumps to while registers still hold what they came with, and
-    /// those registers.
-    pub passed: Vec<(u64, Registers)>,
+    /// Its calls and jumps to other functions while registers still hold what they came with.
+    pub handed_on: Vec<HandedOn>,
+}
+
+/// A call or jump to another function with registers that still hold what they came with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandedOn {
+    /// Where the call is.
+    pub site: u64,
+    pub callee: u64,
+    pub registers: Registers,
 }
 
 /// The instruction at `addr`.
@@ -54,11 +62,11 @@ pub fn arguments(image: &Image, analysis: &Analysis, entry: u64, body: &[(u64, u
             found.read |= used.read as Registers & held;
             found.wide |= used.wide as Registers & held;
             found.address |= used.address as Registers & held;
-            let mut leave = |target: u64, paths: &mut Vec<(u64, Registers)>| if inside(target) { paths.push((target, held)) } else { found.passed.push((target, held)) };
+            let mut leave = |target: u64, paths: &mut Vec<(u64, Registers)>| if inside(target) { paths.push((target, held)) } else { found.handed_on.push(HandedOn { site: addr, callee: target, registers: held }) };
             match Arm64::flow(&insn, &State::default(), image) {
                 // A call may change every argument register.
                 Some(Flow::Call(target)) => {
-                    found.passed.push((target, held));
+                    found.handed_on.push(HandedOn { site: addr, callee: target, registers: held });
                     break;
                 }
                 Some(Flow::Branch(target)) => leave(target, &mut paths),
@@ -135,8 +143,8 @@ mod tests {
         // x2 is read on the path of the `cbz` taken alone, x4 is written by the `mrs`, and x5 is
         // read only after a call.
         assert_eq!((found.read, found.wide), (0b1111, 0b1101));
-        assert_eq!(found.passed.iter().fold(0, |held, passed| held | passed.1), 0b1110_1111);
-        assert!(found.passed.iter().all(|passed| passed.0 == BASE + 20 + 64));
+        assert_eq!(found.handed_on.iter().fold(0, |held, call| held | call.registers), 0b1110_1111);
+        assert!(found.handed_on.iter().all(|call| (call.site, call.callee) == (BASE + 20, BASE + 20 + 64)));
     }
 
     #[test]

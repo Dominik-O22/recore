@@ -69,6 +69,8 @@ pub struct Compiler<'a> {
     /// The names of functions that `<name>.cfi_jt` stands for in a jump table of Clang's CFI.
     reached: OnceCell<HashSet<&'a str>>,
     read: HashMap<u64, Arguments>,
+    /// The first [`CALLERS`] calls to each function, by its entry.
+    calls: OnceCell<HashMap<u64, Vec<u64>>>,
 }
 
 /// A parameter as it is passed.
@@ -184,7 +186,7 @@ impl<'a> Compiler<'a> {
         pieces.sort_unstable();
         let fragments = analysis.functions.iter().filter_map(|function| Some((function.fragment_of?, function)));
         let fragments = fragments.flat_map(|(owner, function)| function.ranges.iter().map(move |&(start, end)| (owner, start, end))).collect();
-        Some(Compiler { image, analysis, fragments, pieces, reached: OnceCell::new(), read: HashMap::new() })
+        Some(Compiler { image, analysis, fragments, pieces, reached: OnceCell::new(), read: HashMap::new(), calls: OnceCell::new() })
     }
 
     fn body(&self, entry: u64) -> Vec<(u64, u64)> {
@@ -221,7 +223,7 @@ impl<'a> Compiler<'a> {
             taken.read |= 1;
             taken.wide |= u8::from(returned >= 8);
         }
-        let mut open = own.passed.clone();
+        let mut open: Vec<(u64, Registers)> = own.handed_on.iter().map(|call| (call.callee, call.registers)).collect();
         // The registers each function was handed with what they held at `entry`.
         let mut handed: HashMap<u64, Registers> = HashMap::new();
         while count(taken.read) < listed
@@ -244,14 +246,26 @@ impl<'a> Compiler<'a> {
             taken.read |= found.read & held;
             taken.wide |= found.wide & held;
             taken.address |= found.address & held;
-            open.extend(found.passed.iter().map(|&(callee, passed)| (callee, passed & held)).filter(|passed| passed.1 != 0));
+            open.extend(found.handed_on.iter().map(|call| (call.callee, call.registers & held)).filter(|call| call.1 != 0));
         }
         Some(taken)
     }
 
     /// The first [`CALLERS`] calls to the function at `entry`.
-    fn calls_to(&self, entry: u64) -> Vec<u64> {
-        self.analysis.calls.iter().filter(|call| call.target == CallTarget::Function(entry)).map(|call| call.at).take(CALLERS).collect()
+    fn calls_to(&self, entry: u64) -> &[u64] {
+        let index = || {
+            let mut calls: HashMap<u64, Vec<u64>> = HashMap::new();
+            for call in &self.analysis.calls {
+                if let CallTarget::Function(callee) = call.target {
+                    let sites = calls.entry(callee).or_default();
+                    if sites.len() < CALLERS {
+                        sites.push(call.at);
+                    }
+                }
+            }
+            calls
+        };
+        self.calls.get_or_init(index).get(&entry).map_or(&[], Vec::as_slice)
     }
 
     /// Whether callers pass `function` the last of the first `listed` registers: one sets it
@@ -259,17 +273,17 @@ impl<'a> Compiler<'a> {
     /// neither has none to pass. A function without callers is there for one that is not seen.
     fn is_passed(&mut self, types: &'a Types, function: &'a Function, listed: usize) -> bool {
         let has_last = |registers: Registers| registers >> (listed - 1) & 1 == 1;
-        let mut open = vec![function];
+        let mut open = vec![function.addr];
         let mut seen = HashSet::from([function.addr]);
-        while let Some(function) = open.pop() {
-            let calls = self.calls_to(function.addr);
+        while let Some(entry) = open.pop() {
+            let calls = self.calls_to(entry).to_vec();
             if calls.iter().any(|&site| has_last(set_before(self.image, site))) {
                 continue;
             }
             for site in calls {
                 let Some(caller) = self.hands_on(types, function, site, listed) else { return false };
                 if seen.insert(caller.addr) && !self.is_reached(caller.addr, &caller.name) && !has_last(self.arguments(caller.addr).read) {
-                    open.push(caller);
+                    open.push(caller.addr);
                 }
             }
             if seen.len() > REACH {
@@ -279,9 +293,9 @@ impl<'a> Compiler<'a> {
         true
     }
 
-    /// The function that calls `function` at `site`, if it hands on its own arguments, which its
-    /// source lists as `function`'s does: all of the first `listed` registers still hold what
-    /// they came with.
+    /// The function whose call at `site` hands on its own arguments, if its source lists first
+    /// what `function`'s lists: all of the first `listed` registers still hold what they came
+    /// with.
     fn hands_on(&mut self, types: &'a Types, function: &Function, site: u64, listed: usize) -> Option<&'a Function> {
         let piece = self.pieces[self.pieces.partition_point(|piece| piece.0 <= site).checked_sub(1)?];
         let caller = types.function_at(piece.2).filter(|_| site < piece.1)?;
@@ -289,7 +303,7 @@ impl<'a> Compiler<'a> {
         let (own, theirs) = (params(function), params(caller));
         let is_alike = theirs.len() >= own.len() && own.iter().zip(theirs).all(|(own, theirs)| types.untypedef(own.1) == types.untypedef(theirs.1));
         let all = first(listed);
-        (is_alike && self.arguments(caller.addr).passed.iter().any(|&(callee, held)| callee == function.addr && held & all == all)).then_some(caller)
+        (is_alike && self.arguments(caller.addr).handed_on.iter().any(|call| call.site == site && call.registers & all == all)).then_some(caller)
     }
 
     /// What the function at `function.addr` takes, whose name has the prototype in the source
@@ -307,7 +321,8 @@ impl<'a> Compiler<'a> {
             return Compiled::AsDeclared;
         }
         let Some(taken) = self.taken(types, entry, registers, types.size(declared.returns)) else { return Compiled::AsDeclared };
-        let mut left = count(taken.read);
+        let read = count(taken.read);
+        let mut left = read;
         if left == registers {
             return Compiled::AsDeclared;
         }
@@ -316,12 +331,20 @@ impl<'a> Compiler<'a> {
                 return Compiled::AsDeclared;
             }
             // What every caller sets is passed, though the function does nothing with it that
-            // shows, as one that hands it to `printk`.
-            left = left.max(count(self.calls_to(entry).into_iter().fold(first(registers), |every, site| every & set_before(self.image, site))));
+            // shows, as one that hands it to `printk`. Or it is a register the callers used for
+            // something else, so what a register holds has to be the same for fewer.
+            left = left.max(count(self.calls_to(entry).iter().fold(first(registers), |every, &site| every & set_before(self.image, site))));
         }
-        let Some(candidates) = candidates(&params, left, &taken) else { return Compiled::Unknown };
+        let Some(mut found) = candidates(&params, left, &taken) else { return Compiled::Unknown };
+        for fewer in read..left {
+            for (found, others) in found.iter_mut().zip(candidates(&params, fewer, &taken).unwrap_or_default()) {
+                found.extend(others);
+                found.sort_unstable();
+                found.dedup();
+            }
+        }
         let mut kept = Vec::with_capacity(left);
-        for (register, candidates) in candidates.iter().enumerate() {
+        for (register, candidates) in found.iter().enumerate() {
             let kind = |param: usize| types.untypedef(declared.params[param].1);
             match candidates[..] {
                 [(param, start)] if start == register => kept.push(declared.params[param].clone()),
@@ -426,7 +449,9 @@ mod tests {
     fn an_argument_is_there_where_a_callee_reads_it_or_every_caller_sets_it() {
         // `bl` to `ldr x9, [x2]; ret`, which loads from the third argument.
         assert_eq!(names(compiled(&[POINTERS[0], 0x9400_0002, 0xd65f_03c0, POINTERS[1]], THREE, false)), ["filp", "", "thread"]);
-        assert_eq!(names(compiled(&POINTERS[..1], THREE, false)), ["filp", "", ""]);
+        // Every caller sets `x2`, for the function or for itself: with one argument `x0` could be
+        // `thread`.
+        assert_eq!(names(compiled(&POINTERS[..1], THREE, false)), ["", "", ""]);
     }
 
     #[test]
