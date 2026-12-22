@@ -678,8 +678,9 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             let Some(insn) = image.bytes_from(control.next).and_then(|bytes| A::decode(image, bytes, control.next).next()?.insn) else {
                 return After::Nothing;
             };
-            // A kernel goes on after the trap of a `WARN()`, which is code after the call.
-            if A::flow(&insn, &A::State::default(), image) == Some(Flow::Halt) && !image.resumes_after(control.next) {
+            // The trap of a kernel's `BUG()` or `WARN()` is code of the source, there because the
+            // call returns or because a jump leads to it, so it does not say the call never returns.
+            if A::flow(&insn, &A::State::default(), image) == Some(Flow::Halt) && !image.is_bug_trap(control.next) {
                 After::Ends
             } else if control.next < f.end && !A::is_padding(&insn) {
                 After::Code
