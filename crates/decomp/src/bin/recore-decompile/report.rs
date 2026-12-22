@@ -6,7 +6,7 @@ use recore_decomp::isolate::{FunctionRecord, Status};
 use serde::{Deserialize, Serialize};
 
 /// `<out-dir>/<name>.json`.
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BinaryReport {
     pub name: String,
     /// Entries recore attributes to another function as cold fragments; not decompiled alone.

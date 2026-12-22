@@ -1,0 +1,95 @@
+//! `recore-decompile corpus` and the comparisons check.sh makes of two of its runs, on programs of
+//! two functions.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The directories of a run on one binary: `bin`, `debug`, and those its outputs go to.
+struct Store {
+    dir: PathBuf,
+    binary: &'static str,
+}
+
+impl Store {
+    fn new(binary: &'static str) -> Store {
+        let dir = std::env::temp_dir().join(format!("recore-corpus-{binary}-{}", std::process::id()));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(binary);
+        for (into, name) in [("bin", binary.to_string()), ("debug", format!("{binary}.debug"))] {
+            std::fs::create_dir_all(dir.join(into)).unwrap();
+            std::fs::copy(&fixture, dir.join(into).join(name)).unwrap();
+        }
+        Store { dir, binary }
+    }
+
+    fn report_path(&self, out: &str) -> PathBuf {
+        self.dir.join(out).join(format!("{}.json", self.binary))
+    }
+
+    /// Exit status and standard output of `recore-decompile` run in the store.
+    fn run(&self, args: &[&str]) -> (Option<i32>, String) {
+        let output = Command::new(env!("CARGO_BIN_EXE_recore-decompile")).args(args).current_dir(&self.dir).output().unwrap();
+        (output.status.code(), String::from_utf8(output.stdout).unwrap())
+    }
+
+    /// The report of the run in `out`, with `change` made to it.
+    fn report(&self, out: &str, change: impl FnOnce(&mut Vec<serde_json::Value>)) -> Vec<serde_json::Value> {
+        let path = self.report_path(out);
+        let mut report: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        change(report["functions"].as_array_mut().unwrap());
+        std::fs::write(&path, serde_json::to_vec(&report).unwrap()).unwrap();
+        report["functions"].as_array().unwrap().clone()
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn a_whole_run_takes_the_split_functions_a_sample_leaves_out() {
+    let store = Store::new("split.so");
+    for (which, functions) in [(&["--sample", "9"][..], 1), (&["--whole"], 3)] {
+        let (status, _) = store.run(&[&["corpus", "bin", "out", "--debug-dir", "debug"], which].concat());
+        assert_eq!(status, Some(0));
+        assert_eq!(store.report("out", |_| ()).len(), functions, "{which:?}");
+    }
+}
+
+/// land.sh tells a change that moved nothing by the words `no count changed`, so they are not
+/// printed where functions dropped out of the comparison.
+#[test]
+fn a_comparison_fails_when_functions_drop_out_of_it() {
+    let store = Store::new("held.o");
+    for out in ["base", "head"] {
+        assert_eq!(store.run(&["corpus", "bin", out, "--debug-dir", "debug", "--whole", "--members"]).0, Some(0));
+    }
+    let same = |command: &str| {
+        let (status, output) = store.run(&[command, "head", "debug", "--against", "base"]);
+        (status, output.lines().any(|line| line == "  no count changed"))
+    };
+    assert_eq!(same("params"), (Some(0), true));
+    assert_eq!(same("members"), (Some(0), true));
+
+    let kept = store.report("head", |_| ());
+    // One hangs that took the base no time.
+    store.report("head", |functions| {
+        functions[0]["status"] = "Timeout".into();
+        functions[0]["ms"] = 5000.0.into();
+    });
+    assert_eq!(same("params"), (Some(1), false));
+    // One comes after a loss, as when a callee hangs that no report lists.
+    store.report("head", |functions| {
+        *functions = kept.clone();
+        functions[1]["after_failure"] = true.into();
+    });
+    assert_eq!(same("params"), (Some(1), false));
+    // Of its four accesses this function has some, which are then not compared.
+    let compared = |out: &str| store.run(&["members", out, "debug", "--against", "base"]).1.lines().next().unwrap().to_string();
+    assert!(compared("base").starts_with("4 accesses") && compared("base").contains(" 0 left out"), "{}", compared("base"));
+    assert!(!compared("head").contains(" 0 left out"), "{}", compared("head"));
+    // The binary has no report at all.
+    std::fs::remove_file(store.report_path("head")).unwrap();
+    assert_eq!(same("params"), (Some(1), false));
+}

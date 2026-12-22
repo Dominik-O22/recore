@@ -108,7 +108,7 @@ pub fn corpus(config: &Config) -> Result<()> {
             let binary = binaries[*index].lock().unwrap();
             (binary.path.clone(), binary.callers.clone())
         };
-        let (records, c_text) = run_shard(&config.worker, config.timeout, &path, addrs, &callers);
+        let (records, c_text) = run_shard(worker(&config.worker, &path), config.timeout, addrs, &callers);
         let mut binary = binaries[*index].lock().unwrap();
         binary.records.extend(records);
         binary.c_text.extend(c_text);
@@ -198,21 +198,26 @@ fn callers_of(path: &Path, functions: &[u64]) -> Callers {
 }
 
 /// How often a shard makes up for a lost child. Each time costs up to as long as the shard took so
-/// far, and a decompiler that loses more than this many is broken.
+/// far. One bad function can take two: ahead of a caller and when it is asked for itself. Past the
+/// last, the rest of the shard is marked as decompiled after a loss.
 const REPLAYS: usize = 4;
 
-/// Decompiles `addrs` in a worker process, each given its calls from `callers`. A worker that
-/// dies or stalls costs only the function it was working on: that one is recorded as crashed or
-/// timed out. The C of a function can depend on the ones its worker decompiled before it, so the
-/// next worker first decompiles those again.
-pub fn run_shard(options: &Options, timeout: Duration, binary: &Path, addrs: &[u64], callers: &Callers) -> (Vec<FunctionRecord>, Vec<(u64, String)>) {
+/// A worker for the binary at `path`, which is this program again.
+fn worker(options: &Options, path: &Path) -> Worker {
     let command = || {
         // Without the path of this program no child starts, and each function reports that.
         let mut command = Command::new(std::env::current_exe().unwrap_or_default());
         command.arg("worker");
         command
     };
-    let mut worker = Worker::new(command, binary, options);
+    Worker::new(command, path, options)
+}
+
+/// Decompiles `addrs` with `worker`, each given its calls from `callers`. A child that
+/// dies or stalls costs only the function it was working on: that one is recorded as crashed or
+/// timed out. The C of a function can depend on the ones its worker decompiled before it, so the
+/// next child first decompiles those again.
+fn run_shard(mut worker: Worker, timeout: Duration, addrs: &[u64], callers: &Callers) -> (Vec<FunctionRecord>, Vec<(u64, String)>) {
     for &addr in addrs {
         if let Some(calls) = callers.get(&addr) {
             worker.callers(addr, || calls.clone());
@@ -275,8 +280,8 @@ fn print_summary(s: &Summary) {
 
 /// Prints the C of chosen functions, or of all of them. Each argument is a hex address or a
 /// name the image carries for a function, mangled or demangled.
-pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeout: Duration, worker: &Options) -> Result<()> {
-    let worker = Options { emit_c: true, ..worker.clone() };
+pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeout: Duration, options: &Options) -> Result<()> {
+    let options = Options { emit_c: true, ..options.clone() };
     let shards: Vec<Vec<u64>> = if all {
         // Listing every function means analyzing here as well as in the children.
         let functions = plan(binary)?.functions;
@@ -295,7 +300,7 @@ pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeo
     let callers = callers_of(binary, &shards.concat());
     let results: Mutex<Vec<(FunctionRecord, Option<String>)>> = Mutex::new(Vec::new());
     for_each(&shards, jobs, |addrs| {
-        let (records, mut texts) = run_shard(&worker, timeout, binary, addrs, &callers);
+        let (records, mut texts) = run_shard(worker(&options, binary), timeout, addrs, &callers);
         let with_text = records.into_iter().map(|record| {
             let text = texts.iter().position(|text| text.0 == record.addr).map(|index| texts.swap_remove(index).1);
             (record, text)
@@ -314,4 +319,34 @@ pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeo
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every third function hangs its child. The first four losses are made up for, so what comes
+    /// after them is marked no more than what came before. What comes after the fifth is marked.
+    #[test]
+    fn a_shard_makes_up_for_four_lost_children() {
+        let record = serde_json::to_string(&FunctionRecord::failed(0, Status::Ok, String::new(), 0.0)).unwrap();
+        // Stands in for the engine: hangs on 2, 5, 8 and so on, and answers any other.
+        let script = r#"echo '"Ready"'; while read -r line; do
+            addr=${line##*:}; addr=${addr%\}}
+            case "$addr" in "") continue ;; esac
+            [ $((addr % 3)) -ne 2 ] || exec sleep 600
+            printf '{"Done":{"record":%s,"c_text":null}}\n' "$0"; done"#;
+        let command = move || {
+            let mut command = Command::new("sh");
+            command.args(["-c", script, &record]);
+            command
+        };
+        let worker = Worker::new(command, Path::new("none"), &Options { callees_first: false, ..Options::default() });
+        let addrs: Vec<u64> = (1..=16).collect();
+        let (records, _) = run_shard(worker, Duration::from_secs(1), &addrs, &Callers::new());
+        let hung: Vec<bool> = records.iter().map(|record| record.status == Status::Timeout).collect();
+        assert_eq!(hung, addrs.iter().map(|addr| addr % 3 == 2).collect::<Vec<_>>());
+        let marked: Vec<bool> = records.iter().map(|record| record.after_failure).collect();
+        assert_eq!(marked, addrs.iter().map(|&addr| addr > 14).collect::<Vec<_>>());
+    }
 }

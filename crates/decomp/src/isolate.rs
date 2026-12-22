@@ -1057,13 +1057,14 @@ impl Worker {
         let (ahead, avoided) = self.callees_first(addr, timeout);
         // A function's own failure is its own; one before it, as of a callee just now, is not.
         let lost_before = self.lost || avoided;
-        let start = Instant::now();
+        let mut start = Instant::now();
         let mut result = self.ask(Request::Decompile(addr), timeout);
         if result.is_err() {
             self.avoid.insert(addr);
             if ahead > 0 {
                 // Known parameters at its calls can send a function astray that decompiles well
                 // without them. The new child knows none.
+                start = Instant::now();
                 result = self.ask(Request::Decompile(addr), timeout);
             }
         }
@@ -1083,7 +1084,7 @@ impl Worker {
     }
 
     /// Makes up for a lost child: a new one decompiles `done`, the functions the worker was asked
-    /// for so far, in the same order, so that it knows what the lost one did. Those that took a
+    /// for so far, in the same order, so that it holds the parameters the lost one did. Those that took a
     /// child down are left out, and the results are dropped. Should another take the new child
     /// down, the worker has lost a child again.
     pub fn replay(&mut self, done: impl IntoIterator<Item = u64>, timeout: Duration) {

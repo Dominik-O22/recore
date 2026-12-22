@@ -42,12 +42,21 @@ pub struct DebugInfo {
     pub symbols: BTreeMap<u64, String>,
 }
 
+/// The entry of a function whose pieces start at `starts`: the first with a symbol that is no cold
+/// part's. gcc lists the entry first, and clang may list a cold part there. Without symbols it is
+/// the first.
+fn entry_of<S: AsRef<str>>(starts: &[u64], symbol: impl Fn(u64) -> Option<S>) -> Option<u64> {
+    // A Thumb function's symbol has the low bit set.
+    let entry = |&at: &u64| [at, at | 1].into_iter().filter_map(&symbol).any(|name| !name.as_ref().contains(".cold"));
+    starts.iter().copied().find(entry).or(starts.first().copied())
+}
+
 impl DebugInfo {
     pub fn load(path: &Path) -> Result<DebugInfo> {
         use gimli::{EndianArcSlice, LittleEndian};
         let data = recore::relocatable::link(std::fs::read(path).with_context(|| format!("reading {path:?}"))?);
         let debug = object::File::parse(&*data)?;
-        let symbols = debug
+        let symbols: BTreeMap<u64, String> = debug
             .symbols()
             .filter(|s| s.kind() == object::SymbolKind::Text)
             .filter_map(|s| Some((s.address(), s.name().ok()?.to_string())))
@@ -84,7 +93,7 @@ impl DebugInfo {
                 }
                 match entry.tag() {
                     gimli::DW_TAG_subprogram => {
-                        // A function in several pieces lists them, the entry first.
+                        // A function in several pieces lists them.
                         let starts: Vec<u64> = match (entry.attr_value(gimli::DW_AT_low_pc), entry.attr_value(gimli::DW_AT_ranges)) {
                             (Some(low), _) => dwarf.attr_address(unit, low).ok().flatten().into_iter().collect(),
                             (None, Some(ranges)) => match dwarf.attr_ranges(unit, ranges) {
@@ -93,7 +102,7 @@ impl DebugInfo {
                             },
                             (None, None) => Vec::new(),
                         };
-                        let addr = starts.first().copied().filter(|&addr| addr != 0);
+                        let addr = entry_of(&starts, |at| symbols.get(&at)).filter(|&addr| addr != 0);
                         if let Some(addr) = addr {
                             pieces.extend(&starts);
                             functions.insert(addr, Function { params: 0, variadic: false, returns_value: returns_value(&units, index, entry), c, split: starts.len() > 1 });
@@ -363,6 +372,8 @@ fn with_reader<S: Send, R>(
             headers.push((from_sup, header));
         }
     }
+    // Read only for a function in several pieces, which most files have none of.
+    let symbols = std::sync::LazyLock::new(|| file.symbols().filter(|s| s.kind() == object::SymbolKind::Text).filter_map(|s| Some((s.address(), s.name().ok()?))).collect::<HashMap<u64, &str>>());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8);
     #[allow(clippy::type_complexity)]
@@ -375,7 +386,7 @@ fn with_reader<S: Send, R>(
                 let Ok(unit) = dwarf.unit(header) else { continue };
                 let mut found = Survey::default();
                 // A unit that cannot be read to its end still gave what came before.
-                let _ = found.walk(dwarf, &unit);
+                let _ = found.walk(dwarf, &unit, |at| symbols.get(&at).copied());
                 let more = survey(dwarf, &unit);
                 done.push((from_sup, start.0, unit, (found, more)));
             }
@@ -413,7 +424,7 @@ struct Survey {
 impl Survey {
     /// Walks every entry of `unit` once. Only scopes, functions and variables have their
     /// attributes read; everything else, which is nearly everything, is skipped over.
-    fn walk<'a>(&mut self, dwarf: &gimli::Dwarf<Slice<'a>>, unit: &gimli::Unit<Slice<'a>>) -> gimli::Result<()> {
+    fn walk<'a, 's>(&mut self, dwarf: &gimli::Dwarf<Slice<'a>>, unit: &gimli::Unit<Slice<'a>>, symbol: impl Fn(u64) -> Option<&'s str>) -> gimli::Result<()> {
         // The scopes around the current entry, as (depth, index into `scopes`).
         let mut open: Vec<(isize, usize)> = Vec::new();
         let mut attrs = Vec::new();
@@ -438,8 +449,11 @@ impl Survey {
                 gimli::DW_TAG_subprogram => {
                     let addr = match (value(gimli::DW_AT_low_pc), value(gimli::DW_AT_ranges)) {
                         (Some(low), _) => dwarf.attr_address(unit, low).ok().flatten(),
-                        // A function in several pieces lists them, the entry first.
-                        (None, Some(ranges)) => dwarf.attr_ranges(unit, ranges).ok().flatten().and_then(|mut ranges| ranges.next().ok().flatten()).map(|range| range.begin),
+                        // A function in several pieces lists them.
+                        (None, Some(ranges)) => dwarf.attr_ranges(unit, ranges).ok().flatten().and_then(|mut ranges| {
+                            let starts: Vec<u64> = std::iter::from_fn(|| ranges.next().ok().flatten()).map(|range| range.begin).collect();
+                            entry_of(&starts, &symbol)
+                        }),
                         (None, None) => None,
                     };
                     if let Some(addr) = addr.filter(|&addr| addr != 0) {

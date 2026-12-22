@@ -22,7 +22,8 @@
 # size), held against the base's decompiler on the same functions with
 # `recore-decompile params --against`. Of a raw kernel, the corpora corpus-kernel-*-raw, every
 # function its debug file lists is scored and not a sample, and so are the struct members its C
-# names, with `recore-decompile members --against`.
+# names, with `recore-decompile members --against`. A function that hangs fails the run as one that
+# crashes does.
 #
 # Last, `recore-bench ratchet` counts the instructions of what an agent waits for on the
 # benchmark set, and fails when a count grew past bench/budget.json.
@@ -136,12 +137,14 @@ signatures() {
   "$build/recore-decompile" corpus "$in/bin" "$out/signatures" "${sample[@]}" >"$out/signatures.log" 2>&1
   # A debug file without DWARF, as the unstripped original of a Mach-O binary is, lists no
   # function to decompile. Only summary.json is written then, and 0 of 0 would read as a score.
+  # The comparison still runs, and fails if the base has a report.
   local reports=("$out"/signatures/*.json)
   if [ "${#reports[@]}" -le 1 ]; then
     echo "$out/signatures: no debug file lists a function, so no signature is scored"
-    return
+    [ -n "$against" ] || return 0
+  else
+    "$build/recore-decompile" params "$out/signatures" "$in/debug" | sed -n '1p;3,7p'
   fi
-  "$build/recore-decompile" params "$out/signatures" "$in/debug" | sed -n '1p;3,7p'
   if [ -n "$against" ] && [[ "$("$base/bin/recore-decompile" corpus --help)" != *"$which"* ]]; then
     echo "$out/signatures: the base's decompiler takes no $which, so nothing to compare with"
   elif [ -n "$against" ]; then

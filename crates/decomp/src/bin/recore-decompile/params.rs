@@ -485,7 +485,7 @@ pub fn compare(out_dir: &Path, debug_dir: &Path, jobs: usize, list: usize) -> Re
 const MEASURES: [(&str, bool, &str); 8] = [
     ("parameter counts right", true, "function"),
     ("returns a value or not right", true, "function"),
-    ("failed or crashed", false, "function"),
+    ("failed, crashed or hung", false, "function"),
     ("parameter types right", true, "function"),
     ("return types right", true, "function"),
     // What keeps typing every untyped value a pointer from passing for better types.
@@ -509,6 +509,14 @@ type Units = [Vec<Unit>; 8];
 /// A binary's name, its [`MEASURES`], and what [`counted`] compared.
 type Compared = (String, Units, [usize; 4]);
 
+/// The functions that reached the time limit in `head` and took `base` less than a third of it. A
+/// busy machine makes a function take up to twice as long, so these hang for the change and not for
+/// the load, on which any other timeout depends.
+fn hung(base: &BinaryReport, head: &BinaryReport) -> Vec<u64> {
+    let finished: BTreeMap<u64, f64> = base.functions.iter().filter(|r| r.status == Status::Ok).map(|r| (r.addr, r.ms)).collect();
+    head.functions.iter().filter(|r| r.status == Status::Timeout && finished.get(&r.addr).is_some_and(|ms| ms * 3.0 < r.ms)).map(|r| r.addr).collect()
+}
+
 /// The [`MEASURES`] of `base` and of `head`, two runs of the same functions of one binary, and
 /// how many functions have their parameters' types scored in both, how many uses of a global,
 /// and how many functions each run left out of every count for the load: those that reached
@@ -521,8 +529,9 @@ fn counted(base: &BinaryReport, head: &BinaryReport, debug: &DebugInfo, typed: &
     let (base_ok, head_ok) = (ok(base), ok(head));
     let mut units = Units::default();
     // Over every function: a decompiler that starts to fail drops functions from the ones both
-    // runs finished. A timeout depends on the load and is left out.
-    let (base_failed, head_failed) = (base.failed(), head.failed());
+    // runs finished.
+    let (base_failed, mut head_failed) = (base.failed(), head.failed());
+    head_failed.extend(hung(base, head));
     for &function in base_failed.union(&head_failed) {
         units[2].push(Unit { function, base: usize::from(base_failed.contains(&function)), head: usize::from(head_failed.contains(&function)) });
     }
@@ -610,14 +619,17 @@ fn moved(binaries: &[Compared], index: usize) -> (usize, usize, Vec<String>) {
 
 /// Prints each of [`MEASURES`] that moved from the corpus run in `base_dir` to the one in
 /// `head_dir`, over the functions both decompiled, with the binaries it moved in and how many
-/// functions it got better and worse in, as [`moved`] words it. Fails when
-/// the decompiler failed on more functions, and otherwise with exit status 3 when a measure got
-/// worse, each printed as a `Worse:` line, after a `Left out:` line with how many functions each
+/// functions it got better and worse in, as [`moved`] words it. Fails when the head has no report
+/// of a binary the base has one of, when the decompiler failed on more functions, or when more than
+/// 1% more of them are left out, and otherwise with exit status 3 when a measure got worse, each printed as a `Worse:` line, after a `Left out:` line with how many functions each
 /// run left out for the load. The run is named `<corpus>/<run>` after the directory that holds
 /// `debug_dir` and after `head_dir`.
 pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) -> Result<()> {
     let reports = reports(head_dir)?;
+    let missing: Vec<String> = self::reports(base_dir)?.iter().filter_map(|path| path.file_name()).filter(|name| !head_dir.join(name).exists()).map(|name| name.to_string_lossy().into_owned()).collect();
+    anyhow::ensure!(missing.is_empty(), "{} has no {}, which {} has", head_dir.display(), missing.join(", "), base_dir.display());
     let read = |path: &Path| -> Result<BinaryReport> { serde_json::from_slice(&std::fs::read(path)?).with_context(|| format!("parsing {path:?}")) };
+    let functions = std::sync::atomic::AtomicUsize::new(0);
     let mut binaries: Vec<Compared> = in_parallel(&reports, jobs, |path| -> Result<Option<Compared>> {
         let head = read(path)?;
         let base_path = base_dir.join(path.file_name().context("no file name")?);
@@ -625,6 +637,7 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
         if !base_path.exists() || !debug_path.exists() {
             return Ok(None);
         }
+        functions.fetch_add(head.functions.len(), std::sync::atomic::Ordering::Relaxed);
         let (units, both) = counted(&read(&base_path)?, &head, &DebugInfo::load(&debug_path)?, &Typed::load(&debug_path)?);
         Ok(Some((head.name, units, both)))
     })
@@ -637,9 +650,9 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
     // A base from before shapes were recorded has none, and then no type count can move.
     let both = |index: usize| binaries.iter().map(|binary| binary.2[index]).sum::<usize>();
     println!("  parameter types compared in {} functions, global types in {} uses", both(0), both(1));
-    // A head that makes a callee fail every time leaves the rest of its shard out of the
-    // comparison, and a slower one more functions at the time limit, so many more left out here
-    // than in the base can hide what changed.
+    // A head that hangs on more callees than a shard makes up for leaves the rest of the shard out
+    // of the comparison, and a slower one more functions at the time limit, so many more left out
+    // here than in the base can hide what changed.
     let left_out = format!("for a timeout or after a lost worker, {} in the base and {} here", both(2), both(3));
     if both(2) + both(3) > 0 {
         println!("  left out {left_out}");
@@ -655,7 +668,8 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
             worse.push((measure, base, head));
         }
     }
-    if worse.is_empty() {
+    let enough = both(3) * 100 <= both(2) * 100 + functions.into_inner();
+    if worse.is_empty() && enough {
         if binaries.iter().all(|(_, units, _)| units.iter().flatten().all(|unit| unit.base == unit.head)) {
             println!("  no count changed");
         }
@@ -666,8 +680,7 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
     // In the form `recore-corpus compare` prints a loss, which a line of bench/accepted-losses.txt names.
     let name = |path: &Path| path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let run = format!("{}/{}", debug_dir.parent().map(name).unwrap_or_default(), name(head_dir));
-    // Beside each loss, so that whoever accepts one sees whether timeouts are behind it. It is
-    // no gate: under load it moves by itself.
+    // Beside each loss, so that whoever accepts one sees whether timeouts are behind it.
     println!("Left out: {run} {left_out}");
     for (measure, base, head) in worse {
         println!("Worse: {run} {measure} {base} -> {head} ({:+})", head as i64 - base as i64);
@@ -675,11 +688,12 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
     // A decompiler that fails on more functions is broken, not a knock-on of a right change, and
     // the functions it failed on drop out of every other count.
     anyhow::ensure!(!measures.contains(&FAILED), fails);
+    anyhow::ensure!(enough, "{} leaves out too many functions to compare, {left_out}", head_dir.display());
     eprintln!("{fails}");
     std::process::exit(LOSSES_ONLY)
 }
 
-/// The measure of functions the decompiler failed or crashed on, which no `Worse:` line accepts.
+/// The measure of functions the decompiler failed, crashed or hung on, which no `Worse:` line accepts.
 const FAILED: &str = MEASURES[2].0;
 
 /// The exit status of a comparison whose only failing is a total that got worse, which a
@@ -718,6 +732,12 @@ mod tests {
         let mut head = run(&[(0x10, Status::Ok, 0, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, true)]);
         head.functions[0].after_failure = true;
         assert_eq!(totals(counted(&base, &head, &debug, &typed)), ([2, 1, 0, 0, 0, 0, 0, 0], [2, 1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 1]));
+        // One the base finished in no time hangs for the change. One near the limit may be the load.
+        let mut head = run(&[(0x10, Status::Timeout, 0, false), (0x20, Status::Timeout, 0, false), (0x30, Status::Ok, 0, false)]);
+        (head.functions[0].ms, head.functions[1].ms) = (5000.0, 5000.0);
+        let mut slow = base.clone();
+        (slow.functions[0].ms, slow.functions[1].ms) = (1000.0, 2500.0);
+        assert_eq!(totals(counted(&slow, &head, &debug, &typed)).1[2], 1);
         // A function that fails after a lost child still fails: a head that crashes everywhere
         // marks every function after its first crash.
         let mut head = run(&[(0x10, Status::Crash, 0, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, false)]);

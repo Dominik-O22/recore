@@ -181,9 +181,14 @@ fn a_register_holds_every_variable_that_points_to_a_struct_from_it() {
 /// entry like any other, and the piece moved away is no function.
 #[test]
 fn a_split_function_is_listed_by_its_entry() {
-    let debug = recore_decomp::dwarf::DebugInfo::load(&fixture("split.so")).unwrap();
-    let addr = |name: &str| *debug.symbols.iter().find(|(_, found)| *found == name).unwrap().0;
-    let functions: Vec<(u64, usize, bool)> = debug.functions.iter().map(|(&addr, function)| (addr, function.params, function.split)).collect();
-    assert_eq!(functions, [(addr("whole"), 1, false), (addr("split"), 2, true)]);
-    assert_eq!(debug.pieces.into_iter().collect::<Vec<_>>(), [addr("split.cold"), addr("whole"), addr("split")]);
+    for name in ["split.so", "split-cold-first.so"] {
+        let debug = recore_decomp::dwarf::DebugInfo::load(&fixture(name)).unwrap();
+        let addr = |name: &str| *debug.symbols.iter().find(|(_, found)| *found == name).unwrap().0;
+        let functions: Vec<(u64, usize, bool)> = debug.functions.iter().map(|(&addr, function)| (addr, function.params, function.split)).collect();
+        assert_eq!(functions, [(addr("whole"), 1, false), (addr("split"), 2, true)], "{name}");
+        assert_eq!(debug.pieces.iter().copied().collect::<Vec<_>>(), [addr("split.cold"), addr("whole"), addr("split")], "{name}");
+        let image = recore::Image::load(&fixture(name)).unwrap();
+        let typed: Vec<(u64, String)> = types::load(&fixture(name), &image).unwrap().functions.iter().map(|function| (function.addr, function.name.clone())).collect();
+        assert!(typed.contains(&(addr("split"), "split".into())), "{name}: {typed:x?}");
+    }
 }
