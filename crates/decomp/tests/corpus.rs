@@ -98,3 +98,12 @@ fn a_comparison_fails_when_functions_drop_out_of_it() {
     std::fs::remove_file(store.report_path("head")).unwrap();
     fails("head has no held.o.json");
 }
+
+#[test]
+fn a_name_several_functions_share_picks_none_of_them() {
+    let named = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/named-x86_64");
+    let run = |name: &str| Command::new(env!("CARGO_BIN_EXE_recore-decompile")).args(["function", named, name]).output().unwrap();
+    assert!(run("second").status.success());
+    let refused = run("helper");
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("helper names several functions"));
+}

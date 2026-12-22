@@ -867,21 +867,27 @@ impl Arch for Arm64 {
 /// each `$d` to the next mapping symbol in its section, `$x` for code, or to the section's end.
 /// A `$d` and a `$x` at one address mark no data: LLVM emits both for `.space 0` among code.
 pub(crate) fn marked_data(file: &object::File) -> Vec<(u64, u64)> {
-    use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
+    use object::{Object, ObjectSection, ObjectSymbol, SectionKind, SymbolKind};
+    // The code sections by index. A mark outside its section would mark another section's bytes.
+    let mut code_sections: Vec<Option<std::ops::RangeInclusive<u64>>> = Vec::new();
+    for section in file.sections().filter(|section| section.kind() == SectionKind::Text) {
+        code_sections.resize(code_sections.len().max(section.index().0 + 1), None);
+        code_sections[section.index().0] = Some(section.address()..=section.address().saturating_add(section.size()));
+    }
     // `(section, address, is code)`, so that at one address a `$d` sorts before what closes it.
     let mut marks: Vec<(usize, u64, bool)> = file
         .symbols()
+        // A mapping symbol has no type.
+        .filter(|symbol| symbol.kind() == SymbolKind::Unknown)
         .filter_map(|symbol| {
-            let code = match symbol.name().ok()?.split('.').next()? {
-                "$d" => false,
-                "$x" => true,
+            let code = match symbol.name_bytes().ok()? {
+                [b'$', b'd'] | [b'$', b'd', b'.', ..] => false,
+                [b'$', b'x'] | [b'$', b'x', b'.', ..] => true,
                 _ => return None,
             };
             let index = symbol.section_index()?;
-            let section = file.section_by_index(index).ok()?;
-            // A mark outside its section would mark another section's bytes.
-            let inside = (section.address()..=section.address().saturating_add(section.size())).contains(&symbol.address());
-            (section.kind() == SectionKind::Text && inside).then_some((index.0, symbol.address(), code))
+            let section = code_sections.get(index.0)?.as_ref()?;
+            section.contains(&symbol.address()).then_some((index.0, symbol.address(), code))
         })
         .chain(file.sections().filter(|section| section.kind() == SectionKind::Text).map(|section| (section.index().0, section.address().saturating_add(section.size()), true)))
         .collect();

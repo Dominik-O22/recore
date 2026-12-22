@@ -12,6 +12,6 @@ int visible(int x) { return x ^ 0x55; }
 int __visible(int x) __attribute__((alias("visible")));
 void _start(void) {
   counter = helper(1) + second(2) + visible(3);
-  for (;;) {}
+  for (;;) __asm__ volatile("spot:");
 }
 #endif

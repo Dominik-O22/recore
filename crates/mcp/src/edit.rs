@@ -252,10 +252,12 @@ pub fn declare(binary: &mut Binary, args: Declare) -> Result<String> {
             let code = code.trim().to_string();
             ensure!(!code.is_empty(), "`code` is empty");
             // The engine takes a prototype by the function's name, and would give it to any one
-            // of the functions that share it.
+            // of the functions that share it, or to an import before a function of the program.
             for name in recore_decomp::isolate::declared_functions(std::slice::from_ref(&code)) {
                 if binary.program.names_function(name) {
-                    binary.program.function_named(name).context("give the one meant a name of its own with `rename` first")?;
+                    let entry = binary.program.function_named(name).context("give the one meant a name of its own with `rename` first")?;
+                    let shared = binary.program.analysis.imports.iter().any(|import| import.name == name) && !binary.program.function(entry).is_some_and(|function| function.thunk);
+                    ensure!(!shared, "`{name}` names an import and the function at {entry:#x}: give the function a name of its own with `rename` first");
                 }
             }
             binary.check_declaration(&code).context("the decompiler does not take this declaration")?;

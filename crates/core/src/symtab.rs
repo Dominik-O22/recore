@@ -62,10 +62,11 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
 }
 
 /// The name a symbol gives what it stands at, or `None` where that is no name for it: a mapping
-/// symbol, the unlikely part of a function that the compiler moved away (`f.cold`), and the
-/// padding before a kernel's function.
+/// symbol, a label the compiler made up (`.LC5`), the linker's mark at an end of a section
+/// (`__stop_alloc_tags`), where other data can lie, the unlikely part of a function that the
+/// compiler moved away (`f.cold`), and the padding before a kernel's function.
 fn plain(name: &[u8], typed: bool) -> Option<&[u8]> {
-    if !typed && is_mapping(name) || name.len() > LONGEST || is_padding(name) {
+    if !typed && is_mark(name) || name.len() > LONGEST || is_padding(name) {
         return None;
     }
     // The version of an exported symbol, as in `f@@V2`.
@@ -75,9 +76,12 @@ fn plain(name: &[u8], typed: bool) -> Option<&[u8]> {
     (!name.is_empty() && !is_cold).then_some(name)
 }
 
-/// Whether the name of a symbol without a type is that of a mapping symbol: `$x`, `$d.12`, or with
-/// the prefix the Linux kernel gives the symbols of code it links twice, `__pi_$x`.
-fn is_mapping(name: &[u8]) -> bool {
+/// Whether the name of a symbol without a type is such a label or mark, or a mapping symbol: `$x`,
+/// `$d.12`, or with the prefix the Linux kernel gives the symbols of code it links twice, `__pi_$x`.
+fn is_mark(name: &[u8]) -> bool {
+    if [&b".L"[..], b"__start_", b"__stop_"].iter().any(|prefix| name.starts_with(prefix)) {
+        return true;
+    }
     let Some(at) = memchr::memrchr(b'$', name) else { return false };
     matches!(name[at + 1..], [b'a' | b'd' | b't' | b'x'] | [b'a' | b'd' | b't' | b'x', b'.', ..])
 }
@@ -155,7 +159,7 @@ mod tests {
     #[test]
     fn a_symbol_that_is_no_name_for_its_address_names_nothing() {
         let label = |name| symbol(name, TEXT, 0, SymbolKind::Label);
-        let nameless = [label("$x"), label("$d.12"), label("__pi_$x.3"), function("f.cold", TEXT), function("f.cold.7", TEXT), function("__pfx_f", TEXT), function("", TEXT), function(&"a".repeat(LONGEST + 1), TEXT)];
+        let nameless = [label("$x"), label("$d.12"), label("__pi_$x.3"), label(".LC59"), label("__stop_alloc_tags"), function("f.cold", TEXT), function("f.cold.7", TEXT), function("__pfx_f", TEXT), function("", TEXT), function(&"a".repeat(LONGEST + 1), TEXT)];
         for symbol in nameless {
             assert_eq!(names(Architecture::X86_64, vec![symbol]), []);
         }
@@ -163,7 +167,7 @@ mod tests {
         assert_eq!(names(Architecture::X86_64, vec![function("f", DATA + 0x100), function("g", u64::MAX), global(symbol("_etext", TEXT + 16, 0, SymbolKind::Label)), function("h", 0x10)]), []);
         assert_eq!(names(Architecture::X86_64, vec![symbol("tls", DATA, 4, SymbolKind::Tls)]), []);
         // Swift's names start as a mapping symbol's do, and a clone is a function like any other.
-        for name in ["$s4main5helloyyF", "f.part.0"] {
+        for name in ["$s4main5helloyyF", "f.part.0", "__cfi_slowpath"] {
             assert_eq!(name_of(vec![function(name, TEXT)]), name);
         }
     }

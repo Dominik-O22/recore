@@ -68,6 +68,24 @@ fn classes_of_a_fixed_image_with_the_library_linked_in() {
 }
 
 #[test]
+fn classes_of_a_fixed_image_that_copies_the_librarys_vtables() {
+    let analysis = analyze("classes-x86_64-nopie");
+    let names: Vec<&str> = analysis.classes.iter().map(|class| class.name.as_str()).collect();
+    assert_eq!(names, ["zoo::Animal", "zoo::Dog", "zoo::Duck", "zoo::Duck", "zoo::Winged", "zoo::Bat"]);
+}
+
+/// A symbol table can put the library's names anywhere.
+#[test]
+fn a_false_name_hides_no_class() {
+    let mut image = recore::Image::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/classes-x86_64-static")).unwrap();
+    let vtables = |image: &recore::Image| recore::analyze(image).classes.iter().map(|class| class.vtable).collect::<Vec<_>>();
+    let found = vtables(&image);
+    assert_eq!(found.len(), 10);
+    image.symbol_names.insert(0x403ca0, "_ZTVN10__cxxabiv117__class_type_infoE".into());
+    assert_eq!(vtables(&image), found);
+}
+
+#[test]
 fn classes_of_an_image_with_32_bit_pointers() {
     let analysis = analyze("classes-x86-static");
     let found: Vec<(&str, Vec<&str>, u64)> = classes(&analysis).into_iter().map(|(name, bases, vtable, _)| (name, bases, vtable)).take(6).collect();

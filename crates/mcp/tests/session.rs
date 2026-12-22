@@ -578,7 +578,7 @@ fn a_program_with_its_symbols_is_read_by_their_names() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/named-x86_64");
     let mut client = Client::start_in(&edits_dir());
     let symbols = client.tool("symbols", json!({ "path": path })).unwrap();
-    assert!(symbols.contains("0x403038 data: counter\n") && symbols.contains("0x401058 function: second\n"), "{symbols}");
+    assert!(symbols.contains("0x403038 data: counter\n") && symbols.contains("0x401058 function: second\n") && symbols.contains(" label: spot\n"), "{symbols}");
 
     // Text keeps its characters though a symbol names it, and a variable goes by its name.
     let c_text = client.tool("decompile", json!({ "path": path, "functions": ["0x401000"], "timeout": 60.0 })).unwrap();
@@ -588,4 +588,9 @@ fn a_program_with_its_symbols_is_read_by_their_names() {
     let refused = client.tool("declare", json!({ "path": path, "code": "extern int helper(int);" })).unwrap_err();
     assert!(refused.contains("`helper` names 2 functions"), "{refused}");
     client.tool("declare", json!({ "path": path, "code": "extern int second(int count);" })).unwrap();
+
+    // Nor must an import be, where a function of the program goes by the import's name.
+    client.tool("rename", json!({ "path": ORACLE_ELF, "addr": "0x1180", "name": "memcpy" })).unwrap();
+    let refused = client.tool("declare", json!({ "path": ORACLE_ELF, "code": "extern int memcpy(int a);" })).unwrap_err();
+    assert!(refused.contains("`memcpy` names an import and the function at 0x1180"), "{refused}");
 }

@@ -156,14 +156,16 @@ impl Reader<'_> {
             let name = symbol.trim_start_matches('_').strip_prefix("ZTV")?;
             SHAPES.iter().find(|shape| shape.0 == name).map(|shape| shape.1)
         };
-        let imported: Vec<(u64, Shape)> = self.image.import_slots.iter().filter_map(|(&slot, name)| Some((slot, shape_of(name)?))).collect();
+        // An executable that cannot load anywhere gets its own copy of the library's vtables as it
+        // loads. An import that carries the name of what it fills is such a copy, and no slot.
+        let is_copy = |slot: &u64, name: &String| self.image.symbol_names.get(slot) == Some(name);
+        let imported: Vec<(u64, Shape)> = self.image.import_slots.iter().filter(|(slot, name)| !is_copy(slot, name)).filter_map(|(&slot, name)| Some((slot, shape_of(name)?))).collect();
         if !imported.is_empty() {
             return imported;
         }
         let mut tables = self.linked_in_tables();
         if tables.is_empty() {
-            // An executable that cannot load anywhere gets its own copy of the library's vtables
-            // as it loads, which only their names tell.
+            // The file holds nothing of a copy but its name.
             tables = self.image.symbol_names.iter().filter_map(|(&addr, name)| Some((addr.checked_add(2 * self.size)?, shape_of(name)?))).collect();
         }
         self.pointers_to(&tables)
