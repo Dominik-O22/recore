@@ -653,7 +653,7 @@ mod tests {
         const RET: u32 = 0xd65f_03c0;
         const CBZ_NEXT_BUT_ONE: u32 = 0xb400_0040; // cbz x0, +8
         const NOP: u32 = 0xd503_201f;
-        let functions: [(&str, &[u32]); 13] = [
+        let functions: [(&str, &[u32]); 15] = [
             ("calls_bug", &[0x9400_0004, NOP]),            // bl bug
             ("jumps_to_bug", &[0xb400_0040, 0x1400_0002]), // cbz x0, bug; b spins
             ("bug", &[BUG]),
@@ -665,6 +665,8 @@ mod tests {
             ("returns", &[RET]),
             ("calls_returns", &[0x97ff_ffff]), // bl returns
             ("jumps_to_returns", &[0x17ff_fffe]), // b returns
+            ("tests_a_bit", &[0x3607_ffa0, TRAP]), // tbz w0, #0, returns
+            ("tests_a_flag", &[0x54ff_ff60, TRAP]), // b.eq returns
             ("jumps_through_a_register", &[0xd61f_0200, TRAP]), // br x16
             ("runs_off_its_end", &[0xd280_0000]), // mov x0, #0
         ];
