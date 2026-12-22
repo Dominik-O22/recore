@@ -530,6 +530,11 @@ pub fn source(platform: Platform, name: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `name` is a routine of the C library that every reader of C knows.
+pub(crate) fn well_known(name: &str) -> bool {
+    C_RUNTIME.iter().any(|prototype| name_of(prototype) == name)
+}
+
 /// The function name in a prototype: the identifier before the parameter list.
 fn name_of(prototype: &str) -> &str {
     let head = prototype.split('(').next().unwrap_or(prototype);

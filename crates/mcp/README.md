@@ -31,6 +31,8 @@ Every tool takes `path`, the binary to analyze, and answers with text. Addresses
 | `type` | `name`? | Size, alignment and fields with offsets of a struct or union, or the values of an enum. A struct kept with `rename` also lists the functions passed a pointer to it. Without `name`, what `declare` and `rename` have recorded. |
 | `structs` | `function`, `refused`?, `timeout`? | The structs a function's pointer parameters got, and the pointers their fields hold. With `refused`, also each pointer read through that got none, and why. |
 
+Under a function's C, `decompile` lists the prototypes that tell its arguments apart, such as `// void *kmalloc_trace(void *s, uint4 gfpflags, size_t size)` for a call that reads `kmalloc_trace(cache,0xdc0,0x168)`. A callee gets a line when it is passed a constant for a number and takes at least two numbers whose names are known. The best known functions of the C library, such as `memset`, get none.
+
 The decompiler prints unnamed functions as `func_0x10001000`. Every address argument accepts that form.
 
 From a universal Mach-O file the arm64 slice is analyzed, or the x86-64 one if there is no other. A message send to an object shows as `calls -[? selector]`, since the class of the receiver is only known when the program runs; when the binary implements the selector exactly once, that method is named too, and counts the send among its callers. A send to a class loaded right before it shows as `calls +[NSString stringWithFormat:]`.
