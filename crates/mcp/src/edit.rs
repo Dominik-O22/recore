@@ -251,6 +251,15 @@ pub fn declare(binary: &mut Binary, args: Declare) -> Result<String> {
         (Some(code), None, None) => {
             let code = code.trim().to_string();
             ensure!(!code.is_empty(), "`code` is empty");
+            // The engine takes a prototype by the function's name, and would give it to any one
+            // of the functions that share it, or to an import before a function of the program.
+            for name in recore_decomp::isolate::declared_functions(std::slice::from_ref(&code)) {
+                if binary.program.names_function(name) {
+                    let entry = binary.program.function_named(name).context("give the one meant a name of its own with `rename` first")?;
+                    let shared = binary.program.analysis.imports.iter().any(|import| import.name == name) && !binary.program.function(entry).is_some_and(|function| function.thunk);
+                    ensure!(!shared, "`{name}` names an import and the function at {entry:#x}: give the function a name of its own with `rename` first");
+                }
+            }
             binary.check_declaration(&code).context("the decompiler does not take this declaration")?;
             binary.edit(|edits| {
                 // Declared again, a struct or prototype replaces what was said before.
@@ -344,9 +353,13 @@ pub fn symbols(binary: &mut Binary, args: Symbols) -> Result<String> {
     rows.extend(program.analysis.imports.iter().map(|import| (import.slot, "import slot", import.name.clone())));
     rows.extend(program.analysis.classes.iter().map(|class| (class.vtable, "vtable", format!("{}::vftable", class.name))));
     rows.extend(binary.edits.globals(&program.analysis).into_iter().map(|(addr, name, kind)| (addr, if kind.is_some() { "data, typed" } else { "data, named" }, name)));
-    // A name the file carries for something that is not a function: an exported variable, or
-    // in an IL2CPP build a usage slot its metadata names.
-    let kind = |addr: u64| if program.image.il2cpp.as_ref().is_some_and(|il2cpp| il2cpp.is_usage(addr)) { "IL2CPP usage slot" } else { "exported" };
+    // A name the file carries for something that is not a function: a variable, a place in the
+    // code, or in an IL2CPP build a usage slot its metadata names.
+    let kind = |addr: u64| match &program.image.il2cpp {
+        Some(il2cpp) if il2cpp.is_usage(addr) => "IL2CPP usage slot",
+        _ if program.image.is_code(addr) => "label",
+        _ => "data",
+    };
     rows.extend(program.image.symbol_names.iter().filter(|(addr, _)| program.function(**addr).is_none() && !binary.edits.names.contains_key(addr)).map(|(&addr, name)| (addr, kind(addr), name.clone())));
     rows.retain(|(_, _, name)| matches(name, pattern.as_ref()));
     rows.sort();

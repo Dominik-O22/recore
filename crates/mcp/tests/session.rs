@@ -147,7 +147,7 @@ fn a_variable_keeps_the_name_it_is_given() {
     let edits = edits_dir();
     let mut client = Client::start_in(&edits);
     let renamed = client.tool("rename", json!({ "path": path, "names": [{ "addr": "0x401000", "var": "iVar1", "name": "sum" }, { "addr": "0x401000", "var": "list", "name": "item" }] })).unwrap();
-    assert!(renamed.starts_with("iVar1 in 0x401000 is now sum\nlist in 0x401000 is now item\n"), "{renamed}");
+    assert!(renamed.starts_with("iVar1 in 0x401000(total) is now sum\nlist in 0x401000(total) is now item\n"), "{renamed}");
     assert!(client.tool("rename", json!({ "path": path, "addr": "0x401000", "var": "scale", "name": "sum" })).unwrap_err().contains("already has a variable `sum`"));
     assert!(client.tool("rename", json!({ "path": path, "addr": "0x401000", "var": "iVar1", "name": "x" })).unwrap_err().contains("it has sum, scale, item"));
 
@@ -185,20 +185,20 @@ fn edits_made_while_the_decompiler_runs_read_as_in_a_new_server() {
 #[test]
 fn a_patch_shows_as_the_functions_it_touched() {
     // Two builds of the decompiler's fixture: the later one has a check in `total`, which
-    // calls a new function, and neither has a name to go by.
+    // calls a new function, and is stripped, so no name pairs the two.
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data");
     let mut client = Client::start();
     let diff = client.tool("diff", json!({ "path": format!("{data}/types.elf"), "to": format!("{data}/types-patched.elf") })).unwrap();
     assert!(diff.starts_with("3 functions before, 4 after: 2 the same, 1 changed, 0 removed, 1 added\n"), "{diff}");
     // The changed function with what it now calls and the lines its C gained, then the new one.
-    assert!(diff.contains("\n0x401000 39 -> 0x40100b 47  (called from the same place)\n    now calls 0x401000\n"), "{diff}");
+    assert!(diff.contains("\n0x401000(total) 39 -> 0x40100b 47  (called from the same place)\n    now calls 0x401000\n"), "{diff}");
     assert!(diff.contains("\n    + if (100 < param_2) {\n"), "{diff}");
     assert!(diff.ends_with("\nremoved: none\n\nadded\n0x401000 11\n"), "{diff}");
     // The one function, line by line: the check is new, and the loop it guards is not. The
     // earlier build has debug information and the later has none, so the loop's body reads
     // differently in each.
     let lines = client.tool("diff", json!({ "path": format!("{data}/types.elf"), "to": format!("{data}/types-patched.elf"), "function": "0x401000" })).unwrap();
-    assert!(lines.starts_with("0x401000 -> 0x40100b\n"), "{lines}");
+    assert!(lines.starts_with("0x401000(total) -> 0x40100b\n"), "{lines}");
     assert!(lines.contains("\n+   if (100 < param_2) {\n"), "{lines}");
     assert!(lines.contains("\n    do {\n"), "{lines}");
 }
@@ -441,23 +441,23 @@ fn a_function_runs_on_the_arguments_it_is_given() {
     let mut client = Client::start();
     let run = |client: &mut Client, function: &str, args: Value| client.tool("run", json!({ "path": ORACLE_ELF, "function": function, "args": args }));
     // weigh(1, ..., 8) sums i * i, and its last two arguments are on the stack.
-    assert_eq!(run(&mut client, "0x1180", json!([1, 2, 3, 4, 5, 6, 7, 8])).unwrap(), "0x1180 returned RAX = 0xcc (204) after 17 instructions\n");
+    assert_eq!(run(&mut client, "0x1180", json!([1, 2, 3, 4, 5, 6, 7, 8])).unwrap(), "0x1180(weigh) returned RAX = 0xcc (204) after 17 instructions\n");
     // checksum reads a buffer and calls nothing. ends calls memcpy, whose stand-in runs.
-    assert_eq!(run(&mut client, "0x11c1", json!(["hex:0102030405", 5])).unwrap(), "0x11c1 returned RAX = 0xf0c03 (986115) after 49 instructions\nargument 1, a buffer at 0x7ee01000, unchanged: 01 02 03 04 05\n");
+    assert_eq!(run(&mut client, "0x11c1", json!(["hex:0102030405", 5])).unwrap(), "0x11c1(checksum) returned RAX = 0xf0c03 (986115) after 49 instructions\nargument 1, a buffer at 0x7ee01000, unchanged: 01 02 03 04 05\n");
     assert_eq!(
         run(&mut client, "0x129a", json!(["hex:4142434445", 5])).unwrap(),
-        "0x129a returned RAX = 0x86 (134) after 13 instructions\nargument 1, a buffer at 0x7ee01000, unchanged: 41 42 43 44 45\nran stand-ins for: memcpy x1\n"
+        "0x129a(ends) returned RAX = 0x86 (134) after 13 instructions\nargument 1, a buffer at 0x7ee01000, unchanged: 41 42 43 44 45\nran stand-ins for: memcpy x1\n"
     );
     // reverse changes its buffer in place.
     assert!(run(&mut client, "0x1254", json!(["str:hello"])).unwrap().contains("argument 1, a buffer at 0x7ee01000, now: 6f 6c 6c 65 68 00\n"));
     // A jump table, and a global the function writes.
-    assert!(run(&mut client, "0x12c1", json!([3])).unwrap().starts_with("0x12c1 returned RAX = 0x30 (48)"));
+    assert!(run(&mut client, "0x12c1", json!([3])).unwrap().starts_with("0x12c1(classify) returned RAX = 0x30 (48)"));
     assert!(run(&mut client, "0x1302", json!([5])).unwrap().ends_with("wrote 4 bytes at 0x4034: 05 00 00 00\n"));
     // x86 stops at a division by zero, and the answer says where.
-    assert_eq!(run(&mut client, "0x11f9", json!([7, 0])).unwrap(), "0x11f9 stopped after 3 instructions: division by zero at 0x11fc\n");
+    assert_eq!(run(&mut client, "0x11f9", json!([7, 0])).unwrap(), "0x11f9(divide) stopped after 3 instructions: division by zero at 0x11fc\n");
     // A function that never ends in the steps it gets.
     let limited = client.tool("run", json!({ "path": ORACLE_ELF, "function": "0x11ff", "args": [27], "steps": 50 })).unwrap();
-    assert_eq!(limited, "0x11ff did not return in 50 instructions; RAX holds 0x1f\n");
+    assert_eq!(limited, "0x11ff(collatz) did not return in 50 instructions; RAX holds 0x1f\n");
     // fill writes 40 bytes through a buffer of 8: the 8 show in the buffer, and the 32 past its end
     // are reported as the memory they landed in.
     let overrun = run(&mut client, "0x1400", json!(["buf:8", 40])).unwrap();
@@ -570,4 +570,27 @@ fn edits_from_two_writers_both_stay() {
         let function = fresh.tool("function", json!({ "path": path, "name": name })).unwrap();
         assert!(function.starts_with(&format!("function {addr}({name}):")), "{function}");
     }
+}
+
+/// `fixtures/named.c` has two functions called `helper`, and one hands on the text of `__func__`.
+#[test]
+fn a_program_with_its_symbols_is_read_by_their_names() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/named-x86_64");
+    let mut client = Client::start_in(&edits_dir());
+    let symbols = client.tool("symbols", json!({ "path": path })).unwrap();
+    assert!(symbols.contains("0x403038 data: counter\n") && symbols.contains("0x401058 function: second\n") && symbols.contains(" label: spot\n"), "{symbols}");
+
+    // Text keeps its characters though a symbol names it, and a variable goes by its name.
+    let c_text = client.tool("decompile", json!({ "path": path, "functions": ["0x401000"], "timeout": 60.0 })).unwrap();
+    assert!(c_text.contains("said = \"helper\";") && c_text.contains("counter"), "{c_text}");
+
+    // The engine finds a function to declare by name, so one of two must not be picked for it.
+    let refused = client.tool("declare", json!({ "path": path, "code": "extern int helper(int);" })).unwrap_err();
+    assert!(refused.contains("`helper` names 2 functions"), "{refused}");
+    client.tool("declare", json!({ "path": path, "code": "extern int second(int count);" })).unwrap();
+
+    // Nor must an import be, where a function of the program goes by the import's name.
+    client.tool("rename", json!({ "path": ORACLE_ELF, "addr": "0x1180", "name": "memcpy" })).unwrap();
+    let refused = client.tool("declare", json!({ "path": ORACLE_ELF, "code": "extern int memcpy(int a);" })).unwrap_err();
+    assert!(refused.contains("`memcpy` names an import and the function at 0x1180"), "{refused}");
 }

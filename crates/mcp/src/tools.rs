@@ -243,7 +243,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
             "Runs a function of the binary as its processor would and answers what it did: the value it returned, the buffers it was given as it left them, and the memory it wrote. This is what the original does on inputs you choose, to check a rewrite against or to show a finding. It runs the function and everything it calls, not the program: imports such as memcpy and malloc run as stand-ins, as do the Windows functions the MSVC C runtime calls (the last error, TLS slots, the heap, critical sections, the version resource, and with `ticks` the clock), a call to any other import stops the run, and memory that nothing wrote and the file does not hold reads as zero, which the answer counts because on a chip that memory is the peripherals. With `snapshot`, memory starts as a live process had it.",
             emulate::run,
         ),
-        on_binary("symbols", "Every address that has a name: functions, import slots, vtables, exported data, and the names given with `rename`.", edit::symbols),
+        on_binary("symbols", "Every address that has a name: functions, import slots, vtables, data, labels in the code, and the names given with `rename`.", edit::symbols),
         // Two binaries at once, so it takes the cache rather than one binary.
         tool(
             "diff",

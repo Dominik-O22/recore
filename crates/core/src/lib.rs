@@ -42,6 +42,7 @@ pub mod strings;
 pub mod structs;
 pub mod sweep;
 pub mod swift;
+mod symtab;
 pub mod thumb;
 pub mod x86;
 
