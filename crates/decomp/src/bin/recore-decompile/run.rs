@@ -182,9 +182,14 @@ fn callers_of(path: &Path, functions: &[u64]) -> Callers {
     functions.iter().map(|&addr| (addr, returning_callers(&program, addr))).collect()
 }
 
+/// How often a shard makes up for a lost child. Each time costs up to as long as the shard took so
+/// far, and a decompiler that loses more than this many is broken.
+const REPLAYS: usize = 4;
+
 /// Decompiles `addrs` in a worker process, each given its calls from `callers`. A worker that
 /// dies or stalls costs only the function it was working on: that one is recorded as crashed or
-/// timed out.
+/// timed out. The C of a function can depend on the ones its worker decompiled before it, so the
+/// next worker first decompiles those again.
 pub fn run_shard(options: &Options, timeout: Duration, binary: &Path, addrs: &[u64], callers: &Callers) -> (Vec<FunctionRecord>, Vec<(u64, String)>) {
     let command = || {
         // Without the path of this program no child starts, and each function reports that.
@@ -200,7 +205,13 @@ pub fn run_shard(options: &Options, timeout: Duration, binary: &Path, addrs: &[u
     }
     let mut records = Vec::new();
     let mut c_texts = Vec::new();
+    let mut replays = 0;
     for &addr in addrs {
+        // Before the next function and not after the last, which would be for nothing.
+        if worker.lost() && replays < REPLAYS {
+            replays += 1;
+            worker.replay(records.iter().map(|record: &FunctionRecord| record.addr), timeout);
+        }
         let (record, c_text) = worker.decompile(addr, timeout);
         c_texts.extend(c_text.map(|text| (addr, text)));
         records.push(record);

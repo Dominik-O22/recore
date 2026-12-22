@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use recore_decomp::isolate::{Options, Status, Worker};
+use recore_decomp::isolate::{FunctionRecord, Options, Status, Worker};
 
 /// The runner itself is the binary to decompile, so the tests need no corpus.
 const RUNNER: &str = env!("CARGO_BIN_EXE_recore-decompile");
@@ -52,6 +52,41 @@ fn a_dying_child_is_reported_as_a_crash() {
     let (record, _) = Worker::new(command, Path::new(RUNNER), &Options::default()).decompile(0x1000, Duration::from_secs(60));
     assert_eq!(record.status, Status::Crash);
     assert!(record.message.unwrap().contains("signal 11"));
+    assert_eq!(record.crashed, [0x1000]);
+}
+
+/// What a function's C comes to can depend on those its child decompiled before it, so the child
+/// that takes over from a lost one is asked for them again, but not for the one that hung.
+#[test]
+fn a_replay_asks_a_new_child_for_what_the_lost_one_had_done() {
+    let asked = std::env::temp_dir().join(format!("recore-replay-{}", std::process::id()));
+    std::fs::write(&asked, "").unwrap();
+    // Stands in for the engine: notes each request, hangs on function 2 and answers any other.
+    let record = serde_json::to_string(&FunctionRecord::failed(0, Status::Ok, String::new(), 0.0)).unwrap();
+    let script = r#"echo start >> "$0"; echo '"Ready"'; while read -r line; do
+        case "$line" in "") continue ;; *:2}) exec sleep 600 ;; esac
+        echo "$line" >> "$0"; printf '{"Done":{"record":%s,"c_text":null}}\n' "$1"; done"#;
+    let log = asked.clone();
+    let command = move || {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).arg(&log).arg(&record);
+        command
+    };
+    let mut worker = Worker::new(command, Path::new(RUNNER), &Options { callees_first: false, ..Options::default() });
+    let status = |worker: &mut Worker, addr| {
+        let (record, _) = worker.decompile(addr, Duration::from_secs(2));
+        (record.status, record.after_failure)
+    };
+    assert_eq!(status(&mut worker, 1), (Status::Ok, false));
+    assert_eq!(status(&mut worker, 2), (Status::Timeout, false));
+    assert!(worker.lost());
+    worker.replay([1, 2], Duration::from_secs(2));
+    assert!(!worker.lost());
+    assert_eq!(status(&mut worker, 3), (Status::Ok, false));
+
+    let requests = std::fs::read_to_string(&asked).unwrap();
+    std::fs::remove_file(&asked).unwrap();
+    assert_eq!(requests.lines().collect::<Vec<_>>(), ["start", r#"{"Decompile":1}"#, "start", r#"{"Decompile":1}"#, r#"{"Decompile":3}"#]);
 }
 
 /// A child whose parent is killed exits, though its stdin stays open as it does while the

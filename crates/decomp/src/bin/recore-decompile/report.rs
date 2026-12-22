@@ -1,5 +1,7 @@
 //! The files a corpus run writes.
 
+use std::collections::BTreeSet;
+
 use recore_decomp::isolate::{FunctionRecord, Status};
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +13,15 @@ pub struct BinaryReport {
     pub fragments_skipped: usize,
     /// Sorted by address.
     pub functions: Vec<FunctionRecord>,
+}
+
+impl BinaryReport {
+    /// The functions the decompiler failed on, or crashed on at any try. Whether a second try works
+    /// can depend on what the worker decompiled before, so a crash counts though one did.
+    pub fn failed(&self) -> BTreeSet<u64> {
+        let failed = self.functions.iter().filter(|record| matches!(record.status, Status::Error | Status::Crash)).map(|record| record.addr);
+        failed.chain(self.functions.iter().flat_map(|record| record.crashed.iter().copied())).collect()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug)]

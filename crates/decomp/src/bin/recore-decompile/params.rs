@@ -2,7 +2,7 @@
 //! what its parameters, its return and the globals it uses are, with the debug info of each
 //! binary.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -522,8 +522,7 @@ fn counted(base: &BinaryReport, head: &BinaryReport, debug: &DebugInfo, typed: &
     let mut units = Units::default();
     // Over every function: a decompiler that starts to fail drops functions from the ones both
     // runs finished. A timeout depends on the load and is left out.
-    let failed = |report: &BinaryReport| -> BTreeSet<u64> { report.functions.iter().filter(|r| matches!(r.status, Status::Error | Status::Crash)).map(|r| r.addr).collect() };
-    let (base_failed, head_failed) = (failed(base), failed(head));
+    let (base_failed, head_failed) = (base.failed(), head.failed());
     for &function in base_failed.union(&head_failed) {
         units[2].push(Unit { function, base: usize::from(base_failed.contains(&function)), head: usize::from(head_failed.contains(&function)) });
     }
@@ -664,9 +663,6 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
     }
     let measures: Vec<&str> = worse.iter().map(|w| w.0).collect();
     let fails = format!("{} is worse than {}: {}", head_dir.display(), base_dir.display(), measures.join(", "));
-    // A decompiler that fails on more functions is broken, not a knock-on of a right change, and
-    // the functions it failed on drop out of every other count.
-    anyhow::ensure!(!measures.contains(&FAILED), fails);
     // In the form `recore-corpus compare` prints a loss, which a line of bench/accepted-losses.txt names.
     let name = |path: &Path| path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let run = format!("{}/{}", debug_dir.parent().map(name).unwrap_or_default(), name(head_dir));
@@ -676,6 +672,9 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
     for (measure, base, head) in worse {
         println!("Worse: {run} {measure} {base} -> {head} ({:+})", head as i64 - base as i64);
     }
+    // A decompiler that fails on more functions is broken, not a knock-on of a right change, and
+    // the functions it failed on drop out of every other count.
+    anyhow::ensure!(!measures.contains(&FAILED), fails);
     eprintln!("{fails}");
     std::process::exit(LOSSES_ONLY)
 }
@@ -724,6 +723,11 @@ mod tests {
         let mut head = run(&[(0x10, Status::Crash, 0, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, false)]);
         head.functions[0].after_failure = true;
         assert_eq!(totals(counted(&base, &head, &debug, &typed)).1[2], 1);
+        // So does one that crashed ahead of its caller or was saved by a second try, though every
+        // function has a result.
+        let mut head = run(&[(0x10, Status::Ok, 1, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, false)]);
+        head.functions[0].crashed = vec![0x10, 0x40];
+        assert_eq!(totals(counted(&base, &head, &debug, &typed)).1[2], 2);
     }
 
     #[test]

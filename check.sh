@@ -19,8 +19,10 @@
 # Where a corpus has DWARF, the decompiler's signatures are scored too: a fixed sample of each
 # binary's functions, each one's parameter count, whether it returns a value, and what its
 # parameters, its return and the globals it uses are (a number, a float or a pointer, and its
-# size), held against the
-# base's decompiler on the same functions with `recore-decompile params --against`.
+# size), held against the base's decompiler on the same functions with
+# `recore-decompile params --against`. Of a raw kernel, the corpora corpus-kernel-*-raw, every
+# function its debug file lists is scored and not a sample, and so are the struct members its C
+# names, with `recore-decompile members --against`.
 #
 # Last, `recore-bench ratchet` counts the instructions of what an agent waits for on the
 # benchmark set, and fails when a count grew past bench/budget.json.
@@ -115,9 +117,18 @@ analyze() {
 }
 # signatures <corpus>: decompiles the sample of each binary with this checkout's decompiler and
 # the base's, scores it, and compares the two over the functions both decompiled in time. Shards
-# of 25 split the largest binaries over several processes.
+# of 25 split the largest binaries over several processes. A raw kernel is decompiled whole. Its
+# functions come from the debug file too, so that a function the analysis finds or loses moves no
+# other to another shard, where its C can differ. Loading a kernel takes seconds, so its shards are
+# large. No function of the kernels takes a third of the limit on an idle machine.
 signatures() {
-  local in="$1" sample=(--sample "$SIGNATURE_SAMPLE" --debug-dir "$1/debug" --timeout 5 --shard 25 --jobs "$CORES")
+  local in="$1" sample=(--debug-dir "$1/debug" --jobs "$CORES") scores=(params) score
+  if [[ "$corpus" == corpus-kernel-*-raw ]]; then
+    sample+=(--sample 1000000 --timeout 30 --shard 9000 --members)
+    scores+=(members)
+  else
+    sample+=(--sample "$SIGNATURE_SAMPLE" --timeout 5 --shard 25)
+  fi
   # A report left from an earlier run would pass for this one's.
   rm -rf "$out/signatures"
   "$build/recore-decompile" corpus "$in/bin" "$out/signatures" "${sample[@]}" >"$out/signatures.log" 2>&1
@@ -132,10 +143,12 @@ signatures() {
   if [ -n "$against" ] && [[ "$("$base/bin/recore-decompile" corpus --help)" != *--sample* ]]; then
     echo "$out/signatures: the base's decompiler takes no --sample, so nothing to compare with"
   elif [ -n "$against" ]; then
-    # Made again if this checkout samples differently.
+    # Made again if this checkout decompiles others, or with other limits.
     once "$base_out/signatures" "${sample[*]}" base_signatures "$in" "${sample[@]}"
-    echo "$out/signatures against $base_out/signatures"
-    compared "$out/signatures" "$build/recore-decompile" params "$out/signatures" "$in/debug" --against "$base_out/signatures"
+    for score in "${scores[@]}"; do
+      echo "$out/signatures against $base_out/signatures"
+      compared "$out/signatures" "$build/recore-decompile" "$score" "$out/signatures" "$in/debug" --against "$base_out/signatures"
+    done
   fi
 }
 # compared <dir> <command>...: prints what the comparison of <dir> with the base's says. Exit
@@ -156,8 +169,8 @@ base_signatures() {
   shift
   "$base/bin/recore-decompile" corpus "$in/bin" "$base_out/signatures" "$@" >"$base_out/signatures.log" 2>&1
 }
-# Functions of each binary whose signatures are scored: enough to see a change that reaches many
-# functions, few enough to keep the run short.
+# Functions of each binary whose signatures are scored, of any but a raw kernel: enough to see a
+# change that reaches many functions, few enough to keep the run short.
 SIGNATURE_SAMPLE=100
 # One decompiler per core. Two on the threads of one core take twice as long each and finish no
 # sooner, and twice as many reach the time limit.
