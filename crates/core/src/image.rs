@@ -209,10 +209,10 @@ pub struct Image {
     /// `[start, end)` of the code a Linux kernel's alternatives keep among its code to write over
     /// other code, which never runs where it lies, sorted (see [`crate::kernel`]).
     pub replacement_code: Vec<(u64, u64)>,
-    /// The traps that execution goes on after, sorted: the `WARN()`s of a Linux kernel or
-    /// module, which its `__bug_table` lists. Such a trap after a call does not say that the call
-    /// never returns, as other traps do.
-    pub resuming_traps: Vec<u64>,
+    /// The traps that the `BUG()`s and `WARN()`s of a Linux kernel or module wrote, sorted, which
+    /// its `__bug_table` lists. Such a trap after a call does not say that the call never returns,
+    /// as one the compiler adds does.
+    pub bug_traps: Vec<u64>,
     /// The managed program of a Unity IL2CPP build, read from the `global-metadata.dat` that
     /// ships with it.
     pub il2cpp: Option<std::sync::Arc<crate::il2cpp::Il2Cpp>>,
@@ -248,7 +248,7 @@ impl Image {
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
             replacement_code: Vec::new(),
-            resuming_traps: Vec::new(),
+            bug_traps: Vec::new(),
             il2cpp: None,
         }
     }
@@ -380,7 +380,7 @@ impl Image {
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
             replacement_code: Vec::new(),
-            resuming_traps: Vec::new(),
+            bug_traps: Vec::new(),
             il2cpp: None,
         };
         match machine {
@@ -406,9 +406,9 @@ impl Image {
         index > 0 && addr < self.zero_filled[index - 1].1
     }
 
-    /// Whether the trap at `addr` is one that execution goes on after.
-    pub fn resumes_after(&self, addr: u64) -> bool {
-        self.resuming_traps.binary_search(&addr).is_ok()
+    /// Whether the trap at `addr` is one a `BUG()` or `WARN()` wrote.
+    pub fn is_bug_trap(&self, addr: u64) -> bool {
+        self.bug_traps.binary_search(&addr).is_ok()
     }
 
     pub fn is_code(&self, addr: u64) -> bool {

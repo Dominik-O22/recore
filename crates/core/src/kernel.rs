@@ -7,8 +7,8 @@
 //! - `.altinstructions` lists each alternative: instructions the kernel overwrites with others
 //!   on a CPU that has some feature. arm64 since 5.10 assembles the others into the code
 //!   section, after the function, where they never run.
-//! - `__bug_table` lists the trap of each `BUG()` and `WARN()`. After a warning's, the kernel
-//!   goes on.
+//! - `__bug_table` lists the trap of each `BUG()` and `WARN()`, which the source wrote and not the
+//!   compiler.
 //!
 //! Built with Clang's kCFI, a kernel or module also puts the hash of a function's type in the
 //! word before each function whose address it takes, where a call through a pointer checks it.
@@ -30,17 +30,14 @@ const JUMP_ENTRY: u64 = 24;
 /// fields, the CPU feature, then the length of each in bytes.
 const ALT_INSTR: usize = 12;
 
-/// The layouts of `struct bug_entry` with relative pointers, as arm64 and x86-64 build it, as
-/// (entry size, offset of the flags). Each opens with the offset of the trap from the entry;
-/// built with `CONFIG_DEBUG_BUGVERBOSE`, the file name's offset and the line follow it.
-const BUG_ENTRIES: [(usize, usize); 2] = [(12, 10), (8, 4)];
-
-/// The flag of a `bug_entry` that a `WARN()` made.
-const BUGFLAG_WARNING: u16 = 1;
+/// The sizes of `struct bug_entry` with relative pointers, as arm64 and x86-64 build it. Each
+/// opens with the offset of the trap from the entry and ends with flags; built with
+/// `CONFIG_DEBUG_BUGVERBOSE`, the file name's offset and the line come between.
+const BUG_ENTRIES: [usize; 2] = [12, 8];
 
 /// Reads the tables an ELF or raw `image` has into what the analysis reads: drops the pointers
 /// `__jump_table` relocates from `relative_targets`, and sets `replacement_code` and
-/// `resuming_traps`. A table whose layout the reader cannot establish is left unread. It says
+/// `bug_traps`. A table whose layout the reader cannot establish is left unread. It says
 /// whether an arm64 image is a kernel's, `kernel_image`, and where no mapping symbol marks data
 /// among such a kernel's code, the kCFI hashes become `marked_data`.
 pub(crate) fn read(image: &mut Image) {
@@ -57,7 +54,7 @@ pub(crate) fn read(image: &mut Image) {
             image.marked_data = kcfi_hashes(image);
         }
     }
-    image.resuming_traps = warnings(image);
+    image.bug_traps = bug_traps(image);
 }
 
 fn section<'a>(image: &'a Image, name: &str) -> Option<&'a Section> {
@@ -100,9 +97,9 @@ fn replacements(image: &Image) -> Vec<(u64, u64)> {
     ranges
 }
 
-/// The traps of the warnings `__bug_table` lists, sorted. Of the layouts, the one where every
-/// entry finds a trap is the table's.
-fn warnings(image: &Image) -> Vec<u64> {
+/// The traps `__bug_table` lists, sorted. Of the layouts, the one where every entry finds a trap
+/// is the table's.
+fn bug_traps(image: &Image) -> Vec<u64> {
     let Some(table) = section(image, "__bug_table") else { return Vec::new() };
     let is_trap = |addr: u64| {
         let bytes = image.bytes_from(addr).unwrap_or_default();
@@ -114,25 +111,16 @@ fn warnings(image: &Image) -> Vec<u64> {
             _ => false,
         }
     };
-    let read = |(size, flags): (usize, usize)| {
+    let read = |size: usize| -> Option<Vec<u64>> {
         if !table.data.len().is_multiple_of(size) {
             return None;
         }
-        let mut warnings = Vec::new();
-        for (index, entry) in table.data.chunks_exact(size).enumerate() {
-            let trap = pointer(table.addr + (index * size) as u64, entry);
-            if !is_trap(trap) {
-                return None;
-            }
-            if u16::from_le_bytes([entry[flags], entry[flags + 1]]) & BUGFLAG_WARNING != 0 {
-                warnings.push(trap);
-            }
-        }
-        Some(warnings)
+        let entries = table.data.chunks_exact(size).enumerate();
+        entries.map(|(index, entry)| Some(pointer(table.addr + (index * size) as u64, entry)).filter(|&trap| is_trap(trap))).collect()
     };
-    let mut warnings = BUG_ENTRIES.into_iter().find_map(read).unwrap_or_default();
-    warnings.sort_unstable();
-    warnings
+    let mut traps = BUG_ENTRIES.into_iter().find_map(read).unwrap_or_default();
+    traps.sort_unstable();
+    traps
 }
 
 /// What arm64's Linux image header holds at 0x38: `ARM\x64`.
@@ -401,18 +389,20 @@ mod tests {
         assert_eq!(starts(&image), vec![TEXT, TEXT + 12]);
     }
 
-    /// `WARN()` calls a function that returns, then traps, and the kernel goes on after the trap.
-    /// After `BUG()`'s trap it does not: that trap still says the call before it never returns.
+    /// Three functions each call one that returns, then trap: a `WARN()`, a `BUG()`, and a trap no
+    /// table lists, which the compiler added. Only the last says that the call never returns.
     #[test]
-    fn a_warning_trap_says_nothing_of_the_call_before_it() {
-        let (warns, bugs, warned, failed) = (TEXT + 12, TEXT + 24, TEXT + 36, TEXT + 44);
-        let code =
-            [bl(TEXT, warns), bl(TEXT + 4, bugs), RET, bl(warns, warned), BRK_0X800, RET, bl(bugs, failed), BRK_0X800, RET, MOV_X0_1, RET, MOV_X0_0, RET];
+    fn a_trap_the_bug_table_lists_says_nothing_of_the_call_before_it() {
+        let [warns, bugs, traps, warned, failed, fatal] = [16, 28, 40, 52, 60, 68].map(|offset| TEXT + offset);
+        let calls = |from: u64, to: u64| [bl(from, to), BRK_0X800, RET];
+        let entered = [bl(TEXT, warns), bl(TEXT + 4, bugs), bl(TEXT + 8, traps), RET];
+        let returns = [MOV_X0_1, RET, MOV_X0_0, RET, MOV_X0_1, RET];
+        let code = [&entered[..], &calls(warns, warned), &calls(bugs, failed), &calls(traps, fatal), &returns].concat();
         let entry = |trap: u64, at: u64, flags: u16| [&(trap.wrapping_sub(at) as i32).to_le_bytes()[..], &[0; 6], &flags.to_le_bytes()].concat();
-        let table = [entry(warns + 4, TABLE, BUGFLAG_WARNING), entry(bugs + 4, TABLE + 12, 0)].concat();
+        let table = [entry(warns + 4, TABLE, 1), entry(bugs + 4, TABLE + 12, 0)].concat();
         let image = module(&code, "__bug_table", table, Vec::new());
-        assert_eq!(image.resuming_traps, vec![warns + 4]);
-        let noreturn: Vec<u64> = crate::analyze(&image).functions.iter().filter(|f| f.noreturn && [warned, failed].contains(&f.addr)).map(|f| f.addr).collect();
-        assert_eq!(noreturn, vec![failed]);
+        assert_eq!(image.bug_traps, vec![warns + 4, bugs + 4]);
+        let noreturn: Vec<u64> = crate::analyze(&image).functions.iter().filter(|f| f.noreturn && [warned, failed, fatal].contains(&f.addr)).map(|f| f.addr).collect();
+        assert_eq!(noreturn, vec![fatal]);
     }
 }

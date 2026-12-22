@@ -467,7 +467,7 @@ impl Layout {
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
             replacement_code: Vec::new(),
-            resuming_traps: Vec::new(),
+            bug_traps: Vec::new(),
             il2cpp: None,
         };
         // A raw image may be a kernel's, which has no sections to name its tables, but whose
