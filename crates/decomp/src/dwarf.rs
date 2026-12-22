@@ -673,6 +673,11 @@ impl<'a> Reader<'a> {
                 return id;
             }
         }
+        // The engine has a type of its own by some names, as a kernel's typedef of `_Bool` is
+        // called `bool`: such a typedef is what it stands for.
+        if self.types.is_taken(&name) {
+            return self.type_of(die);
+        }
         let (id, fill) = self.types.named(Named::Typedef, &name, 0);
         if fill {
             self.seen.insert(die, id);

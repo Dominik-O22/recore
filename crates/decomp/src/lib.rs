@@ -9,6 +9,8 @@
 //! Results can depend on what a session decompiled earlier, because the globals a function
 //! refers to become symbols that later functions see.
 
+pub mod btf;
+mod compiled;
 pub mod dwarf;
 pub mod facts;
 mod ffi;
@@ -316,6 +318,8 @@ pub struct Param {
     pub type_name: String,
     /// Register name (`RDI`, `XMM0_Qa`) or `stack:0x8`.
     pub storage: String,
+    /// The name its prototype was declared with, empty for one without.
+    pub name: String,
     pub size: u32,
     pub kind: Kind,
 }
@@ -1081,7 +1085,7 @@ impl Session {
             let text = |ptr| CStr::from_ptr(ptr).to_string_lossy().into_owned();
             let params = slice(out.params, out.param_count)
                 .iter()
-                .map(|p| Param { type_name: text(p.type_name), storage: text(p.storage), size: p.size, kind: Kind::from_raw(p.kind) })
+                .map(|p| Param { type_name: text(p.type_name), storage: text(p.storage), name: text(p.name), size: p.size, kind: Kind::from_raw(p.kind) })
                 .collect();
             let mut targets = slice(out.jump_targets, slice(out.jump_counts, out.jump_table_count).iter().sum());
             let jump_tables = slice(out.jump_addrs, out.jump_table_count)

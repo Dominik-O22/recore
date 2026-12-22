@@ -55,8 +55,19 @@ fn each_load_says_the_member_and_the_structs_around_it() {
     ];
     let accesses = session(&words, "extern uint8 f(file *owner, list_head *entry);");
     let said: Vec<String> = accesses.iter().map(spelled).collect();
-    // The second value of a pair comes second, and the entry before `entry` is no member of it.
-    assert_eq!(said, ["0x1000 dentry: file+16 path+8", "0x1004 next: file+24 list_head+0", "0x1004 prev: file+32 list_head+8", "0x1008 index next: list_head+0"]);
+    // The second value of a pair comes second, and what lies before `entry` is no member of it.
+    assert_eq!(said, ["0x1000 dentry: file+16 path+8", "0x1004 next: file+24 list_head+0", "0x1004 prev: file+32 list_head+8", "0x1008 : "]);
+}
+
+#[test]
+fn a_run_time_index_says_that_it_steps() {
+    let words = [
+        0x8b01_1008, // add x8, x0, x1, lsl #4
+        0xf940_0500, // ldr x0, [x8, #0x8]
+        0xd65f_03c0, // ret
+    ];
+    let accesses = session(&words, "extern list_head * f(list_head *entries, uint8 at);");
+    assert_eq!(accesses.iter().map(spelled).collect::<Vec<_>>(), ["0x1004 index prev: list_head+8"]);
 }
 
 #[test]
@@ -91,7 +102,7 @@ fn a_bitfield_goes_by_the_name_the_c_prints() {
         0xd65f_03c0, // ret
     ];
     let accesses = session(&words, "extern uint4 f(flags *owner, flags *other);");
-    assert_eq!(accesses.iter().map(spelled).collect::<Vec<_>>(), ["0x1000 late: flags+8", "0x1008 high: flags+0", "0x1010 index count: flags+4"]);
+    assert_eq!(accesses.iter().map(spelled).collect::<Vec<_>>(), ["0x1000 late: flags+8", "0x1008 high: flags+0", "0x1010 : "]);
 }
 
 #[test]

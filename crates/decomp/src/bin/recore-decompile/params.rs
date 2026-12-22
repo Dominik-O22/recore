@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use object::Object;
 use recore::image::Machine;
-use recore_decomp::dwarf::{self, DebugInfo};
+use recore_decomp::dwarf::{self, DebugInfo, Defined, Entry};
 use recore_decomp::isolate::{FunctionRecord, Status};
 use recore_decomp::types::{Base, Type, TypeId, Types};
 use recore_decomp::{Kind, Shape};
@@ -120,6 +120,7 @@ fn spelled(shape: Shape) -> String {
 /// What the debug information says each function's parameters and return are, and each global.
 #[derive(Default)]
 struct Typed {
+    machine: Option<Machine>,
     /// By address: each parameter's shape, and the return's.
     functions: BTreeMap<u64, (Vec<Option<Shape>>, Option<Shape>)>,
     /// By address, the globals that have a shape: a struct or an array has none.
@@ -149,7 +150,7 @@ impl Typed {
             })
             .collect();
         let globals = types.globals.iter().filter_map(|global| Some((global.addr, shape(&types, global.kind, false)?))).collect();
-        Ok(Typed { functions, globals })
+        Ok(Typed { machine: Some(machine), functions, globals })
     }
 
     /// Whether `found`, what a function takes the global at `addr` for, is what the debug
@@ -215,6 +216,54 @@ impl Typed {
     }
 }
 
+/// The parameters DWARF lists of the functions of an arm64 binary, by whether the decompiler gives
+/// the register each arrives in the name DWARF gives it. A prototype is the source's, and a
+/// function the linker dropped an argument of takes the ones after it a register earlier: then
+/// what the source lists and what the code does disagree, and this scores the code.
+#[derive(Default, Clone, Copy, PartialEq, Debug)]
+struct Arrivals {
+    right: usize,
+    /// The register has the name of another parameter.
+    wrong: usize,
+    /// It is no parameter in the C, or one the decompiler numbered.
+    unnamed: usize,
+    /// DWARF does not say where the parameter arrives, or it is nowhere.
+    unknown: usize,
+}
+
+impl Arrivals {
+    /// Of `defined`, what DWARF says a function takes, against `record`, its result.
+    fn of(defined: &Defined, record: &FunctionRecord) -> Arrivals {
+        // A 32-bit parameter is stored in a `w` register.
+        let number = |storage: &str| storage.strip_prefix(['x', 'w'])?.parse::<u16>().ok();
+        // A parameter without a name in the prototype is numbered.
+        let numbered = |name: &str| name.is_empty() || name.strip_prefix("param_").is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()));
+        let mut counts = Arrivals::default();
+        for param in defined.params.iter().filter(|param| !param.name.is_empty()) {
+            let Some(Entry::Register(register @ 0..=7) | Entry::Address(register @ 0..=7)) = param.entry else {
+                counts.unknown += 1;
+                continue;
+            };
+            let at = record.storage.iter().position(|storage| number(storage) == Some(register));
+            match at.and_then(|at| record.names.get(at)).filter(|name| !numbered(name)) {
+                Some(name) if *name == param.name => counts.right += 1,
+                Some(_) => counts.wrong += 1,
+                None => counts.unnamed += 1,
+            }
+        }
+        counts
+    }
+}
+
+impl std::ops::AddAssign for Arrivals {
+    fn add_assign(&mut self, other: Arrivals) {
+        self.right += other.right;
+        self.wrong += other.wrong;
+        self.unnamed += other.unnamed;
+        self.unknown += other.unknown;
+    }
+}
+
 /// Counts for one group of functions.
 #[derive(Default, Clone)]
 struct Tally {
@@ -229,6 +278,9 @@ struct Tally {
     returns_compared: usize,
     returns_matched: usize,
     types: Shapes,
+    arrivals: Arrivals,
+    /// Functions with a parameter that arrives in a register the C names as another.
+    shifted: Vec<String>,
     /// What was taken for what, as [`Typed::score`] words it.
     type_misses: BTreeMap<String, usize>,
     /// Variadic functions, which are left out of the comparison.
@@ -250,6 +302,8 @@ impl Tally {
         self.returns_compared += other.returns_compared;
         self.returns_matched += other.returns_matched;
         self.types += other.types;
+        self.arrivals += other.arrivals;
+        self.shifted.extend(other.shifted.iter().cloned());
         for (miss, count) in &other.type_misses {
             *self.type_misses.entry(miss.clone()).or_default() += count;
         }
@@ -276,8 +330,16 @@ impl Tally {
     }
 }
 
-fn tally(report: &BinaryReport, debug: &DebugInfo, typed: &Typed) -> Tally {
+fn tally(report: &BinaryReport, debug: &DebugInfo, typed: &Typed, defined: &BTreeMap<u64, Defined>) -> Tally {
     let mut tally = Tally::default();
+    for record in report.functions.iter().filter(|record| record.status == Status::Ok) {
+        let Some(defined) = defined.get(&record.addr) else { continue };
+        let arrivals = Arrivals::of(defined, record);
+        tally.arrivals += arrivals;
+        if arrivals.wrong > 0 {
+            tally.shifted.push(format!("{} {:#x} {}", report.name, record.addr, debug.symbols.get(&record.addr).map_or("", String::as_str)));
+        }
+    }
     for record in report.functions.iter().filter(|record| record.status == Status::Ok) {
         tally.types += typed.score(record, &mut tally.type_misses);
     }
@@ -355,7 +417,10 @@ pub fn compare(out_dir: &Path, debug_dir: &Path, jobs: usize, list: usize) -> Re
                         if !debug_path.exists() {
                             return Ok(None);
                         }
-                        let tally = tally(&report, &DebugInfo::load(&debug_path)?, &Typed::load(&debug_path)?);
+                        let typed = Typed::load(&debug_path)?;
+                        // Where parameters arrive is scored for arm64 alone.
+                        let defined = if typed.machine == Some(Machine::Aarch64) { dwarf::located(&debug_path, Machine::Aarch64, &[])?.functions } else { BTreeMap::new() };
+                        let tally = tally(&report, &DebugInfo::load(&debug_path)?, &typed, &defined);
                         Ok(Some((report.name, tally)))
                     };
                     match one() {
@@ -383,6 +448,8 @@ pub fn compare(out_dir: &Path, debug_dir: &Path, jobs: usize, list: usize) -> Re
     println!("return types: {returns_matched} of {returns} match ({:.1}%)", 100.0 * returns_matched as f64 / returns.max(1) as f64);
     println!("of the parameters, pointers: {pointers_matched} of {pointers} match ({:.1}%), and the decompiler calls {pointers_claimed} one", 100.0 * pointers_matched as f64 / pointers.max(1) as f64);
     println!("global types, a use in each function: {globals_matched} of {globals} match ({:.1}%)", 100.0 * globals_matched as f64 / globals.max(1) as f64);
+    let Arrivals { right, wrong, unnamed, unknown } = total.arrivals;
+    println!("arm64 parameters by the register they arrive in: {right} named as DWARF names them, {wrong} named as another in {} functions, {unnamed} without a name; {unknown} whose register the DWARF does not say or this does not read", total.shifted.len());
     for (group, tally) in &groups {
         tally.print(group);
     }
@@ -406,6 +473,9 @@ pub fn compare(out_dir: &Path, debug_dir: &Path, jobs: usize, list: usize) -> Re
     // An even sample across the corpus, since the list is sorted by binary.
     for line in total.mismatches.iter().step_by((total.mismatches.len() / list.max(1)).max(1)).take(list) {
         println!("  {line}");
+    }
+    for line in total.shifted.iter().step_by((total.shifted.len() / list.max(1)).max(1)).take(list) {
+        println!("  named as another: {line}");
     }
     Ok(())
 }
@@ -667,6 +737,23 @@ mod tests {
         let (base_total, head_total, lines) = moved(&[("b".into(), units, both)], 1);
         assert_eq!((base_total, head_total), (1, 1));
         assert_eq!(lines, ["  even    returns a value or not right   1 -> 1 (+0)", "            by function: 1 better, 1 worse (b 0x10)"]);
+    }
+
+    #[test]
+    fn a_parameter_counts_by_the_register_it_arrives_in() {
+        let param = |name: &str, entry| dwarf::Parameter { name: name.into(), kind: recore_decomp::types::VOID, entry };
+        // `cmd` is dropped, so `arg` and `thread` arrive one register earlier than listed.
+        let defined = Defined { returns: recore_decomp::types::VOID, params: vec![param("filp", Some(Entry::Register(0))), param("cmd", None), param("arg", Some(Entry::Register(1))), param("thread", Some(Entry::Register(2)))] };
+        let record = |names: &[&str], storage: &[&str]| FunctionRecord {
+            storage: storage.iter().map(|&register| register.into()).collect(),
+            names: names.iter().map(|&name| name.into()).collect(),
+            ..FunctionRecord::failed(0x10, Status::Ok, String::new(), 0.0)
+        };
+        let source = record(&["filp", "cmd", "arg", "thread"], &["x0", "w1", "x2", "x3"]);
+        assert_eq!(Arrivals::of(&defined, &source), Arrivals { right: 1, wrong: 2, unnamed: 0, unknown: 1 });
+        let compiled = record(&["filp", "param_2", "thread"], &["x0", "x1", "x2"]);
+        assert_eq!(Arrivals::of(&defined, &compiled), Arrivals { right: 2, wrong: 0, unnamed: 1, unknown: 1 });
+        assert_eq!(Arrivals::of(&defined, &record(&[], &["x0", "x1", "x2"])), Arrivals { right: 0, wrong: 0, unnamed: 3, unknown: 1 });
     }
 
     #[test]

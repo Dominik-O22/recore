@@ -40,6 +40,7 @@ AttributeId ATTRIB_SIGNED = AttributeId("signed",57);
 AttributeId ATTRIB_STRUCTALIGN = AttributeId("structalign",58);
 AttributeId ATTRIB_UTF = AttributeId("utf",59);
 AttributeId ATTRIB_VARLENGTH = AttributeId("varlength",60);
+AttributeId ATTRIB_ELEMENT = AttributeId("element",400);	// recore: far from the numbers upstream gives out
 
 //ElementId ELEM_ABSOLUTE_MAX_ALIGNMENT = ElementId("absolute_max_alignment", 37);
 //ElementId ELEM_BITFIELD_PACKING = ElementId("bitfield_packing", 38);
@@ -645,6 +646,10 @@ void Datatype::decodeBasic(Decoder &decoder)
       if (decoder.readBool())
 	flags |= type_incomplete;
     }
+    else if (attrib == ATTRIB_ELEMENT) {	// recore: see Datatype::isElement
+      if (decoder.readBool())
+	flags |= array_element;
+    }
   }
   if (size < 0)
     throw LowlevelError("Bad size for type "+name);
@@ -1221,6 +1226,24 @@ bool TypePointer::isPtrsubMatching(int8 off,int8 extra,int8 multiplier) const
   extra = AddrSpace::addressToByteInt(extra, wordsize);
   multiplier = AddrSpace::addressToByteInt(multiplier,wordsize);
   return ptrto->isOffsetValid(off, extra, multiplier);
+}
+
+/// recore: A constant step out of a struct reaches what the struct is a member of, as a downcast and
+/// `container_of` do, far more often than another element of an array of it. A data-type that is
+/// known to lie in arrays and in nothing else is the exception, up to 64 KB ahead and 4 KB back.
+/// Further back is most often the address of the table the element lies in, taken from the pointer
+/// for the element's index, which is small in a program that is linked at 0.
+/// \param off is the offset in bytes
+/// \return \b true if \b this points to a struct or union of known size that does not have the offset
+/// and is no element of an array
+bool TypePointer::isLeftBy(int8 off) const
+
+{
+  type_metatype meta = ptrto->getMetatype();
+  if (meta != TYPE_STRUCT && meta != TYPE_UNION) return false;
+  if (ptrto->isVariableLength() || ptrto->getAlignSize() == 0) return false;
+  if (ptrto->isElement() && off > -0x1000 && off < 0x10000) return false;
+  return off < 0 || off >= ptrto->getAlignSize();
 }
 
 Datatype *TypePointer::resolveInFlow(PcodeOp *op,int4 slot)
@@ -3109,6 +3132,21 @@ bool TypePointerRel::isPtrsubMatching(int8 off,int8 extra,int8 multiplier) const
   return (iOff >= 0 && iOff <= parent->getSize());
 }
 
+/// recore: The container can hold an array of what \b this points to. A step that stays in it is one
+/// to another element.
+bool TypePointerRel::isLeftBy(int8 off) const
+
+{
+  if (!TypePointer::isLeftBy(off)) return false;
+  int8 cur = offset;
+  for(Datatype *dt=parent;dt != (Datatype *)0;dt=dt->getSubType(cur,&cur)) {
+    if (dt->getMetatype() == TYPE_ARRAY && ((TypeArray *)dt)->getBase() == ptrto)
+      return cur + off < 0 || cur + off >= dt->getSize();
+    if (cur < 0 || cur >= dt->getSize()) break;
+  }
+  return true;
+}
+
 /// \brief Given a containing data-type and offset, find the "pointed to" data-type suitable for a TypePointerRel
 ///
 /// The biggest contained data-type that starts at the exact offset is returned. If the offset is negative
@@ -3324,12 +3362,6 @@ void TypeCode::encode(Encoder &encoder) const
   if (proto != (FuncProto *)0)
     proto->encode(encoder);
   encoder.closeElement(ELEM_TYPE);
-}
-
-bool TypeCode::isOffsetValid(int8 off,int8 extra,int8 multiplier) const
-
-{
-  return (extra >= 0);		// Valid for any non-negative offset
 }
 
 /// \param decoder is the stream decoder

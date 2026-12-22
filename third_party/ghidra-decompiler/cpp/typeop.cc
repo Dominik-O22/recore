@@ -1245,6 +1245,11 @@ Datatype *TypeOpIntAdd::propagateAddIn2Out(Datatype *alttype,TypeFactory *typegr
   int8 parentOff;
   if (command != 3) {
     int8 typeOffset = AddrSpace::addressToByteInt(offset,pointer->getWordSize());
+    // recore: a constant that leads out of the struct says nothing of what is there, unless the
+    // pointer knows its container. A PTRADD has been found to step over elements: see
+    // AddTreeState::calcSubtype.
+    if (op->code() == CPUI_INT_ADD && !pointer->isPointerRel() && pointer->isLeftBy(sign_extend(typeOffset,8*pointer->getSize()-1)))
+      return (Datatype *)0;
     bool allowWrap = (op->code() != CPUI_PTRSUB);
     do {
       pointer = pointer->downChain(typeOffset,parent,parentOff,allowWrap,*typegrp);

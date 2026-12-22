@@ -730,6 +730,9 @@ void BitFieldInsertTransform::foldPtrsub(PcodeOp *loadOp) const
   if (!vn->isWritten()) return;
   PcodeOp *ptrsub = vn->getDef();
   if (ptrsub->code() != CPUI_PTRSUB) return;
+  // recore: The printer leaves out only a PTRSUB to where the value lies in the struct with the
+  // bitfields. One that leads to that struct is printed, and needs its casts.
+  if ((int4)ptrsub->getIn(1)->getOffset() != initialOffset) return;
   list<PcodeOp *>::const_iterator iter;
   for(iter=vn->beginDescend();iter!=vn->endDescend();++iter) {
     PcodeOp *op = *iter;
@@ -1594,6 +1597,9 @@ void BitFieldPullTransform::foldPtrsub(PcodeOp *loadOp) const
   if (!vn->isWritten()) return;
   PcodeOp *ptrsub = vn->getDef();
   if (ptrsub->code() != CPUI_PTRSUB) return;
+  // recore: The printer leaves out only a PTRSUB to where the value lies in the struct with the
+  // bitfields. One that leads to that struct is printed, and needs its casts.
+  if ((int4)ptrsub->getIn(1)->getOffset() != initialOffset) return;
   list<PcodeOp *>::const_iterator iter;
   for(iter=vn->beginDescend();iter!=vn->endDescend();++iter) {
     PcodeOp *op = *iter;

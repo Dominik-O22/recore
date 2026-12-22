@@ -14,6 +14,9 @@ use std::path::{Path, PathBuf};
 use object::{Object, ObjectSection};
 use recore::Image;
 use recore::image::Format;
+use recore::report::Analysis;
+
+use crate::compiled::{Compiled, Compiler};
 
 /// An index into [`Types::types`].
 pub type TypeId = u32;
@@ -106,6 +109,9 @@ pub struct Types {
     /// needs. Code compiled from C or Rust also reaches globals through pointers the engine
     /// reads from memory.
     pub globals_by_reference: bool,
+    /// Whether a function with a name has the prototype the source gives that name, as BTF lists
+    /// them, which need not be what the function at the address was compiled to take.
+    pub functions_by_name: bool,
     /// Bytes in a pointer.
     pub pointer: u64,
     /// The named types so far, by name, with their kind and size. The engine knows a type by
@@ -113,8 +119,9 @@ pub struct Types {
     names: HashMap<String, (TypeId, Named, u64)>,
 }
 
-/// The entry every table starts with.
+/// The entries every table starts with: `void`, and eight bytes of which nothing is known.
 pub const VOID: TypeId = 0;
+pub const UNKNOWN: TypeId = 1;
 
 /// The size recorded for a name the engine has from the start, which no type may take.
 const TAKEN: u64 = u64::MAX;
@@ -125,7 +132,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, pointer, names }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, pointer, names }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
@@ -222,6 +229,12 @@ impl Types {
         &self.types[self.resolve(id) as usize]
     }
 
+    /// The function at `addr`, if the table gives it a prototype.
+    pub fn function_at(&self, addr: u64) -> Option<&Function> {
+        let index = self.functions.binary_search_by_key(&addr, |function| function.addr).ok()?;
+        Some(&self.functions[index])
+    }
+
     /// The entry `id` stands for behind any aliases and typedefs.
     pub fn untypedef(&self, id: TypeId) -> TypeId {
         let mut id = self.resolve(id);
@@ -310,11 +323,73 @@ fn base_name(base: Base, size: u64) -> String {
     }
 }
 
+/// For each entry, whether it is a struct or union whose pointers step over an array of it: the
+/// table has an array of it, or it is a union, and no struct or union has it as a member. A step
+/// off a pointer to any other reaches what lies around it, as `container_of` does, or behind it.
+///
+/// A union that is in nothing is what a stack or a program is made of, as yacc's `YYSTYPE` and
+/// Lua's `StackValue` are, and memory from an allocator is no array the table shows. A struct that
+/// holds an array of no size is left out: what follows it is most often what that array holds.
+///
+/// This reads the whole table, and not what a session has been given of it, so that the C of a
+/// function does not depend on the functions decompiled before it.
+fn elements(types: &Types) -> Vec<bool> {
+    let mut in_array: Vec<bool> = types.types.iter().map(|kind| matches!(kind, Type::Composite { union: true, .. })).collect();
+    let mut member = vec![false; types.types.len()];
+    // What an array holds, through arrays of arrays, or `id` itself if it is none.
+    let innermost = |id: TypeId| {
+        let id = types.untypedef(id);
+        std::iter::successors(Some(id), |&id| match types.get(id) {
+            Type::Array { element, .. } => Some(types.untypedef(*element)),
+            _ => None,
+        })
+        .take(16)
+        .last()
+        .filter(|&element| element != id)
+    };
+    for kind in &types.types {
+        match kind {
+            Type::Array { element, .. } => in_array[innermost(*element).unwrap_or_else(|| types.untypedef(*element)) as usize] = true,
+            Type::Composite { fields, .. } => {
+                for field in fields.iter().filter(|field| innermost(field.kind).is_none()) {
+                    member[types.untypedef(field.kind) as usize] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open = open_ended(types);
+    (0..types.types.len()).map(|id| in_array[id] && !member[id] && !open[id]).collect()
+}
+
+/// For each entry, whether it is a struct or union that holds an array of no size, itself or in a
+/// struct or union within it. Each pass goes at least one level further out, and the passes are
+/// few, so that no table makes this slow.
+fn open_ended(types: &Types) -> Vec<bool> {
+    let mut open = vec![false; types.types.len()];
+    for _ in 0..8 {
+        let mut more = false;
+        for (id, kind) in types.types.iter().enumerate() {
+            let Type::Composite { fields, .. } = kind else { continue };
+            if !open[id] && fields.iter().map(|field| types.untypedef(field.kind)).any(|kind| open[kind as usize] || matches!(types.get(kind), Type::Array { count: 0, .. })) {
+                open[id] = true;
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    open
+}
+
 /// Writes what a session is to know as the XML [`crate::Session::add_types`] takes. Every type
 /// is written once, the first time something refers to it, so a writer can be asked again and
 /// again for what the next functions need.
 pub struct Writer<'a> {
     types: &'a Types,
+    /// Per type: see [`elements`].
+    elements: Vec<bool>,
     /// Per type: its definition has been written.
     written: Vec<bool>,
     /// Structs and unions whose fields are still to be written.
@@ -339,7 +414,7 @@ impl<'a> Writer<'a> {
     /// A writer whose types the engine knows by numbers from `first_id` on, to keep them apart
     /// from those of another table given to the same session.
     pub fn numbered_from(types: &'a Types, first_id: u64) -> Writer<'a> {
-        Writer { types, written: vec![false; types.types.len()], pending: Vec::new(), function_types: HashMap::new(), first_id, known: HashMap::new(), labels: HashMap::new(), out: String::new() }
+        Writer { types, elements: elements(types), written: vec![false; types.types.len()], pending: Vec::new(), function_types: HashMap::new(), first_id, known: HashMap::new(), labels: HashMap::new(), out: String::new() }
     }
 
     /// Says that the struct at `id` prints as `label`. The engine still knows it by its name,
@@ -406,7 +481,8 @@ impl<'a> Writer<'a> {
                     // One only declared keeps size 0 in the engine too, as `void` has. At size 1
                     // the engine would print `p + 0xd8` for bytes past a pointer to it, which C
                     // reads as steps over elements.
-                    let _ = writeln!(self.out, r#"<type name="{}"{} id="{}" metatype="{meta}" size="{size}" incomplete="true"/>"#, escaped(name), self.label_attribute(id), self.ident(id));
+                    let element = if self.elements[id as usize] { r#" element="true""# } else { "" };
+                    let _ = writeln!(self.out, r#"<type name="{}"{} id="{}" metatype="{meta}" size="{size}" incomplete="true"{element}/>"#, escaped(name), self.label_attribute(id), self.ident(id));
                     self.pending.push(id);
                 }
             }
@@ -421,6 +497,16 @@ impl<'a> Writer<'a> {
             }
             Type::Typedef { name, target } => {
                 if !std::mem::replace(&mut self.written[id as usize], true) {
+                    // The engine drops a typedef of a function type, and with it every type that
+                    // names one, as a kernel's `proc_handler` is named: such a typedef is written
+                    // as a function type of its own name.
+                    if let Some(prototype) = self.function_behind(*target) {
+                        self.define_prototype(prototype);
+                        let _ = write!(self.out, r#"<functype name="{}" id="{}""#, escaped(name), self.ident(id));
+                        self.prototype(prototype);
+                        self.out.push_str("</functype>\n");
+                        return;
+                    }
                     self.define(*target);
                     let _ = write!(self.out, r#"<def name="{}" id="{}">"#, escaped(name), self.ident(id));
                     self.reference(*target);
@@ -440,6 +526,19 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+    }
+
+    /// The prototype a function type behind typedefs of it gives, if `id` is one.
+    fn function_behind(&self, mut id: TypeId) -> Option<&'a Prototype> {
+        let types = self.types;
+        for _ in 0..16 {
+            match types.get(id) {
+                Type::Typedef { target, .. } => id = *target,
+                Type::Function(prototype) => return Some(prototype),
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// A word for the type `id` in the name of a function type.
@@ -541,8 +640,9 @@ impl<'a> Writer<'a> {
             // The engine wants fields in order and rejects a struct with one that does not fit;
             // a field that overlaps the one before it, as an empty base class does, is left out.
             // A member with nothing in it, as an empty base class is, holds no data, and the
-            // engine faults on a struct that is all one such member.
-            let mut kept: Vec<&Field> = fields.iter().filter(|field| !field.name.is_empty() && !types.hollow(field.kind, 8)).collect();
+            // engine faults on a struct that is all one such member. A union of the engine holds
+            // no bitfield.
+            let mut kept: Vec<&Field> = fields.iter().filter(|field| !field.name.is_empty() && !types.hollow(field.kind, 8) && !(*union && field.bits.is_some())).collect();
             if !*union {
                 kept.sort_by_key(|field| (field.offset, field.bits.map_or(0, |bits| bits.0)));
             }
@@ -597,13 +697,11 @@ impl<'a> Writer<'a> {
         self.drain();
     }
 
-    /// Writes the prototype of `function` and the types it is built from.
-    pub fn function(&mut self, function: &Function) {
-        let types = self.types;
-        let Type::Function(prototype) = types.get(function.prototype) else { return };
+    /// Writes that the function at `addr` has `prototype`, and the types it is built from.
+    pub fn function(&mut self, addr: u64, prototype: &Prototype) {
         self.define_prototype(prototype);
         self.drain();
-        let _ = write!(self.out, r#"<function addr="{:x}""#, function.addr);
+        let _ = write!(self.out, r#"<function addr="{addr:x}""#);
         self.prototype(prototype);
         self.out.push_str("</function>\n");
     }
@@ -637,6 +735,8 @@ impl<'a> Writer<'a> {
 pub struct Importer<'a> {
     types: &'a Types,
     writer: Writer<'a>,
+    /// What says which prototypes hold for the code, for a kernel's.
+    compiler: Option<Compiler<'a>>,
     /// Functions that only jump to another one, as an incremental linker's stubs do, each with
     /// the function it jumps to, whose prototype is its own.
     stubs: HashMap<u64, u64>,
@@ -648,15 +748,20 @@ pub struct Importer<'a> {
 
 impl<'a> Importer<'a> {
     pub fn new(types: &'a Types, stubs: HashMap<u64, u64>) -> Importer<'a> {
-        Importer { types, writer: Writer::new(types), stubs, given: HashSet::new(), given_globals: HashSet::new() }
+        Importer { types, writer: Writer::new(types), compiler: None, stubs, given: HashSet::new(), given_globals: HashSet::new() }
+    }
+
+    /// Has each prototype that is a function's by its name alone checked against the function's
+    /// code: see [`crate::compiled`].
+    pub fn check_against(&mut self, image: &'a Image, analysis: &'a Analysis) {
+        self.compiler = self.types.functions_by_name.then(|| Compiler::new(image, analysis, self.types)).flatten();
     }
 
     /// What the debug information says about the function at `addr`, or about the function it
     /// only jumps to.
     pub fn describes(&self, addr: u64) -> Option<&'a Function> {
         let described = self.stubs.get(&addr).copied().unwrap_or(addr);
-        let index = self.types.functions.binary_search_by_key(&described, |function| function.addr).ok()?;
-        Some(&self.types.functions[index])
+        self.types.function_at(described)
     }
 
     /// Hands over what was written, reporting what the engine rejects on stderr.
@@ -713,7 +818,12 @@ impl<'a> Importer<'a> {
             if let Some(function) = self.describes(addr)
                 && self.given.insert(addr)
             {
-                self.writer.function(&Function { addr, ..function.clone() });
+                let compiled = self.compiler.as_mut().map_or(Compiled::AsDeclared, |compiler| compiler.prototype(self.types, function));
+                match (compiled, self.types.get(function.prototype)) {
+                    (Compiled::AsDeclared, Type::Function(prototype)) => self.writer.function(addr, prototype),
+                    (Compiled::As(prototype), _) => self.writer.function(addr, &prototype),
+                    _ => {}
+                }
             }
         }
         self.flush(session);
@@ -769,15 +879,15 @@ pub fn debug_file(path: &Path, image: &Image) -> Option<PathBuf> {
 }
 
 /// The types in the debug information of the image at `path`, if it has any that can be read,
-/// or else those of the managed program of an IL2CPP build, or else the prototypes an arm64
-/// kernel's or module's kCFI hashes name. Why debug information could not be read goes to stderr: the
-/// decompiler works without. [`DEBUG_VAR`] set to `off` keeps all three out.
+/// or else those of the managed program of an IL2CPP build, or else those of a Linux kernel:
+/// see [`kernel`]. Why debug information could not be read goes to stderr: the decompiler works
+/// without. [`DEBUG_VAR`] set to `off` keeps them all out.
 pub fn load(path: &Path, image: &Image) -> Option<Types> {
     if std::env::var(DEBUG_VAR).is_ok_and(|setting| setting == "off") {
         return None;
     }
     let Some(file) = debug_file(path, image) else {
-        return image.il2cpp.as_deref().map(crate::il2cpp::types).or_else(|| crate::kcfi::types(image).map(|(_, types)| types));
+        return image.il2cpp.as_deref().map(crate::il2cpp::types).or_else(|| kernel(image));
     };
     let loaded = if file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pdb")) {
         crate::pdb::types(&file, image)
@@ -785,4 +895,14 @@ pub fn load(path: &Path, image: &Image) -> Option<Types> {
         crate::dwarf::types(&file, image.machine)
     };
     loaded.map_err(|error| eprintln!("debug information in {file:?}: {error:#}")).ok()
+}
+
+/// The types a kernel's own BTF describes, with the prototypes of the functions its symbols name,
+/// and for the functions BTF has none for, the prototypes their kCFI hashes name; or for an arm64
+/// kernel or module without BTF, the latter alone. BTF wins where both give one: it is this
+/// build's, and names the parameters, where a hash names only a shape every kernel shares.
+fn kernel(image: &Image) -> Option<Types> {
+    let Some(mut types) = crate::btf::types(image) else { return crate::kcfi::types(image).map(|(_, types)| types) };
+    crate::kcfi::add(image, &mut types);
+    Some(types)
 }

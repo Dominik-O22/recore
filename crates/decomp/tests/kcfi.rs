@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use recore_decomp::Session;
 use recore_decomp::kcfi::{self, Spelling};
-use recore_decomp::types::{self, Importer};
+use recore_decomp::types::{self, Function, Importer, Named, Prototype, Type, Types, VOID};
 
 fn module() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/module-arm64.o")
@@ -54,6 +54,26 @@ fn unnamed() -> recore::Image {
 #[test]
 fn a_hash_names_the_function_after_ftraces_nops_without_a_symbol() {
     assert!(kcfi::hashes(&unnamed()).contains(&(0xffff_8000_0000_0258, 0x63df_1691)));
+}
+
+/// Two functions of one name, of which BTF lists one: the hash of the other says that it takes a
+/// `struct platform_device *`, and nothing disagrees with the name of the first.
+#[test]
+fn a_name_two_functions_have_gives_way_to_the_hash_of_one() {
+    let image = unnamed();
+    let entry = 0xffff_8000_0000_0258;
+    let prototypes = |names: [&str; 2]| {
+        let mut types = Types::new(8);
+        let (other, _) = types.named(Named::Struct, "usb_request", 0);
+        let pointer = types.add(Type::Pointer(other));
+        let prototype = types.add(Type::Function(Prototype { returns: VOID, params: vec![("req".into(), pointer)], variadic: false, convention: None }));
+        types.functions = [(entry, names[0]), (entry + 0x1000, names[1])].map(|(addr, name)| Function { addr, name: name.into(), prototype }).to_vec();
+        types.finish();
+        kcfi::add(&image, &mut types).expect("the hash names a prototype");
+        [entry, entry + 0x1000].map(|addr| types.function_at(addr).unwrap().prototype != prototype)
+    };
+    assert_eq!(prototypes(["probe", "probe"]), [true, false]);
+    assert_eq!(prototypes(["probe", "remove"]), [false, false]);
 }
 
 /// A `vmlinux` is no module. The hash of `kernel_probe`'s type, found in its code where nothing

@@ -48,6 +48,7 @@ const uint32_t RD_KIND_AGGREGATE = 4;  // a struct, union or array by value
 struct RdParam {
   const char *type_name;
   const char *storage;  // register name, or "<space>:<offset>"
+  const char *name;     // the name its prototype was declared with, empty for one without
   uint32_t size;
   uint32_t kind;
 };
@@ -3232,7 +3233,8 @@ static bool mentions_recovered(const RdSession *session, const Datatype *type) {
 }
 
 // The recovered structs that `fd`'s code reaches past the end of: through a field at or past
-// the end, or by stepping a pointer to one that is no element of an array. Each means that
+// the end, or by stepping a pointer to one that is no element of an array. A constant step out of
+// a struct is no longer among them, since the engine leaves that as bytes. Each means that
 // `gather` missed a value the engine typed. The `paramid` style stops before there are high
 // variables to type, so nothing wraps there.
 static set<string> wrapped(const RdSession *session, Funcdata *fd) {
@@ -3411,7 +3413,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     session->strings.clear();
     session->params.clear();
     int4 count = proto.numParams();
-    session->strings.reserve(2 * count);  // RdParam points into this, so it must not reallocate
+    session->strings.reserve(3 * count);  // RdParam points into this, so it must not reallocate
     for (int4 i = 0; i < count; ++i) {
       ProtoParameter *param = proto.getParam(i);
       Address storage = param->getAddress();
@@ -3424,8 +3426,9 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       }
       session->strings.push_back(type_name(param->getType()));
       session->strings.push_back(where);
-      session->params.push_back({session->strings[2 * i].c_str(), session->strings[2 * i + 1].c_str(),
-                                 (uint32_t)param->getSize(), kind_of(param->getType())});
+      session->strings.push_back(param->isNameLocked() ? param->getName() : "");
+      session->params.push_back({session->strings[3 * i].c_str(), session->strings[3 * i + 1].c_str(),
+                                 session->strings[3 * i + 2].c_str(), (uint32_t)param->getSize(), kind_of(param->getType())});
     }
 
     session->jump_addrs.clear();

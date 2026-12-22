@@ -5,6 +5,7 @@
 
 pub mod analysis;
 pub mod arch;
+pub mod arguments;
 pub mod arm;
 pub mod arm64;
 pub mod cache;

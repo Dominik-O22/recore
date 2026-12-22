@@ -6117,13 +6117,64 @@ bool AddTreeState::spanAddTree(PcodeOp *op,uint8 treeCoeff)
   return false;		// At least one of the sides contains multiples
 }
 
+/// recore: The sum is a multiple of the data-type's size, which alone does not make it a step to
+/// another element. A use that takes the result for a pointer to the same data-type does: a loop
+/// that comes back with it, a comparison, a call. Reading or writing through it does not.
+/// \return \b true if there is such a use
+bool AddTreeState::stepsToElement(void) const
+
+{
+  const Varnode *outvn = baseOp->getOut();
+  const Datatype *outType = outvn->getTypeDefFacing();
+  if (outType->getMetatype() != TYPE_PTR) return false;
+  const Datatype *element = ((const TypePointer *)outType)->getPtrTo();
+  if (element != baseType) {
+    // A pointer to a union can have been resolved to one to a member, and the result is to the union.
+    const Datatype *whole = ptr->getType();
+    if (whole->getMetatype() != TYPE_PTR || ((const TypePointer *)whole)->getPtrTo() != element) return false;
+    if (element->getAlignSize() != baseType->getAlignSize()) return false;
+  }
+  list<PcodeOp *>::const_iterator iter;
+  for(iter=outvn->beginDescend();iter!=outvn->endDescend();++iter) {
+    const PcodeOp *op = *iter;
+    switch(op->code()) {
+      case CPUI_INT_ADD:
+      case CPUI_PTRADD:
+      case CPUI_PTRSUB:
+	break;
+      case CPUI_LOAD:
+	break;
+      case CPUI_STORE:
+	if (op->getIn(2) == outvn) return true;
+	break;
+      default:
+	return true;
+    }
+  }
+  return false;
+}
+
 /// Make final calcultions to determine if a pointer to a sub data-type of the base
 /// data-type is being calculated, which will result in a CPUI_PTRSUB being generated.
 void AddTreeState::calcSubtype(void)
 
 {
   uint8 tmpoff = (multsum + nonmultsum) & ptrmask;
-  if (size == 0 || tmpoff < size)
+  intb signoff = sign_extend(tmpoff,ptrsize*8-1);
+  if (multiple.empty() && pRelType == (const TypePointerRel *)0 &&
+      ct->isLeftBy(AddrSpace::addressToByteInt(signoff,ct->getWordSize()))) {
+    // recore: Without an index over elements of the base data-type, a sum outside of it is no
+    // element of an array but bytes of what the pointer is into, and stays an INT_ADD.
+    if (signoff < 0 && biggestNonMultCoeff != 0)
+      offset = tmpoff;		// An index that counts from 1, over an array inside the data-type
+    else if (nonmultsum == 0 && biggestNonMultCoeff == 0 && stepsToElement())
+      offset = 0;
+    else {
+      valid = false;
+      return;
+    }
+  }
+  else if (size == 0 || tmpoff < size)
     offset = tmpoff;
   else {
     // For a sum that falls completely outside the data-type, there is presumably some
