@@ -140,6 +140,13 @@ mod tests {
     }
 
     #[test]
+    fn what_a_hypervisor_call_returns_is_no_argument() {
+        // hvc #0; str x2, [x4]; ret
+        let image = image(&[0xd400_0002, 0xf900_0082, 0xd65f_03c0]);
+        assert_eq!(arguments(&image, &crate::analyze(&image), BASE, &[(BASE, BASE + 12)]).read, 0b1_0000);
+    }
+
+    #[test]
     fn a_call_is_passed_what_is_written_after_the_call_before_it() {
         let image = image(&[
             0xaa1f_03e3, // mov x3, xzr

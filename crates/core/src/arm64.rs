@@ -186,8 +186,8 @@ impl Insn {
         is_memory && !is_exclusive && !(is_load && self.word >> 26 & 1 == 0)
     }
 
-    /// The general registers the instruction reads and writes. Those a call or a trap to another
-    /// exception level may use are none of its own. Forms of the floating-point and vector unit
+    /// The general registers the instruction reads and writes. Those a call may use are none of
+    /// its own, nor those a trap to another exception level may read. Forms of the floating-point and vector unit
     /// are told apart only as far as they move values from or to a general register.
     pub(crate) fn registers(self) -> Registers {
         // Register 31 is the zero register or the stack pointer.
@@ -226,6 +226,9 @@ impl Insn {
                 } else if self.word & 0xFFF0_0000 == 0xD530_0000 {
                     // `mrs`.
                     narrow(0, rd)
+                } else if self.word & 0xFFE0_001C == 0xD400_0000 && self.word & 3 != 0 {
+                    // `svc`, `hvc` and `smc`, which return in `x0` to `x3`.
+                    narrow(0, 0b1111)
                 } else {
                     Registers::default()
                 }

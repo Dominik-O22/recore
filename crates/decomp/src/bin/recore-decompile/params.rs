@@ -449,7 +449,7 @@ pub fn compare(out_dir: &Path, debug_dir: &Path, jobs: usize, list: usize) -> Re
     println!("of the parameters, pointers: {pointers_matched} of {pointers} match ({:.1}%), and the decompiler calls {pointers_claimed} one", 100.0 * pointers_matched as f64 / pointers.max(1) as f64);
     println!("global types, a use in each function: {globals_matched} of {globals} match ({:.1}%)", 100.0 * globals_matched as f64 / globals.max(1) as f64);
     let Arrivals { right, wrong, unnamed, unknown } = total.arrivals;
-    println!("arm64 parameters by the register they arrive in: {right} named as DWARF names them, {wrong} named as another in {} functions, {unnamed} without a name; {unknown} DWARF places in none", total.shifted.len());
+    println!("arm64 parameters by the register they arrive in: {right} named as DWARF names them, {wrong} named as another in {} functions, {unnamed} without a name; {unknown} whose register the DWARF does not say or this does not read", total.shifted.len());
     for (group, tally) in &groups {
         tally.print(group);
     }
