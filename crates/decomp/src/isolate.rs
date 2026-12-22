@@ -109,12 +109,15 @@ pub struct FunctionRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<Access>,
     pub c_len: usize,
-    /// Decompiled by a child that knew less than one that was never lost: after a timeout or a
-    /// crash took the parameters kept so far, unless [`Worker::replay`] brought them back, or
-    /// without a callee that itself took a child down. A run where nothing timed out can come
-    /// to other C here, so a comparison of two runs leaves the function out.
+    /// Decompiled by a child that took over from a lost one, and [`Worker::replay`] did not bring
+    /// back the parameters kept so far. A comparison of two runs leaves the function out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub after_failure: bool,
+    /// The functions that took a child down before this one, sorted. No later child decompiles them
+    /// ahead of a caller or in a replay, and what they would have told it can change the C of any
+    /// other function, so two runs compare where this is the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub without: Vec<u64>,
     /// The functions that crashed a child while the worker was asked for this one: itself, though a
     /// second try may have worked, or a callee decompiled ahead of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -124,7 +127,7 @@ pub struct FunctionRecord {
 impl FunctionRecord {
     /// A record for a function that produced no result.
     pub fn failed(addr: u64, status: Status, message: String, ms: f64) -> FunctionRecord {
-        FunctionRecord { addr, status, message: Some(message), ms, params: 0, storage: Vec::new(), names: Vec::new(), shapes: Vec::new(), returns_value: false, return_shape: None, globals: Vec::new(), members: Vec::new(), c_len: 0, after_failure: false, crashed: Vec::new() }
+        FunctionRecord { addr, status, message: Some(message), ms, params: 0, storage: Vec::new(), names: Vec::new(), shapes: Vec::new(), returns_value: false, return_shape: None, globals: Vec::new(), members: Vec::new(), c_len: 0, after_failure: false, without: Vec::new(), crashed: Vec::new() }
     }
 }
 
@@ -721,6 +724,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                     c_len: function.c_text.len(),
                     // The parent knows whether a child was lost before this one.
                     after_failure: false,
+                    without: Vec::new(),
                     crashed: Vec::new(),
                 },
                 c_text: (options.emit_c && (keep || matches!(request, Request::Decompile(_)))).then_some(function.c_text),
@@ -1054,17 +1058,18 @@ impl Worker {
     /// With [`Options::callees_first`] the function's callees are decompiled before it, each
     /// within `timeout` of its own.
     pub fn decompile(&mut self, addr: u64, timeout: Duration) -> (FunctionRecord, Option<String>) {
-        let (ahead, avoided) = self.callees_first(addr, timeout);
+        let ahead = self.callees_first(addr, timeout);
         // A function's own failure is its own; one before it, as of a callee just now, is not.
-        let lost_before = self.lost || avoided;
-        let mut start = Instant::now();
+        let lost_before = self.lost;
+        let mut without: Vec<u64> = self.avoid.iter().copied().collect();
+        without.sort_unstable();
+        let start = Instant::now();
         let mut result = self.ask(Request::Decompile(addr), timeout);
         if result.is_err() {
             self.avoid.insert(addr);
             if ahead > 0 {
                 // Known parameters at its calls can send a function astray that decompiles well
                 // without them. The new child knows none.
-                start = Instant::now();
                 result = self.ask(Request::Decompile(addr), timeout);
             }
         }
@@ -1072,9 +1077,13 @@ impl Worker {
             // A retry that succeeded ran in a child that knew none of the kept parameters.
             Ok(Event::Done { record, c_text }) => (FunctionRecord { after_failure: self.lost, ..record }, c_text),
             Ok(_) => (FunctionRecord::failed(addr, Status::Crash, "worker answered something else".into(), 0.0), None),
-            Err(failure) => (FunctionRecord::failed(addr, failure.status, failure.message, start.elapsed().as_secs_f64() * 1e3), None),
+            Err(failure) => {
+                // The time a new child took to set up is not the function's.
+                let took = if failure.status == Status::Timeout { timeout } else { start.elapsed() };
+                (FunctionRecord::failed(addr, failure.status, failure.message, took.as_secs_f64() * 1e3), None)
+            }
         };
-        (FunctionRecord { after_failure: record.after_failure || lost_before, crashed: std::mem::take(&mut self.crashed), ..record }, c_text)
+        (FunctionRecord { after_failure: record.after_failure || lost_before, without, crashed: std::mem::take(&mut self.crashed), ..record }, c_text)
     }
 
     /// Whether a child has been lost since this worker started or [`Worker::replay`] last made
@@ -1085,7 +1094,7 @@ impl Worker {
 
     /// Makes up for a lost child: a new one decompiles `done`, the functions the worker was asked
     /// for so far, in the same order, so that it holds the parameters the lost one did. Those that took a
-    /// child down are left out, and the results are dropped. Should another take the new child
+    /// child down are left out, as [`FunctionRecord::without`] then says, and the results are dropped. Should another take the new child
     /// down, the worker has lost a child again.
     pub fn replay(&mut self, done: impl IntoIterator<Item = u64>, timeout: Duration) {
         self.process = None;
@@ -1099,15 +1108,14 @@ impl Worker {
 
     /// With [`Options::callees_first`], decompiles the callees of the function at `addr` whose
     /// parameters the child does not hold yet, each within `timeout`. Returns how many it did
-    /// since the child last started, and whether it left one out that takes a child down.
-    fn callees_first(&mut self, addr: u64, timeout: Duration) -> (usize, bool) {
-        let (mut ahead, mut avoided) = (0, false);
+    /// since the child last started.
+    fn callees_first(&mut self, addr: u64, timeout: Duration) -> usize {
+        let mut ahead = 0;
         if self.options.callees_first
             && let Ok(Event::Callees(callees)) = self.ask(Request::Callees(addr), timeout)
         {
             for callee in callees {
                 if self.avoid.contains(&callee) {
-                    avoided = true;
                     continue;
                 }
                 match self.ask(Request::Parameters(callee), timeout) {
@@ -1115,12 +1123,12 @@ impl Worker {
                     // The new child starts without the parameters of the callees before this one.
                     Err(_) => {
                         self.avoid.insert(callee);
-                        (ahead, avoided) = (0, true);
+                        ahead = 0;
                     }
                 }
             }
         }
-        (ahead, avoided)
+        ahead
     }
 
     /// Disassembles `[start, end)`, with raw p-code per instruction if `pcode`.

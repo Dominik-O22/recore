@@ -964,3 +964,18 @@ impl<'a> Reader<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_entry_is_the_piece_whose_symbol_is_no_cold_parts() {
+        let entry = |symbols: &[(u64, &'static str)]| entry_of(&[0x10, 0x20], |at| symbols.iter().find(|symbol| symbol.0 == at).map(|symbol| symbol.1));
+        assert_eq!(entry(&[(0x10, "f.cold"), (0x20, "f")]), Some(0x20));
+        assert_eq!(entry(&[(0x10, "f"), (0x20, "f.cold.1")]), Some(0x10));
+        // Thumb code, whose symbols have the low bit set.
+        assert_eq!(entry(&[(0x11, "f.cold"), (0x21, "f")]), Some(0x20));
+        assert_eq!(entry(&[]), Some(0x10));
+    }
+}

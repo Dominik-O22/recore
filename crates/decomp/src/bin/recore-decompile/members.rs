@@ -20,7 +20,7 @@ use recore_decomp::members::{Access, Within};
 use recore_decomp::types::{Type, TypeId, Types};
 
 use crate::params::{LOSSES_ONLY, reports};
-use crate::report::BinaryReport;
+use crate::report::{BinaryReport, alike};
 
 /// Bytes an instruction loads or stores at a fixed distance from a register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -496,7 +496,9 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
         }
         let accesses = runs.map(by_instruction);
         for known in truth.accesses.iter().filter(|known| !known.candidates.is_empty()) {
-            if runs.iter().filter_map(|run| record(run, known)).any(|function| function.status == Status::Timeout || function.after_failure) {
+            let records = runs.map(|run| record(run, known));
+            let lost = records.iter().flatten().any(|function| function.status == Status::Timeout || function.after_failure);
+            if lost || matches!(records, [Some(base), Some(head)] if !alike(base, head)) {
                 left_out += 1;
                 continue;
             }

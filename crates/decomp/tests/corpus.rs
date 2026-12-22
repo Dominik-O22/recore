@@ -25,10 +25,10 @@ impl Store {
         self.dir.join(out).join(format!("{}.json", self.binary))
     }
 
-    /// Exit status and standard output of `recore-decompile` run in the store.
+    /// Exit status and output of `recore-decompile` run in the store, its errors last.
     fn run(&self, args: &[&str]) -> (Option<i32>, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_recore-decompile")).args(args).current_dir(&self.dir).output().unwrap();
-        (output.status.code(), String::from_utf8(output.stdout).unwrap())
+        (output.status.code(), String::from_utf8([output.stdout, output.stderr].concat()).unwrap())
     }
 
     /// The report of the run in `out`, with `change` made to it.
@@ -65,31 +65,36 @@ fn a_comparison_fails_when_functions_drop_out_of_it() {
     for out in ["base", "head"] {
         assert_eq!(store.run(&["corpus", "bin", out, "--debug-dir", "debug", "--whole", "--members"]).0, Some(0));
     }
-    let same = |command: &str| {
+    let same = "\n  no count changed\n";
+    let passes = |command: &str| {
         let (status, output) = store.run(&[command, "head", "debug", "--against", "base"]);
-        (status, output.lines().any(|line| line == "  no count changed"))
+        assert!(status == Some(0) && output.contains(same), "{output}");
     };
-    assert_eq!(same("params"), (Some(0), true));
-    assert_eq!(same("members"), (Some(0), true));
+    let fails = |why: &str| {
+        let (status, output) = store.run(&["params", "head", "debug", "--against", "base"]);
+        assert!(status == Some(1) && output.contains(why) && !output.contains(same), "{output}");
+    };
+    passes("params");
+    passes("members");
 
     let kept = store.report("head", |_| ());
     // One hangs that took the base no time.
     store.report("head", |functions| {
-        functions[0]["status"] = "Timeout".into();
+        functions[0]["status"] = "timeout".into();
         functions[0]["ms"] = 5000.0.into();
     });
-    assert_eq!(same("params"), (Some(1), false));
-    // One comes after a loss, as when a callee hangs that no report lists.
+    fails("Worse: ");
+    // One comes after the loss of a callee that no report lists.
     store.report("head", |functions| {
         *functions = kept.clone();
-        functions[1]["after_failure"] = true.into();
+        functions[1]["without"] = vec![1].into();
     });
-    assert_eq!(same("params"), (Some(1), false));
+    fails("leaves out too many functions");
     // Of its four accesses this function has some, which are then not compared.
     let compared = |out: &str| store.run(&["members", out, "debug", "--against", "base"]).1.lines().next().unwrap().to_string();
     assert!(compared("base").starts_with("4 accesses") && compared("base").contains(" 0 left out"), "{}", compared("base"));
     assert!(!compared("head").contains(" 0 left out"), "{}", compared("head"));
     // The binary has no report at all.
     std::fs::remove_file(store.report_path("head")).unwrap();
-    assert_eq!(same("params"), (Some(1), false));
+    fails("head has no held.o.json");
 }

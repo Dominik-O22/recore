@@ -24,6 +24,12 @@ impl BinaryReport {
     }
 }
 
+/// Whether the workers of two runs went without the same functions before this one. If one run lost
+/// a child to a function near the time limit, the C after it can differ for the load alone.
+pub fn alike(base: &FunctionRecord, head: &FunctionRecord) -> bool {
+    base.without == head.without
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Slow {
     pub binary: String,

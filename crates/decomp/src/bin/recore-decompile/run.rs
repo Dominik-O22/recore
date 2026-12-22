@@ -348,5 +348,6 @@ mod tests {
         assert_eq!(hung, addrs.iter().map(|addr| addr % 3 == 2).collect::<Vec<_>>());
         let marked: Vec<bool> = records.iter().map(|record| record.after_failure).collect();
         assert_eq!(marked, addrs.iter().map(|&addr| addr > 14).collect::<Vec<_>>());
+        assert_eq!(records[6].without, [2, 5]);
     }
 }

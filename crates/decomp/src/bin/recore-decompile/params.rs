@@ -2,7 +2,7 @@
 //! what its parameters, its return and the globals it uses are, with the debug info of each
 //! binary.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -14,7 +14,7 @@ use recore_decomp::isolate::{FunctionRecord, Status};
 use recore_decomp::types::{Base, Type, TypeId, Types};
 use recore_decomp::{Kind, Shape};
 
-use crate::report::BinaryReport;
+use crate::report::{BinaryReport, alike};
 
 /// Source language and build of a corpus file, from its name: `[deb__]<package>__<binary>`.
 /// The `deb` binaries are distribution builds of the same packages.
@@ -509,22 +509,25 @@ type Units = [Vec<Unit>; 8];
 /// A binary's name, its [`MEASURES`], and what [`counted`] compared.
 type Compared = (String, Units, [usize; 4]);
 
-/// The functions that reached the time limit in `head` and took `base` less than a third of it. A
-/// busy machine makes a function take up to twice as long, so these hang for the change and not for
-/// the load, on which any other timeout depends.
+/// The functions that reached the time limit in `head` and took `base` less than a tenth of it. A
+/// busy machine was measured to make a function take up to 5 times as long, so these hang for the
+/// change and not for the load, on which any other timeout can depend.
 fn hung(base: &BinaryReport, head: &BinaryReport) -> Vec<u64> {
     let finished: BTreeMap<u64, f64> = base.functions.iter().filter(|r| r.status == Status::Ok).map(|r| (r.addr, r.ms)).collect();
-    head.functions.iter().filter(|r| r.status == Status::Timeout && finished.get(&r.addr).is_some_and(|ms| ms * 3.0 < r.ms)).map(|r| r.addr).collect()
+    head.functions.iter().filter(|r| r.status == Status::Timeout && finished.get(&r.addr).is_some_and(|ms| ms * 10.0 < r.ms)).map(|r| r.addr).collect()
 }
 
 /// The [`MEASURES`] of `base` and of `head`, two runs of the same functions of one binary, and
 /// how many functions have their parameters' types scored in both, how many uses of a global,
 /// and how many functions each run left out of every count for the load: those that reached
-/// the time limit, and those that came after a worker lost a child.
+/// the time limit, and those whose worker had lost a child the other run's had not.
 fn counted(base: &BinaryReport, head: &BinaryReport, debug: &DebugInfo, typed: &Typed) -> (Units, [usize; 4]) {
-    // Neither a function that timed out nor one decompiled after a timeout lost its worker the
-    // parameters it had kept: either depends on the load, not on the change.
-    let compared = |r: &FunctionRecord| r.status == Status::Ok && !r.after_failure;
+    // Neither a function that timed out nor one decompiled after a timeout lost its worker what
+    // the other run's still knew: either depends on the load, not on the change.
+    let by_address = |report: &'_ BinaryReport| -> BTreeMap<u64, usize> { report.functions.iter().enumerate().map(|(index, r)| (r.addr, index)).collect() };
+    let (base_index, head_index) = (by_address(base), by_address(head));
+    let unlike: BTreeSet<u64> = base.functions.iter().filter(|r| head_index.get(&r.addr).is_some_and(|&index| !alike(r, &head.functions[index]))).map(|r| r.addr).collect();
+    let compared = |r: &FunctionRecord| r.status == Status::Ok && !r.after_failure && !unlike.contains(&r.addr);
     let ok = |report: &BinaryReport| -> BTreeMap<u64, (usize, bool)> { report.functions.iter().filter(|r| compared(r)).map(|r| (r.addr, (r.params, r.returns_value))).collect() };
     let (base_ok, head_ok) = (ok(base), ok(head));
     let mut units = Units::default();
@@ -574,8 +577,12 @@ fn counted(base: &BinaryReport, head: &BinaryReport, debug: &DebugInfo, typed: &
         units[0].push(Unit { function, base: params(base_params), head: params(head_params) });
         units[1].push(Unit { function, base: returns(base_returns), head: returns(head_returns) });
     }
-    let left_out = |report: &BinaryReport| report.functions.iter().filter(|r| r.status == Status::Timeout || (r.after_failure && r.status == Status::Ok)).count();
-    (units, [typed_in_both, globals_in_both, left_out(base), left_out(head)])
+    // One whose workers lost different children counts for the run that lost one the other did not.
+    let left_out = |report: &BinaryReport, other: &BinaryReport, index: &BTreeMap<u64, usize>| {
+        let lost_more = |r: &FunctionRecord| index.get(&r.addr).is_some_and(|&index| r.without.iter().any(|addr| !other.functions[index].without.contains(addr)));
+        report.functions.iter().filter(|r| r.status == Status::Timeout || (r.status == Status::Ok && (r.after_failure || lost_more(r)))).count()
+    };
+    (units, [typed_in_both, globals_in_both, left_out(base, head, &head_index), left_out(head, base, &base_index)])
 }
 
 /// How the measure `index` of [`MEASURES`] moved over `binaries`: its total in the base and in
@@ -621,7 +628,7 @@ fn moved(binaries: &[Compared], index: usize) -> (usize, usize, Vec<String>) {
 /// `head_dir`, over the functions both decompiled, with the binaries it moved in and how many
 /// functions it got better and worse in, as [`moved`] words it. Fails when the head has no report
 /// of a binary the base has one of, when the decompiler failed on more functions, or when more than
-/// 1% more of them are left out, and otherwise with exit status 3 when a measure got worse, each printed as a `Worse:` line, after a `Left out:` line with how many functions each
+/// 5% more of them are left out, and otherwise with exit status 3 when a measure got worse, each printed as a `Worse:` line, after a `Left out:` line with how many functions each
 /// run left out for the load. The run is named `<corpus>/<run>` after the directory that holds
 /// `debug_dir` and after `head_dir`.
 pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) -> Result<()> {
@@ -650,9 +657,11 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
     // A base from before shapes were recorded has none, and then no type count can move.
     let both = |index: usize| binaries.iter().map(|binary| binary.2[index]).sum::<usize>();
     println!("  parameter types compared in {} functions, global types in {} uses", both(0), both(1));
-    // A head that hangs on more callees than a shard makes up for leaves the rest of the shard out
-    // of the comparison, and a slower one more functions at the time limit, so many more left out
-    // here than in the base can hide what changed.
+    // A head that hangs on a callee leaves the rest of the shard out of the comparison, and a slower
+    // one more functions at the time limit, so many more left out here than in the base can hide
+    // what changed. One timeout leaves out up to a shard of 25, which has come to 1% of a corpus by
+    // the load alone. So a sample can pass with a callee outside it that hangs. A whole run has none
+    // outside it.
     let left_out = format!("for a timeout or after a lost worker, {} in the base and {} here", both(2), both(3));
     if both(2) + both(3) > 0 {
         println!("  left out {left_out}");
@@ -668,7 +677,7 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
             worse.push((measure, base, head));
         }
     }
-    let enough = both(3) * 100 <= both(2) * 100 + functions.into_inner();
+    let enough = both(3) * 20 <= both(2) * 20 + functions.into_inner();
     if worse.is_empty() && enough {
         if binaries.iter().all(|(_, units, _)| units.iter().flatten().all(|unit| unit.base == unit.head)) {
             println!("  no count changed");
@@ -736,8 +745,16 @@ mod tests {
         let mut head = run(&[(0x10, Status::Timeout, 0, false), (0x20, Status::Timeout, 0, false), (0x30, Status::Ok, 0, false)]);
         (head.functions[0].ms, head.functions[1].ms) = (5000.0, 5000.0);
         let mut slow = base.clone();
-        (slow.functions[0].ms, slow.functions[1].ms) = (1000.0, 2500.0);
+        (slow.functions[0].ms, slow.functions[1].ms) = (400.0, 1600.0);
         assert_eq!(totals(counted(&slow, &head, &debug, &typed)).1[2], 1);
+        // Only the head's worker went without 0x40, so what it then made of 0x10 is no loss. Where
+        // both did, it is.
+        let mut head = run(&[(0x10, Status::Ok, 0, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, true)]);
+        head.functions[0].without = vec![0x40];
+        assert_eq!(totals(counted(&base, &head, &debug, &typed)), ([2, 1, 0, 0, 0, 0, 0, 0], [2, 1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 1]));
+        let mut both = base.clone();
+        both.functions[0].without = vec![0x40];
+        assert_eq!(totals(counted(&both, &head, &debug, &typed)), ([3, 2, 0, 0, 0, 0, 0, 0], [2, 2, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0]));
         // A function that fails after a lost child still fails: a head that crashes everywhere
         // marks every function after its first crash.
         let mut head = run(&[(0x10, Status::Crash, 0, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, false)]);
