@@ -115,10 +115,13 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   size whose result something else takes for a pointer to the same struct, such as the loop that
   comes back with it (`AddTreeState::stepsToElement`). A struct or union with the attribute
   `element="true"` is left out of the rule, and its pointers step as upstream's do: `bpf_insn` in
-  a kernel, or the values on an interpreter's stack (`Datatype::isElement`). `crates/decomp` sets
-  it on what the binary's types hold in arrays and never as a member. The cost is that
-  `p[1].member` of a real array prints as bytes where the struct is a member of another too, as
-  Duktape's `duk_tval` is, or where no type shows the array. Marked with `recore:` comments.
+  a kernel, or the values on an interpreter's stack (`Datatype::isElement`), up to 64 KB away, so
+  that `p - table` names no element. `crates/decomp` sets it on what the binary's types hold in
+  arrays and never as a member, and on a union they hold in nothing, but on nothing that ends in an
+  array of no size. The cost is that `p[1].member` of a real array prints as bytes where the struct
+  is a member of another too, as Duktape's `duk_tval` is, or where no type shows an array of it.
+  And memory allocated behind one element of a static array still prints as the next element, as
+  in sqlite's `vfstrace_register`. Marked with `recore:` comments.
 
 - `cpp/type.hh` and `cpp/type.cc`, `TypeCode::isOffsetValid`: removed, so a PTRSUB off a pointer
   to a function is undone, as one off a number is. A variable can be typed as a pointer to a
@@ -131,6 +134,16 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   Upstream also marks one that leads to an inner struct with the bitfield in it. The printer does
   print that one, but it got no casts, so where its input's variable has another type, such as
   `void *`, the printer throws. Marked with `recore:` comments.
+
+- `cpp/printc.cc`, `PrintC::opPtrsub`: a PTRSUB off what is no pointer prints as an addition, where
+  upstream throws `PTRSUB off of non-pointer type`. A PTRSUB that was folded into a bitfield's store
+  gets no casts, and it prints after all if the pointer's type changes later. Marked with a
+  `recore:` comment.
+
+- `cpp/subflow.hh` and `cpp/subflow.cc`, `SplitDatatype::RootPointer::freePointerChain`: where a
+  struct is loaded and stored back through one pointer, the load and the store share the operations
+  that compute it. Upstream frees them for the load and then reads them for the store. Marked with a
+  `recore:` comment.
 
 - `languages/cip-51.sla`: built from `slaspec/`, upstream's `cip-51.slaspec` and
   `8051_main.sinc` with six changes, each marked with a `recore:` comment. To rebuild, run

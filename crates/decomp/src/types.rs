@@ -328,7 +328,8 @@ fn base_name(base: Base, size: u64) -> String {
 /// off a pointer to any other reaches what lies around it, as `container_of` does, or behind it.
 ///
 /// A union that is in nothing is what a stack or a program is made of, as yacc's `YYSTYPE` and
-/// Lua's `StackValue` are, and memory from an allocator is no array the table shows.
+/// Lua's `StackValue` are, and memory from an allocator is no array the table shows. A struct that
+/// ends in an array of no size is left out, since that array follows it and not another of it.
 ///
 /// This reads the whole table, and not what a session has been given of it, so that the C of a
 /// function does not depend on the functions decompiled before it.
@@ -346,17 +347,27 @@ fn elements(types: &Types) -> Vec<bool> {
         .last()
         .filter(|&element| element != id)
     };
-    let fields = types.types.iter().filter_map(|kind| if let Type::Composite { fields, .. } = kind { Some(fields) } else { None });
-    for field in fields.flatten() {
-        match innermost(field.kind) {
-            Some(element) => in_array[element as usize] = true,
-            None => member[types.untypedef(field.kind) as usize] = true,
+    for kind in &types.types {
+        match kind {
+            Type::Array { element, .. } => in_array[innermost(*element).unwrap_or_else(|| types.untypedef(*element)) as usize] = true,
+            Type::Composite { fields, .. } => {
+                for field in fields.iter().filter(|field| innermost(field.kind).is_none()) {
+                    member[types.untypedef(field.kind) as usize] = true;
+                }
+            }
+            _ => {}
         }
     }
-    for element in types.globals.iter().filter_map(|global| innermost(global.kind)) {
-        in_array[element as usize] = true;
+    in_array.iter().zip(member).enumerate().map(|(id, (&in_array, member))| in_array && !member && !open_ended(types, id as TypeId, 8)).collect()
+}
+
+/// Whether the struct or union at `id` holds an array of no size, within `depth` structs.
+fn open_ended(types: &Types, id: TypeId, depth: u32) -> bool {
+    match types.get(types.untypedef(id)) {
+        Type::Array { count: 0, .. } => true,
+        Type::Composite { fields, .. } if depth > 0 => fields.iter().any(|field| open_ended(types, field.kind, depth - 1)),
+        _ => false,
     }
-    in_array.iter().zip(member).map(|(&in_array, member)| in_array && !member).collect()
 }
 
 /// Writes what a session is to know as the XML [`crate::Session::add_types`] takes. Every type
