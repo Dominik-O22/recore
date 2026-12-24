@@ -5,7 +5,8 @@
 //!   jump or back, and where it then jumps. Built for arm64 before 5.10, an entry holds absolute
 //!   pointers, which relocations make pointers into code, each inside a function.
 //! - `.altinstructions` lists each alternative: instructions the kernel overwrites with others
-//!   on a CPU that has some feature. arm64 since 5.10 assembles the others into the code
+//!   on a CPU that has some feature. Among the first are `nop`s that leave room for longer ones,
+//!   and jumps that a `nop` takes the place of. arm64 since 5.10 assembles the others into the code
 //!   section, after the function, where they never run.
 //! - `__bug_table` lists the trap of each `BUG()` and `WARN()`, which the source wrote and not the
 //!   compiler.
@@ -39,8 +40,8 @@ const ALT_INSTR: usize = 12;
 const BUG_ENTRIES: [usize; 2] = [12, 8];
 
 /// Reads the tables an ELF or raw `image` has into what the analysis reads: drops the pointers
-/// `__jump_table` relocates from `relative_targets`, and sets `jump_labels`, `replacement_code`
-/// and `bug_traps`. A table whose layout the reader cannot establish is left unread. It says
+/// `__jump_table` relocates from `relative_targets`, and sets `jump_labels`, `patched_code`,
+/// `replacement_code` and `bug_traps`. A table whose layout the reader cannot establish is left unread. It says
 /// whether an arm64 image is a kernel's, `kernel_image`, and where no mapping symbol marks data
 /// among such a kernel's code, the kCFI hashes become `marked_data`.
 pub(crate) fn read(image: &mut Image) {
@@ -52,7 +53,7 @@ pub(crate) fn read(image: &mut Image) {
         image.relative_targets.retain(|(slot, _)| !slots.contains(slot));
     }
     if image.machine == Machine::Aarch64 {
-        image.replacement_code = replacements(image);
+        (image.patched_code, image.replacement_code) = alternatives(image);
         image.kernel_image = is_kernel(image);
         if image.kernel_image && image.marked_data.is_empty() {
             image.marked_data = kcfi_hashes(image);
@@ -99,25 +100,31 @@ fn pointer(place: u64, offset: &[u8]) -> u64 {
     place.wrapping_add_signed(i64::from(i32::from_le_bytes(offset[..4].try_into().unwrap())))
 }
 
-/// `[start, end)` of each replacement arm64's `.altinstructions` places in code, sorted. The
-/// layout holds when every original is a word of code and every replacement as long as its
-/// original, as the build makes it, or empty, where a function of the kernel writes the code. A
-/// replacement elsewhere, as before 5.10 in a section of its own that is not code, is left alone.
-fn replacements(image: &Image) -> Vec<(u64, u64)> {
-    let Some(table) = section(image, ".altinstructions").filter(|s| s.data.len().is_multiple_of(ALT_INSTR)) else { return Vec::new() };
-    let mut ranges = Vec::new();
+/// Stretches of code, `[start, end)`.
+type Ranges = Vec<(u64, u64)>;
+
+/// `[start, end)` of each original arm64's `.altinstructions` lists, and of each replacement it
+/// places in code, both sorted. The layout holds when every original is a word of code and every
+/// replacement as long as its original, as the build makes it, or empty, where a function of the
+/// kernel writes the code. A replacement elsewhere, as before 5.10 in a section of its own that is
+/// not code, is left alone.
+fn alternatives(image: &Image) -> (Ranges, Ranges) {
+    let Some(table) = section(image, ".altinstructions").filter(|s| s.data.len().is_multiple_of(ALT_INSTR)) else { return Default::default() };
+    let (mut originals, mut replacements) = (Vec::new(), Vec::new());
     for (index, entry) in table.data.as_chunks::<ALT_INSTR>().0.iter().enumerate() {
         let at = table.addr + (index * ALT_INSTR) as u64;
         let (original, replacement, length) = (pointer(at, &entry[..4]), pointer(at + 4, &entry[4..8]), u64::from(entry[11]));
         if !original.is_multiple_of(4) || !image.is_code(original) || !length.is_multiple_of(4) || (length > 0 && entry[10] != entry[11]) {
-            return Vec::new();
+            return Default::default();
         }
+        originals.push((original, original.saturating_add(u64::from(entry[10]))));
         if length > 0 && image.section_at(replacement).is_some_and(|s| s.executable && s.contains(replacement.saturating_add(length - 1))) {
-            ranges.push((replacement, replacement + length));
+            replacements.push((replacement, replacement + length));
         }
     }
-    ranges.sort_unstable();
-    ranges
+    originals.sort_unstable();
+    replacements.sort_unstable();
+    (originals, replacements)
 }
 
 /// The traps `__bug_table` lists, sorted. Of the layouts, the one where every entry finds a trap
@@ -268,6 +275,7 @@ mod tests {
     const MOV_X0_0: u32 = 0xd280_0000;
     const MOV_X0_1: u32 = 0xd280_0020;
     const BRK_0X800: u32 = 0xd421_0000;
+    const BR_X16: u32 = 0xd61f_0200;
     const PACIASP: u32 = 0xd503_233f;
     const AUTIASP: u32 = 0xd503_23bf;
 
@@ -291,6 +299,15 @@ mod tests {
         let mut image = Image { relative_targets, ..Image::bare("module".into(), Format::Elf, Machine::Aarch64, TEXT, sections) };
         read(&mut image);
         image
+    }
+
+    /// The entry at `at` of `.altinstructions` for `length` bytes at `original`.
+    fn alternative(at: u64, original: u64, replacement: u64, length: u8) -> [u8; ALT_INSTR] {
+        let mut entry = [0; ALT_INSTR];
+        entry[..4].copy_from_slice(&(original.wrapping_sub(at) as i32).to_le_bytes());
+        entry[4..8].copy_from_slice(&(replacement.wrapping_sub(at + 4) as i32).to_le_bytes());
+        entry[10..].fill(length);
+        entry
     }
 
     fn starts(image: &Image) -> Vec<u64> {
@@ -348,13 +365,34 @@ mod tests {
     fn an_alternatives_replacement_is_not_code() {
         let (first, replacement, second) = (TEXT + 8, TEXT + 16, TEXT + 24);
         let code = [bl(TEXT, first), RET, MOV_X0_0, RET, MOV_X0_1, NOP, PACIASP, MOV_X0_1, AUTIASP, RET];
-        let mut entry = Vec::new();
-        entry.extend((first.wrapping_sub(TABLE) as i32).to_le_bytes());
-        entry.extend((replacement.wrapping_sub(TABLE + 4) as i32).to_le_bytes());
-        entry.extend([0, 0, 8, 8]);
-        let image = module(&code, ".altinstructions", entry, Vec::new());
+        let image = module(&code, ".altinstructions", alternative(TABLE, first, replacement, 8).to_vec(), Vec::new());
         assert_eq!(image.replacement_code, vec![(replacement, replacement + 8)]);
         assert_eq!(starts(&image), vec![TEXT, first, second]);
+    }
+
+    /// Three functions with a word an alternative overwrites: a `nop` after a call that returns, a
+    /// jump to a trap, as `alternative_has_cap_unlikely` compiles to, and a `nop` after a jump
+    /// nothing resolves. The code after each is its function's.
+    #[test]
+    fn code_goes_on_where_an_alternative_overwrites_it() {
+        let [calls, jumps, skips, returns] = [16, 32, 48, 64].map(|offset| TEXT + offset);
+        let b = |from: u64, to: u64| 0x1400_0000 | bl(from, to) & 0x03ff_ffff;
+        let code = [
+            &[bl(TEXT, calls), bl(TEXT + 4, jumps), bl(TEXT + 8, skips), RET][..],
+            &[bl(calls, returns), NOP, MOV_X0_1, RET],
+            &[b(jumps, jumps + 12), MOV_X0_1, RET, BRK_0X800],
+            &[MOV_X0_0, BR_X16, NOP, RET],
+            &[MOV_X0_1, RET],
+        ]
+        .concat();
+        let patched = [calls + 4, jumps, skips + 8];
+        let table: Vec<u8> = (TABLE..).step_by(ALT_INSTR).zip(patched).flat_map(|(at, original)| alternative(at, original, DATA, 4)).collect();
+        let functions = |table: Vec<u8>| -> Vec<(u64, bool)> {
+            crate::analyze(&module(&code, ".altinstructions", table, Vec::new())).functions.iter().map(|f| (f.addr, f.noreturn)).collect()
+        };
+        assert_eq!(functions(table), [TEXT, calls, jumps, skips, returns].map(|addr| (addr, false)));
+        // Without the table the same words end the code before them.
+        assert_eq!(starts(&module(&code, ".altinstructions", Vec::new(), Vec::new())), [TEXT, calls, calls + 8, jumps, jumps + 12, skips, skips + 12, returns]);
     }
 
     /// A function that calls through a pointer checks the hash before the target, then a function
@@ -385,10 +423,7 @@ mod tests {
         let replaced = [MOV_X0_0, after_replacement, PACIASP, MOV_X0_0, AUTIASP, RET];
         let code: Vec<u32> = [&check[..], &functions, &tests_argument, &unmarked, &replaced].concat();
         // The alternative: the original at the check's first word, the replacement one word long.
-        let mut alternative = Vec::new();
-        alternative.extend((TEXT.wrapping_sub(DATA) as i32).to_le_bytes());
-        alternative.extend((replacement.wrapping_sub(DATA + 4) as i32).to_le_bytes());
-        alternative.extend([0, 0, 4, 4]);
+        let alternative = alternative(DATA, TEXT, replacement, 4).to_vec();
         let kernel = |code: &[u32], header: bool| {
             let section = |name: &str, addr: u64, data: Vec<u8>, executable: bool| Section { name: name.into(), addr, data, file_offset: None, executable, writable: false };
             let mut head = vec![0; 0x40];

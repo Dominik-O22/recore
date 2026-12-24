@@ -23,12 +23,20 @@ pub enum Flow {
     Halt,
 }
 
-/// [`Arch::flow`] of the instruction at `addr`, where a jump label, which the kernel turns from a
-/// `nop` into a jump or back, goes either way. `state` matters only to what goes through a register.
+/// [`Arch::flow`] of the instruction at `addr`, where a kernel patches its code: a jump label, which
+/// it turns from a `nop` into a jump or back, goes either way, and so may a jump that an alternative
+/// overwrites, as with a `nop` on a CPU that has some feature. `state` matters only to what goes
+/// through a register.
 pub fn flow_at<A: Arch>(addr: u64, insn: &A::Insn, state: &A::State, image: &Image) -> Option<Flow> {
     let flow = A::flow(insn, state, image);
     let may_be_label = matches!(flow, Some(Flow::Jump(_))) || flow.is_none() && A::is_padding(insn);
-    if may_be_label && let Some(target) = image.jump_label(addr) { Some(Flow::Branch(target)) } else { flow }
+    if may_be_label && let Some(target) = image.jump_label(addr) {
+        return Some(Flow::Branch(target));
+    }
+    match flow {
+        Some(Flow::Jump(target)) if image.is_patched(addr) => Some(Flow::Branch(target)),
+        flow => flow,
+    }
 }
 
 /// What an instruction does with memory it reaches at an offset from a register.
