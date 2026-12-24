@@ -1,13 +1,12 @@
 """Writes kernel.protos: the prototypes of the functions Linux kernels export to their modules.
 
-    python3 -I kernel_protos.py <kernel> <exports> [--modules <dir>] [<kernel> <exports> ...] [--compare <kernel> <exports> ...] [--headers <file>] > kernel.protos
+    python3 -I kernel_protos.py <kernel> <exports> [--modules <dir>] [<kernel> <exports> ...] [--headers <file>] > kernel.protos
 
-Each kernel is a raw `Image` or a `vmlinux`, both of which carry the kernel's BTF. Its exports
-are a `vmlinux.symvers`, or a `System.map` or `nm vmlinux` listing, whose `__ksymtab_` symbols
-name them. `--modules` after a kernel adds every `.ko` in a directory: modules built with that
-kernel, whose `.BTF` is split BTF on top of the kernel's own, and whose `__ksymtab_` symbols name
-what they export. Where sources disagree on a function, the first listed wins. kernel.protos is
-made from these, newest first:
+Each kernel is a raw `Image` or a `vmlinux`, both of which carry the kernel's BTF and say its
+version. Its exports are a `vmlinux.symvers`, or a `System.map` or `nm vmlinux` listing, whose
+`__ksymtab_` symbols name them. `--modules` after a kernel adds every `.ko` in a directory:
+modules built with that kernel, whose `.BTF` is split BTF on top of the kernel's own, and whose
+`__ksymtab_` symbols name what they export. kernel.protos is made from these:
 
 1. Android's GKI android16-6.12, build 17002073: `Image` and `vmlinux.symvers` from
    https://ci.android.com/builds/submitted/17002073/kernel_aarch64/latest/raw/<name>, and with
@@ -15,20 +14,22 @@ made from these, newest first:
    bluetooth, usbnet and can-dev.
 2. The Pixel 9's android14-6.1 kernel of 25Q1: `Image.lz4`, decompressed, and `System.map` from
    https://android.googlesource.com/device/google/caimito-kernels/6.1/+archive/refs/heads/main/25Q1-12919773.tar.gz.
-3. The Pixel 7's android13-5.10 kernel: `Image.lz4`, decompressed, and `System.map` from the
-   archive corpus/fetch_android_kmod.py fetches for `pantah`. It gives the names the newer two
+3. Android's GKI android13-5.15, build 17303523: `Image` and `nm vmlinux`.
+4. The Pixel 7's android13-5.10 kernel: `Image.lz4`, decompressed, and `System.map` from the
+   archive corpus/fetch_android_kmod.py fetches for `pantah`. It gives the names the newer ones
    dropped or renamed, such as `printk`, which 5.15 made `_printk`.
 
-An old module's call to a function whose prototype changed takes the newest kernel's line. Of the
-4,244 names the 5.10 kernel shares with the newer two, 95 differ in their parameter count or in
-whether they return a value. A line starts with `~` in place of `-` where two kernels disagree on
-what an argument is, as `disagree` has it, so that recore does not explain an old module's
-arguments with a new kernel's names. A kernel after `--compare` is only read for that and gives no
-line: android13-5.15, build 17303523, `Image` and `nm vmlinux`. 210 lines have the mark. The
-kernels before 5.2 cannot be asked, so a name that changed before 5.10 has none.
+A line starts with the versions it holds for: `5.10-6.12` where the oldest kernel that has it is
+5.10, the newest 6.12, and none between them has another, and `5.10` where one kernel has it. A
+function that changed has a line for each prototype, oldest first: 425 do, with 451 lines more
+than names. recore takes the line nearest to the version a module was built for, and explains a
+call only where that version is within the line's. Left out, 5.15 and 6.1 say how good that is.
+Where the kernels on both sides of one agree, it has their line too, but for 3 of 9,425 names.
+Where they differ, it has the older one's for 193 names, the newer one's for 154 and neither for
+20, so neither side is the better guess. Nor is anything known before the oldest: 41 of the 4,328
+names 5.10 shares with 5.15 take other arguments there, and 79 of 3,981 differ from 6.12's.
 
-GKI's modules add 416 names and change 5 lines the 5.10 kernel gave, such as `can_put_echo_skb`,
-which gained a frame length. GKI builds no mac80211 or cfg80211 and the Pixel 9's modules have no
+GKI's modules add 416 names. GKI builds no mac80211 or cfg80211 and the Pixel 9's modules have no
 BTF, so the 5.10 line is still the only one a 6.x module's call to those gets. Against the DWARF
 of the modules that import them, 9 of the 130 (module, name) pairs of Debian's 6.12 arm64 modules
 that take a line only the 5.10 kernel gives differ: 8 mac80211 and cfg80211 names that 6.x gave
@@ -37,7 +38,7 @@ more parameters, six a `link_id`, such as `ieee80211_nullfunc_get`, one a channe
 
 Kernels before 5.2 carry no BTF. `--headers kernel_headers.txt` adds, after every kernel, the
 lines of that file, written by hand from the headers of the Pixel 5's 4.19 and the Pixel 2's 4.4
-in this table's spelling, each under the header it came from.
+as this table writes them, each under the header it came from.
 
 A kernel built with an older pahole, such as Debian's 6.12, gives its assembly functions, such as
 `__arch_copy_from_user`, the prototype `void (void)`, so it is not one of them.
@@ -46,8 +47,8 @@ Types are reduced as ghidra/ExportPrototypes.java reduces an archive's: numbers 
 spell them, `long`, `ulong` and `size_t` by name, with `ssize_t` as `long`, pointers to numbers,
 and every other pointer as `void *`. Every other width is a 64-bit kernel's, such as the 8 bytes
 of `phys_addr_t`, so the table does not describe a 32-bit kernel. A function that takes or returns a
-struct by value has no such spelling and is left out. Lines read `- <return> <name>(<params>)`,
-or `~` where kernels disagree, sorted by name.
+struct by value has no such spelling and is left out. Lines read `<versions> <return>
+<name>(<params>)`, sorted by name and then by version.
 
 With `--kcfi`, writes kcfi.protos instead: every function type a kernel's BTF holds, by its kCFI
 hash, so that the hash clang puts before a module's function names that function's type.
@@ -77,6 +78,7 @@ is licensed under the GPL-2.0.
 """
 
 import collections
+import itertools
 import os
 import re
 import struct
@@ -185,7 +187,7 @@ class Btf:
         return None
 
     def prototype(self, name, proto):
-        """The table's line for a function, or None if a type has no reduced spelling."""
+        """A function's prototype as the table spells it, or None if a type has no such spelling."""
         returns = self.spell(self.returns(proto))
         if returns is None:
             return None
@@ -201,7 +203,7 @@ class Btf:
                 param = f"param_{index + 1}"
             params.append(spelling + param if spelling.endswith("*") else f"{spelling} {param}")
         space = "" if returns.endswith("*") else " "
-        return f"- {returns}{space}{name}({', '.join(params) or 'void'})"
+        return f"{returns}{space}{name}({', '.join(params) or 'void'})"
 
 
 def find_btf(data):
@@ -260,27 +262,14 @@ def module(path, kernel):
 
 
 def table(btf, exported):
-    """The line of every exported function, by name. Where several functions share a name, the
+    """The prototype of every exported function, by name. Where several functions share a name, the
     global one is the export."""
     found = {}
     for name, proto, is_global in btf.functions():
         if name in exported and (name not in found or is_global):
             found[name] = proto
-    lines = {name: btf.prototype(name, proto) for name, proto in found.items()}
-    return {name: line for name, line in lines.items() if line is not None}
-
-
-def numbers(line):
-    """The parameters of a line, each as its name if it is a number and as None if a pointer."""
-    params = line[line.index("(") + 1 : -1].split(", ")
-    return [None if param.endswith("...") or "*" in param else param.rsplit(" ", 1)[-1] for param in params]
-
-
-def disagree(one, other):
-    """Whether two kernels' lines for a function say different things of an argument: they take
-    another number of them, or have a number of another name, or a pointer, in the same place. A
-    pointer's name is left out, since it is not what tells a call's arguments apart."""
-    return numbers(one) != numbers(other)
+    prototypes = {name: btf.prototype(name, proto) for name, proto in found.items()}
+    return {name: prototype for name, prototype in prototypes.items() if prototype is not None}
 
 
 def xxh64(data):
@@ -541,11 +530,26 @@ def kcfi_main(args):
         print(f"{hash:08x} {spelling} {line}")
 
 
+def version(data):
+    """The version a kernel gives itself, as (6, 12)."""
+    major, minor = re.search(rb"Linux version (\d+)\.(\d+)", data).groups()
+    return int(major), int(minor)
+
+
 def written(path):
-    """The lines of a file of prototypes written by hand, by name."""
+    """The lines of a file of prototypes written by hand, as (name, version, prototype)."""
     with open(path) as file:
-        lines = [line.rstrip("\n") for line in file if line.startswith("- ")]
-    return {line.split("(")[0].rsplit(" ", 1)[-1].lstrip("*"): line for line in lines}
+        for line in file:
+            if line[0].isdigit():
+                since, prototype = line.rstrip("\n").split(" ", 1)
+                yield prototype.split("(")[0].rsplit(" ", 1)[-1].lstrip("*"), tuple(map(int, since.split("."))), prototype
+
+
+def spans(prototypes):
+    """The prototypes a function has had, by version, as (oldest version, newest, prototype)."""
+    for prototype, versions in itertools.groupby(sorted(prototypes), key=prototypes.get):
+        versions = list(versions)
+        yield versions[0], versions[-1], prototype
 
 
 def main():
@@ -554,27 +558,24 @@ def main():
     args, headers = sys.argv[1:], None
     if args[-2:-1] == ["--headers"]:
         args, headers = args[:-2], args[-1]
-    lines, changed, compared = {}, set(), False
+    functions = collections.defaultdict(dict)
     while args:
-        if args[0] == "--compare":
-            compared, args = True, args[1:]
         if args[0] == "--modules":
             modules = sorted(os.path.join(args[1], name) for name in os.listdir(args[1]) if name.endswith(".ko"))
             sources, args = [module(path, btf) for path in modules], args[2:]
         else:
             with open(args[0], "rb") as file:
-                btf = Btf(find_btf(file.read()))
+                data = file.read()
+            btf, built = Btf(find_btf(data)), version(data)
             sources, args = [(btf, exports(args[1]))], args[2:]
         for source, exported in sources:
-            for name, line in table(source, exported).items():
-                if name in lines and disagree(lines[name], line):
-                    changed.add(name)
-                if not compared:
-                    lines.setdefault(name, line)
-    for name, line in (written(headers) if headers else {}).items():
-        lines.setdefault(name, line)
-    for name in sorted(lines):
-        print("~" + lines[name][1:] if name in changed else lines[name])
+            for name, prototype in table(source, exported).items():
+                functions[name].setdefault(built, prototype)
+    for name, built, prototype in written(headers) if headers else ():
+        functions[name].setdefault(built, prototype)
+    for name in sorted(functions):
+        for oldest, newest, prototype in spans(functions[name]):
+            print("-".join(f"{major}.{minor}" for major, minor in sorted({oldest, newest})), prototype)
 
 
 if __name__ == "__main__":
