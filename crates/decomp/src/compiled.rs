@@ -16,7 +16,8 @@
 //! From version 1.25 pahole, which makes a kernel's BTF, leaves out a function whose parameters do
 //! not arrive where its prototype says. What it still lists has lost arguments only at its end. The
 //! kernel's embedded configuration has the version. pahole goes by name, so of a name that several
-//! functions have it says nothing of the others.
+//! functions have it says nothing of the others. It also keeps functions that take a struct in two
+//! registers, whatever they lost.
 //!
 //! A drop from a function that lists more arguments than fit in registers and still reads all
 //! eight is not seen.
@@ -330,10 +331,11 @@ impl<'a> Compiler<'a> {
         (is_alike && self.arguments(caller.addr).handed_on.iter().any(|call| call.site == site && call.registers & all == all)).then_some(caller)
     }
 
-    /// Whether the arguments that `function` lost are the last ones its source lists.
-    fn loses_the_last(&self, types: &Types, function: &Function) -> bool {
+    /// Whether the arguments that `function` lost are the last ones of `params`, which its source
+    /// lists.
+    fn loses_the_last(&self, types: &Types, function: &Function, params: &[Passed]) -> bool {
         let is_filtered = || pahole_version(self.image).is_some_and(|version| version >= FILTERS);
-        *self.filtered.get_or_init(is_filtered) && types.functions.iter().filter(|other| other.name == function.name).count() == 1
+        params.iter().all(|param| param.registers == 1) && *self.filtered.get_or_init(is_filtered) && types.functions.iter().filter(|other| other.name == function.name).count() == 1
     }
 
     /// What the function at `function.addr` takes, whose name has the prototype in the source
@@ -365,17 +367,8 @@ impl<'a> Compiler<'a> {
             // something else, so what a register holds has to be the same for fewer.
             left = left.max(count(self.calls_to(entry).iter().fold(first(registers), |every, &site| every & set_before(self.image, site))));
         }
-        if self.loses_the_last(types, function) {
-            let mut end = 0;
-            let kept = params.iter().take_while(|param| {
-                let start = end;
-                end += param.registers;
-                end <= left && param.fits(start, &taken)
-            });
-            let kept = kept.count();
-            if params[..kept].iter().map(|param| param.registers).sum::<usize>() == left {
-                return Compiled::As(Prototype { params: declared.params[..kept].to_vec(), ..declared.clone() });
-            }
+        if self.loses_the_last(types, function, &params) && params[..left].iter().enumerate().all(|(register, param)| param.fits(register, &taken)) {
+            return Compiled::As(Prototype { params: declared.params[..left].to_vec(), ..declared.clone() });
         }
         let Some(mut found) = candidates(&params, left, &taken) else { return Compiled::Unknown };
         for fewer in read..left {
@@ -502,23 +495,29 @@ mod tests {
     fn the_last_argument_is_the_lost_one_where_pahole_filtered() {
         // `ldr x8, [x0]; str w1, [x0]; str x2, [x0]`: `cmd` or `arg`, then `arg` or `thread`.
         let code = [POINTERS[0], 0xb900_0001, 0xf900_0002];
-        let names = |version: u32, code: &[u32], twice: bool| {
+        let names = |version: u32, code: &[u32], change: fn(&mut Types)| {
             let (mut image, mut types) = kernel(code, THREE, false);
             let mut config = flate2::write::GzEncoder::new(b"IKCFG_ST".to_vec(), flate2::Compression::fast());
             write!(config, "CONFIG_ARM64=y\nCONFIG_PAHOLE_VERSION={version}\n").unwrap();
             image.sections.push(Section { name: ".rodata".into(), addr: BASE + 0x1000, data: config.finish().unwrap(), file_offset: None, executable: false, writable: false });
-            if twice {
-                types.functions[0].name = "f".into();
-            }
+            change(&mut types);
             let analysis = recore::analyze(&image);
             names(Compiler::new(&image, &analysis, &types).unwrap().prototype(&types, types.function_at(ENTRY).unwrap()))
         };
-        assert_eq!(names(125, &code, false), ["filp", "cmd", "arg"]);
-        assert_eq!(names(123, &code, false), ["filp", "", ""]);
+        assert_eq!(names(125, &code, |_| ()), ["filp", "cmd", "arg"]);
+        assert_eq!(names(123, &code, |_| ()), ["filp", "", ""]);
         // Two functions of the name, and pahole kept the prototype for one of them.
-        assert_eq!(names(125, &code, true), ["filp", "", ""]);
+        assert_eq!(names(125, &code, |types| types.functions[0].name = "f".into()), ["filp", "", ""]);
         // `ldr x9, [x2]` loads from the third, so it is not `arg`.
-        assert_eq!(names(125, &POINTERS, false), ["filp", "", "thread"]);
+        assert_eq!(names(125, &POINTERS, |_| ()), ["filp", "", "thread"]);
+        // `str x3, [x0]` too: `filp`, `cmd` and an `arg` of two registers, or `cmd` is the lost one.
+        let with_struct = |types: &mut Types| {
+            let pair = types.named(Named::Struct, "pair", 16).0;
+            let Type::Function(mut prototype) = types.get(types.functions[1].prototype).clone() else { panic!() };
+            prototype.params[2].1 = pair;
+            types.functions[1].prototype = types.add(Type::Function(prototype));
+        };
+        assert_ne!(names(125, &[code[0], code[1], code[2], 0xf900_0003], with_struct)[1], "cmd");
     }
 
     #[test]
