@@ -212,7 +212,8 @@ struct Walk {
     reach_end: u64,
     /// False when an indirect jump could not be followed, so more may be reachable.
     complete: bool,
-    /// Some path ran through code outside the function's own extent.
+    /// Some path passed a control outside the function's own extent, or ran on from there into
+    /// another function's entry.
     left_extent: bool,
 }
 
@@ -343,6 +344,9 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, only_
                 let came_back = || run_start == boundary && matches!(before, Some(Flow::Call(target)) if program.has_return(target));
                 if (program.runs_on || !after_call || came_back()) && program.is_start(boundary) && program.is_covered(boundary - 1) && target_returns(boundary) {
                     result.may_return = true;
+                    // Code outside the extent may lie right before the entry with no control
+                    // that this passed.
+                    result.left_extent |= !in_extent(boundary - 1);
                 }
                 break;
             };
@@ -1277,6 +1281,27 @@ mod tests {
         assert_eq!(constant.ranges, [(0x401010, 0x401018)]);
         assert!(!constant.noreturn);
         assert_eq!(constant.runs_on, Some(0x401018));
+    }
+
+    /// A jump into the end of another function, which runs on into a third with no control between.
+    /// That the third never returns shows a round later than what the jump leads to was looked at.
+    #[test]
+    fn a_jump_to_code_that_runs_on_into_a_function_that_never_returns_never_returns() {
+        const JUMP_INTO_THE_NEXT: [u8; 4] = [0x31, 0xc9, 0xeb, 0x11]; // xor ecx, ecx; jmp 0x401035
+        #[rustfmt::skip]
+        const BRANCH_PAST_RET: [u8; 10] = [
+            0x85, 0xc9,                    // test ecx, ecx
+            0x75, 0x01,                    // jnz 0x401035
+            0xc3,                          // ret
+            0xb8, 0x01, 0x00, 0x00, 0x00,  // 0x401035  mov eax, 1
+        ];
+        const CALL_THE_LOOP: [u8; 6] = [0xe8, 0x01, 0x00, 0x00, 0x00, RET]; // call 0x401040
+        const LOOP: [u8; 2] = [0xeb, 0xfe];
+        let functions = analyze(&[(0x401020, &JUMP_INTO_THE_NEXT), (0x401030, &BRANCH_PAST_RET), (0x40103a, &CALL_THE_LOOP), (0x401040, &LOOP)]);
+
+        assert!(function(&functions, 0x40103a).noreturn);
+        assert!(!function(&functions, 0x401030).noreturn);
+        assert!(function(&functions, 0x401020).noreturn);
     }
 
     /// A compiler that knows a call never returns emits nothing after it but padding, if that.
