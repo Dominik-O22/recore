@@ -141,8 +141,9 @@ fn several_functions_share_an_answer() {
     // Names of nothing are counted, and cost the functions among them no room.
     let mut names: Vec<String> = (0..1_500).map(|index| format!("no_such_function_{index}")).collect();
     names.push(entry.clone());
+    names.push(long.to_string());
     let mistaken = client.tool("decompile", json!({ "functions": names, "timeout": 120.0 })).unwrap();
-    assert!(mistaken.len() < 25_000 && mistaken.contains(&format!("\n// {entry}")) && mistaken.contains("\n// 1495 more of the 1501 asked for are no function either: no_such_function_5 "), "{mistaken}");
+    assert!((20_000..25_000).contains(&mistaken.len()) && mistaken.contains(&format!("\n// {entry}")) && mistaken.contains("\n// 1495 more of the 1502 asked for are no function either: no_such_function_5 "), "{mistaken}");
     assert!(text.len() < 25_000 && text.trim_end().lines().last().unwrap().contains(" of the 60 functions are left out, for the answer is full. Ask for them again: 0x"), "{text}");
 }
 

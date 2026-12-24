@@ -1634,6 +1634,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     // What is no function comes last.
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_cached_key(|&index| entries[index].as_ref().map_or(u64::MAX, |&(entry, _)| binary.program.body(entry).iter().map(|(start, end)| end - start).sum::<u64>()));
+    let resolved = entries.iter().filter(|entry| entry.is_ok()).count();
     let mut answers = vec![String::new(); entries.len()];
     let mut failed = 0;
     let (mut left_out, mut why) = (Vec::new(), "");
@@ -1684,7 +1685,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
                 let text = text.trim_matches('\n');
                 // One too long for the room left takes no more of it than its share, so that the
                 // others are shown too.
-                let share = if text.len() <= room { room } else { (room / (functions.len() - done)).max(LEAST) };
+                let share = if text.len() <= room { room } else { (room / (resolved - done)).max(LEAST) };
                 let text = lines_of(text, page, share).with_context(|| label.clone())?;
                 writeln!(out, "// {label} ({:.0} ms)", record.ms)?;
                 let asserted = asserted_names(&binary.program, entry);
