@@ -154,9 +154,15 @@ pub trait Arch: 'static {
     /// track registers where it cannot.
     const FLOW_READS_STATE: bool = true;
 
-    /// Whether `insn` may transfer control or not by what the instructions before it did, or says
-    /// so of those after it: a pass that classifies control flow steps over neither.
-    fn hangs_on_code_before(_insn: &Self::Insn) -> bool {
+    /// Whether `insn` is a jump that is one only where [`Arch::flow`] finds in the state what it
+    /// jumps through.
+    fn jumps_by_state(_insn: &Self::Insn) -> bool {
+        false
+    }
+
+    /// Whether `insn` makes some of those after it conditional, or was made so, as in a Thumb `IT`
+    /// block: how it decodes hangs on the instructions before it, so none is stepped over.
+    fn in_conditional_block(_insn: &Self::Insn) -> bool {
         false
     }
 

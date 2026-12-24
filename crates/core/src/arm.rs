@@ -822,11 +822,12 @@ impl Arch for Arm {
 
     /// In A32 code, a jump that runs only when a condition holds, which goes through a table
     /// where a compare before it bounds the index.
-    fn hangs_on_code_before(insn: &Insn) -> bool {
-        match insn {
-            Insn::A32(insn) => insn.conditional() && insn.may_leave(),
-            Insn::Thumb(insn) => insn.in_block(),
-        }
+    fn jumps_by_state(insn: &Insn) -> bool {
+        matches!(insn, Insn::A32(insn) if insn.conditional() && insn.may_leave())
+    }
+
+    fn in_conditional_block(insn: &Insn) -> bool {
+        matches!(insn, Insn::Thumb(insn) if insn.in_conditional_block())
     }
 
     /// A pointer to code: to Thumb code with the Thumb bit, to A32 code at a word without it.

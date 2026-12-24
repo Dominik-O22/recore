@@ -111,9 +111,10 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
             return function;
         };
         let bytes = &bytes[..bytes.len().min((to - from) as usize)];
-        // Where the last control transfer left off. The state only matters for resolving slots, so
-        // a fresh one from there is enough for a linear pass.
-        let mut since = from;
+        // The state at `since`, which is brought up to the few instructions whose flow reads it. It
+        // only matters for resolving slots, so a fresh one after any control transfer is enough
+        // for a linear pass.
+        let (mut state, mut since) = (A::State::default(), from);
         for step in steps::<A>(image, bytes, from, marks) {
             let decoded = match step {
                 Step::Plain { next, padding } => {
@@ -131,12 +132,12 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
                 body_end = decoded.next_addr();
             }
             let mut flow = A::flow(&insn, &A::State::default(), image);
-            // Few read the state, and what they read is worked out for them alone.
-            if A::FLOW_READS_STATE && (matches!(flow, Some(Flow::CallIndirect(None) | Flow::JumpIndirect(None))) || A::hangs_on_code_before(&insn)) {
-                let mut state = A::State::default();
+            if A::FLOW_READS_STATE && (matches!(flow, Some(Flow::CallIndirect(None) | Flow::JumpIndirect(None))) || A::jumps_by_state(&insn)) {
                 let before = A::decode(image, &bytes[(since - from) as usize..], since).take_while(|before| before.addr < decoded.addr);
                 before.filter_map(|before| before.insn).for_each(|before| A::step(&mut state, &before));
                 flow = A::flow(&insn, &state, image);
+                A::step(&mut state, &insn);
+                since = decoded.next_addr();
             }
             if let Some(flow) = flow {
                 let flow = match flow {
@@ -144,7 +145,7 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
                     flow => flow,
                 };
                 function.controls.push(Control { addr: decoded.addr, next: decoded.next_addr(), flow });
-                since = decoded.next_addr();
+                (state, since) = (A::State::default(), decoded.next_addr());
             }
         }
     }

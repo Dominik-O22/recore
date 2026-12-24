@@ -52,7 +52,7 @@ const MARKED_DATA: u8 = 16;
 /// file says starts another: a symbol or an unwind frame, or a call from outside the symbol.
 const IN_SYMBOL: u8 = 32;
 /// The instruction decoded here transfers control, or may, or decides how others do: see
-/// [`Arch::hangs_on_code_before`].
+/// [`Arch::jumps_by_state`] and [`Arch::in_conditional_block`].
 const STEERS: u8 = 64;
 /// The instruction decoded here is padding.
 const PADS: u8 = 128;
@@ -606,7 +606,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     self.branches_reach_far = true;
                 }
                 let Some(flow) = A::flow(insn, &state, self.image) else {
-                    if A::hangs_on_code_before(insn) {
+                    if A::jumps_by_state(insn) || A::in_conditional_block(insn) {
                         self.regions[index].flags[offset] |= STEERS;
                     }
                     if A::is_padding(insn) {

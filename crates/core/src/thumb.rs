@@ -98,7 +98,7 @@ impl Insn {
     }
 
     /// Whether it is an `IT` that makes others conditional, or one of those.
-    pub(crate) fn in_block(self) -> bool {
+    pub(crate) fn in_conditional_block(self) -> bool {
         self.conditional || !self.wide() && self.hw1 & 0xFF00 == 0xBF00 && self.hw1 & 15 != 0
     }
 
@@ -1013,8 +1013,8 @@ impl Arch for Thumb {
         (!insn.conditional).then_some(leaves)
     }
 
-    fn hangs_on_code_before(insn: &Insn) -> bool {
-        insn.in_block()
+    fn in_conditional_block(insn: &Insn) -> bool {
+        insn.in_conditional_block()
     }
 
     /// A pointer to code: one with the Thumb bit.
