@@ -386,17 +386,17 @@ impl Types {
             None if depth == 0 => Holds::Endless,
             None => {
                 seen.insert(kind, Holds::Open);
-                let mut holds = Holds::Nothing;
+                let mut deepest = None;
                 for field in fields {
-                    if let (Holds::Data(levels), Holds::Nothing | Holds::Data(_)) = (self.holds_within(field.kind, seen, depth - 1), holds) {
-                        let most = if let Holds::Data(most) = holds { most } else { 0 };
-                        holds = Holds::Data(most.max(levels + 1));
+                    if let Holds::Data(levels) = self.holds_within(field.kind, seen, depth - 1) {
+                        deepest = deepest.max(Some(levels + 1));
                     }
                 }
-                match holds {
+                match deepest {
                     _ if seen[&kind] == Holds::Endless => Holds::Endless,
-                    Holds::Data(NESTED..) => Holds::Endless,
-                    holds => holds,
+                    Some(NESTED..) => Holds::Endless,
+                    Some(levels) => Holds::Data(levels),
+                    None => Holds::Nothing,
                 }
             }
         };
