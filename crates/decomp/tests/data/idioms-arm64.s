@@ -195,7 +195,15 @@
 	cbz	w4, 2f
 	add	x0, sp, #8
 	bl	fill
-	mov	w0, #1
+	// A check whose failure comes right after it.
+	mrs	x0, SP_EL0
+	ldr	x2, [sp, #24]
+	ldr	x1, [x0, #1384]
+	subs	x2, x2, x1
+	mov	x1, #0
+	b.eq	3f
+	bl	__stack_chk_fail
+3:	mov	w0, #1
 	// The address of the task moves once more.
 2:	mrs	x1, SP_EL0
 	mov	x3, x1

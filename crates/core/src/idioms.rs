@@ -22,6 +22,8 @@ pub enum Fold {
     /// This instruction, which is part of the stack protector: a store of zero into the slot of
     /// the canary, which holds its place in the frame, or nothing.
     Canary(u32),
+    /// Where that slot is, from the stack pointer that the function was entered with.
+    CanarySlot(i32),
     /// Nothing, but that this register, which passes arguments and results, no longer holds one.
     LeftOver(u32),
     /// The same, where the stack protector used the register.
@@ -60,15 +62,15 @@ const LONGEST_LOOK: usize = 400;
 /// How far back a value of the canary check is looked for, in instructions.
 const LONGEST_CHECK: usize = 64;
 
-/// The instructions of the function whose code is `body` that read as others, by address. A call
-/// at an address `fails` accepts is one to `__stack_chk_fail`.
-pub fn folds(image: &Image, body: &[(u64, u64)], fails: &dyn Fn(u64) -> bool) -> Vec<(u64, Fold)> {
+/// The instructions of the function at `entry` whose code `body` gives that read as others, by
+/// address. A call at an address `fails` accepts is one to `__stack_chk_fail`.
+pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, fails: &dyn Fn(u64) -> bool) -> Vec<(u64, Fold)> {
     if image.machine != Machine::Aarch64 {
         return Vec::new();
     }
-    let code: Vec<Vec<Insn>> = body
-        .iter()
-        .map(|&(start, end)| {
+    let code: Vec<Vec<Insn>> = body()
+        .into_iter()
+        .map(|(start, end)| {
             let bytes = image.bytes_from(start).unwrap_or(&[]);
             let words = bytes.as_chunks().0.iter().map(|&word| u32::from_le_bytes(word));
             words.zip((start..end).step_by(4)).map(|(word, addr)| Insn { word, addr }).collect()
@@ -92,7 +94,7 @@ pub fn folds(image: &Image, body: &[(u64, u64)], fails: &dyn Fn(u64) -> bool) ->
     if !switches.is_empty() {
         found.extend(code.iter().flat_map(|insns| (0..insns.len()).filter_map(|at| guard(image, insns, at, &switches))));
     }
-    found.extend(canary(&code, fails).into_iter().flatten());
+    found.extend(canary(&code, entry, fails).into_iter().flatten());
     found
 }
 
@@ -344,6 +346,35 @@ fn frame_slot(insn: Insn) -> Option<(u32, i64)> {
     matches!(base(insn), 29 | 31).then_some((base(insn), offset))
 }
 
+/// Where `slot` is from the stack pointer at the function's entry, by what the prologue before
+/// the instruction at `at` does to the stack and frame pointers.
+fn from_entry(insns: &[Insn], entry: u64, at: usize, (register, offset): (u32, i64)) -> Option<i32> {
+    let start = insns.partition_point(|insn| insn.addr < entry);
+    let (mut stack, mut frame) = (0, None);
+    for insn in insns.get(start..at).filter(|insns| insns.first().is_some_and(|insn| insn.addr == entry))? {
+        let word = insn.word;
+        let immediate = i64::from(word >> 10 & 0xFFF) << (12 * (word >> 22 & 1));
+        match word {
+            // `sub sp, sp, #imm`.
+            _ if word & 0xFF80_03FF == 0xD100_03FF => stack -= immediate,
+            // `add x29, sp, #imm`, which `mov x29, sp` is too.
+            _ if word & 0xFF80_03FF == 0x9100_03FD => frame = Some(stack + immediate),
+            // `stp xn, xm, [sp, #imm]!` and `str xn, [sp, #imm]!`.
+            _ if word & 0xFFC0_03E0 == 0xA980_03E0 => stack += i64::from((word << 10) as i32 >> 25) * 8,
+            _ if word & 0xFFE0_0FE0 == 0xF800_0FE0 => stack += i64::from((word << 11) as i32 >> 23),
+            // Anything else that sets the stack pointer: `add` and `sub`, and loads and stores
+            // that move it.
+            _ if low(*insn) == 31 && (word & 0x7F00_0000 == 0x1100_0000 || word & 0x7F00_0000 == 0x5100_0000 || word & 0x3FE0_0000 == 0x0B20_0000) => return None,
+            _ if base(*insn) == 31 && (word & 0x3A80_0000 == 0x2880_0000 || word & 0x3B20_0400 == 0x3800_0400) => return None,
+            // A loop, which may move it many times.
+            _ if insn.conditional().is_some_and(|target| target <= insn.addr) => return None,
+            _ if insn.registers().written >> 29 & 1 == 1 => frame = None,
+            _ => {}
+        }
+    }
+    i32::try_from(offset + if register == 31 { stack } else { frame? }).ok()
+}
+
 fn is_load(insn: Insn) -> bool {
     insn.word >> 22 & 1 == 1
 }
@@ -427,20 +458,23 @@ fn clear(insns: &[Insn], at: usize, register: u32, ends: &dyn Fn(Insn) -> bool) 
 
 /// The stack protector: the store of the canary into the frame, and each comparison of the two
 /// that leads to a call at an address `fails` accepts.
-fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, Fold)>> {
+fn canary(code: &[Vec<Insn>], entry: u64, fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, Fold)>> {
     let mut landings: Option<FxHashSet<u64>> = None;
     // GCC's sequence compares with `subs`, and clears the register of the canary at its end.
     let mut by_gcc = false;
     let ends = |insn: Insn| fails(insn.addr) || calls(insn) || returns(insn);
     // The slot of the canary and where it is loaded from, the same at every check.
     let mut place = None;
+    let mut checks = 0;
     let mut found = Vec::new();
     for insns in code {
         for (at, &branch) in insns.iter().enumerate() {
-            // `b.ne`.
-            if branch.word & 0xFF00_001F != 0x5400_0001 || !branch.conditional().is_some_and(|target| leads_to_failure(insns, target, fails)) {
-                continue;
-            }
+            // `b.ne` to the failure, or `b.eq` past it.
+            let passes = match (branch.word & 0xFF00_001F, branch.conditional()) {
+                (0x5400_0001, Some(target)) if leads_to_failure(insns, target, fails) => NOP,
+                (0x5400_0000, Some(target)) if leads_to_failure(insns, branch.addr + 4, fails) => 0x1400_0000 | (target.wrapping_sub(branch.addr) >> 2) as u32 & 0x03FF_FFFF,
+                _ => continue,
+            };
             let landings = landings.get_or_insert_with(|| code.iter().flatten().filter_map(|insn| insn.conditional().or_else(|| Some(insn.direct()?.1))).collect());
             // `cmp xn, xm` or `subs`.
             let compare = (at.saturating_sub(4)..at).rev().find(|&index| uses(insns[index]).1 & FLAGS != 0).filter(|&index| insns[index].word & 0xFFE0_FC00 == 0xEB00_0000)?;
@@ -457,12 +491,17 @@ fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, F
                 return None;
             }
             found.extend(canary_load(insns, landings, canary, compare, &ends)?);
-            found.push((branch.addr, Fold::Canary(NOP)));
+            found.push((branch.addr, Fold::Canary(passes)));
+            checks += 1;
             found.extend(clear(insns, compare + 1, low(insns[canary]), &ends).filter(|_| by_gcc));
         }
     }
     let (slot, offset) = place?;
     let landings = landings?;
+    // A check that was not matched, or something else, reads the slot.
+    if code.iter().flatten().filter(|insn| is_load(**insn) && frame_slot(**insn) == Some(slot)).count() != checks {
+        return None;
+    }
     let mut stores = code.iter().flat_map(|insns| (0..insns.len()).map(move |at| (insns, at))).filter(|&(insns, at)| !is_load(insns[at]) && frame_slot(insns[at]) == Some(slot));
     let (insns, at) = stores.next()?;
     let load = setter(insns, &landings, at, low(insns[at]))?;
@@ -472,5 +511,6 @@ fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, F
     found.extend(canary_load(insns, &landings, load, at, &ends)?);
     found.extend(clear(insns, at + 1, low(insns[at]), &|_| false).filter(|_| by_gcc));
     found.push((insns[at].addr, Fold::Canary(insns[at].word | 31)));
+    found.push((insns[at].addr, Fold::CanarySlot(from_entry(insns, entry, at, slot)?)));
     Some(found)
 }

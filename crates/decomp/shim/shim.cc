@@ -76,6 +76,7 @@ enum : uint32_t {
   RD_FOLD_CLOSES_USER_ACCESS,
   RD_FOLD_LEFT_OVER,
   RD_FOLD_CANARY_LEFT_OVER,
+  RD_FOLD_CANARY_SLOT,
 };
 
 // Pointers stay valid until the next call on the same session.
@@ -230,7 +231,9 @@ class SectionImage : public LoadImage {
   // the others do not: see rd_runs_on.
   bool functions_run_on = false;
   set<uint64_t> runs_on;
-  // Instructions of an idiom, each with the word to read in its place: see rd_fold.
+  // Whether any instruction is folded: see rd_fold.
+  bool folds = false;
+  // Instructions of an idiom, each with the word to read in its place.
   unordered_map<uint64_t, uint32_t> reads_as;
   // Instructions that read as one of OPERATIONS, and the index the engine knows the first by.
   unordered_map<uint64_t, uint4> operations;
@@ -241,6 +244,8 @@ class SectionImage : public LoadImage {
   unordered_map<uint64_t, uint32_t> left_over;
   // The instructions of each function's stack protector, in `reads_as` or `left_over`.
   unordered_map<uint64_t, vector<uint64_t>> canaries;
+  // Where each of those functions keeps its canary, from the stack pointer at its entry.
+  unordered_map<uint64_t, int32_t> canary_slots;
   // The addresses that `reads_as` is decoded at: those of its instructions with this bit turned
   // over, where no image has code. The engine keeps what it decoded by address, and the listing
   // shows the instruction that is there.
@@ -376,7 +381,11 @@ class Placed : public PcodeEmit {
 
  public:
   Placed(PcodeEmit &o, const Address &a) : out(o), at(a) {}
-  void dump(const Address &, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override { out.dump(at, opc, outvar, vars, isize); }
+  void dump(const Address &from, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+    // A branch goes as far from here as it does from there.
+    if (opc == CPUI_BRANCH && vars[0].space == at.getSpace()) vars[0].offset += at.getOffset() - from.getOffset();
+    out.dump(at, opc, outvar, vars, isize);
+  }
 };
 
 // The operations an idiom can read as, which come after the processor's own. The last two are
@@ -401,7 +410,7 @@ class SectionSleigh : public Sleigh {
   int4 oneInstruction(PcodeEmit &emit, const Address &addr) const override {
     uintb at = addr.getOffset();
     if (image.hidden(at)) throw BadDataError("The instruction is the entry of another function");
-    if (image.current != ~(uint64_t)0) {
+    if (image.folds && image.current != ~(uint64_t)0) {
       auto operation = image.operations.find(at);
       if (operation != image.operations.end()) {
         VarnodeData index = {getConstantSpace(), image.first_operation + operation->second, 4};
@@ -1381,16 +1390,18 @@ static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
   return true;
 }
 
-// Where the frame holds the canary whose instructions are at `parts`, or nowhere.
-static Address canary_slot(RdSession *session, const vector<uint64_t> &parts, Funcdata *fd) {
-  for (uint64_t part : parts) {
-    Address at = session->address(part);
-    for (auto it = fd->beginOpMain(at); it != fd->endOpMain(at); ++it) {
-      const Varnode *slot = it->second->getOut();
-      if (!it->second->isDead() && slot != nullptr && slot->getSpace()->getType() == IPTR_SPACEBASE && slot->getSize() == 8) return slot->getAddr();
-    }
-  }
-  return Address();
+// The type of the slot of a function's canary is set, so that no array below takes it in.
+static Symbol *lock_canary(RdSession *session, uint64_t addr, Funcdata *fd) {
+  auto slot = session->image->canary_slots.find(addr);
+  if (slot == session->image->canary_slots.end()) return nullptr;
+  Architecture *arch = session->arch;
+  AddrSpace *stack = arch->getStackSpace();
+  Address at(stack, stack->wrapOffset((uintb)(intb)slot->second));
+  ScopeLocal *scope = fd->getScopeLocal();
+  SymbolEntry *entry = scope->findAddr(at, Address());
+  if (entry == nullptr) entry = scope->addSymbol("", arch->types->getBase(8, TYPE_UNKNOWN), at, Address());
+  scope->setAttribute(entry->getSymbol(), Varnode::typelock);
+  return entry->getSymbol();
 }
 
 // Gives the variables of a decompiled function the names rd_name_local recorded, then lists
@@ -1873,6 +1884,7 @@ void rd_runs_on(RdSession *session, uint64_t function) { session->image->runs_on
 // or by `kind` one of OPERATIONS. The listing shows the instruction that is there.
 void rd_fold(RdSession *session, uint64_t function, uint64_t addr, uint32_t kind, uint32_t word) {
   SectionImage &image = *session->image;
+  image.folds = true;
   switch (kind) {
     case RD_FOLD_ATOMIC_LOAD:
       image.atomic_loads.insert(addr);
@@ -1890,6 +1902,9 @@ void rd_fold(RdSession *session, uint64_t function, uint64_t addr, uint32_t kind
     case RD_FOLD_CANARY_LEFT_OVER:
       image.canaries[function].push_back(addr);
       image.left_over[addr] = word;
+      return;
+    case RD_FOLD_CANARY_SLOT:
+      image.canary_slots[function] = (int32_t)word;
       return;
     case RD_FOLD_LEFT_OVER:
       image.left_over[addr] = word;
@@ -3533,6 +3548,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     Action *root = arch->allacts.getCurrent();
     root->reset(*fd);
     session->image->current = addr;
+    Symbol *canary = lock_canary(session, addr, fd);
     // Follows flow from the entry point, then runs the whole simplification pipeline.
     if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
     if (only_spills_register_param(fd)) {
@@ -3606,33 +3622,18 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       fd->warningHeader("Decompiled again without recovered structs the code reaches past the end of: " + names);
     }
     if (!hide_folded(session, addr, fd)) {
-      vector<uint64_t> &canary = session->image->canaries[addr];
-      Address slot = canary_slot(session, canary, fd);
+      // The slot of the canary holds something else too, so the function keeps its text.
+      for (uint64_t part : session->image->canaries[addr]) {
+        session->image->reads_as.erase(part);
+        session->image->left_over.erase(part);
+      }
+      session->image->canaries.erase(addr);
+      session->image->canary_slots.erase(addr);
       arch->clearAnalysis(fd);
-      Symbol *apart = nullptr;
-      if (!slot.isInvalid()) {
-        // An array below the slot took it in. A type that is set keeps the slot out of it.
-        ScopeLocal *scope = fd->getScopeLocal();
-        apart = scope->addSymbol("", arch->types->getBase(8, TYPE_UNKNOWN), slot, Address())->getSymbol();
-        scope->setAttribute(apart, Varnode::typelock);
-        root->reset(*fd);
-        if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
-      }
-      if (apart == nullptr || !hide_folded(session, addr, fd)) {
-        // The slot holds something else too, so the function keeps its text.
-        for (uint64_t part : canary) {
-          session->image->reads_as.erase(part);
-          session->image->left_over.erase(part);
-        }
-        session->image->canaries.erase(addr);
-        if (apart != nullptr) {
-          arch->clearAnalysis(fd);
-          fd->getScopeLocal()->removeSymbol(apart);
-        }
-        root->reset(*fd);
-        if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
-        hide_folded(session, addr, fd);
-      }
+      if (canary != nullptr) fd->getScopeLocal()->removeSymbol(canary);
+      root->reset(*fd);
+      if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
+      hide_folded(session, addr, fd);
     }
     session->locals = name_locals(session, addr, fd);
     ostringstream text;

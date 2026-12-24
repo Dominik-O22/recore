@@ -542,7 +542,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         }
         let calls = &analysis.calls;
         let fails = |at: u64| calls.binary_search_by_key(&at, |call| call.at).is_ok_and(|index| canary_failures.contains(&calls[index].target));
-        session.fold(entry, &recore::idioms::folds(&image, &body(entry), &fails));
+        session.fold(entry, &recore::idioms::folds(&image, entry, || body(entry), &fails));
         for (at, target, position, format) in text_calls(entry, &|addr| formats.contains(&addr)) {
             // One the engine does not take leaves the call to be worked out as before.
             let _ = session.format_call(entry, at, target, position, format);
