@@ -217,7 +217,7 @@ pub fn pcode(binary: &mut Binary, args: Pcode) -> Result<String> {
         writeln!(out, "block {index} {:#x}-{:#x} -> {}", block.start, block.stop, if successors.is_empty() { "exit".into() } else { successors.join(" ") })?;
         for op in flow.ops.iter().filter(|op| op.block == index).filter(visible) {
             if shown == limit || args.limit.is_none() && out.len() > ANSWER {
-                writeln!(out, "...{}", cut(shown, total, "operations ", &format!("`limit` {total} shows all")))?;
+                writeln!(out, "...{}", cut(shown, total, "operations ", format_args!("`limit` {total} shows all")))?;
                 return Ok(out);
             }
             shown += 1;
