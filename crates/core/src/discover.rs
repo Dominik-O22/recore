@@ -19,7 +19,7 @@ struct Region<'a> {
     /// Per byte, the length of the decoded instruction that begins there, or zero.
     insn_len: Vec<u8>,
     /// Per byte, what is known about the address: [`FOLLOWS_BREAK`], [`ASKED_AS_START`],
-    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`], [`IN_SYMBOL`], [`PATCHED`] and [`JUMP_LABEL`].
+    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`], [`IN_SYMBOL`], [`STEERS`] and [`PADS`].
     /// One array, so that looking up a call's target touches one place in memory.
     flags: Vec<u8>,
     /// Per page, the time `insn_len` or a [`FOLLOWS_BREAK`] flag last changed in it, on the
@@ -27,6 +27,9 @@ struct Region<'a> {
     changed: Vec<u32>,
     /// Per page, what the last gap scan of it did.
     scans: Vec<Option<PageScan>>,
+    /// Per block of [`RETRY_REACH`] bytes, whether an indirect jump that did not resolve lies in
+    /// it: of the many paths that run into decoded code, few come near one.
+    unresolved_near: Vec<bool>,
     /// One bit per byte: the byte is part of a decoded instruction.
     covered: Vec<u64>,
     /// One bit per byte: two decoded instructions share the byte, as happens when data is
@@ -43,15 +46,23 @@ const REFERENCED: u8 = 4;
 /// The byte is part of a jump table that lies among the code, of a literal pool, or of data the
 /// file marks as such.
 const IN_TABLE: u8 = 8;
-/// The file marks the byte as data, which also makes it [`IN_TABLE`].
+/// The file marks the byte as data, which also makes it [`IN_TABLE`]. Without that, the kernel
+/// rewrites the code here while it runs: see [`is_rewritten`].
 const MARKED_DATA: u8 = 16;
 /// The address lies strictly inside a function an ELF symbol gives a size, where only what the
 /// file says starts another: a symbol or an unwind frame, or a call from outside the symbol.
 const IN_SYMBOL: u8 = 32;
-/// The kernel overwrites the byte with other code, so a `nop` there is code and not padding.
-const PATCHED: u8 = 64;
-/// The instruction is one of [`Image::jump_labels`]: a `nop` there is no padding.
-const JUMP_LABEL: u8 = 128;
+/// The instruction decoded here transfers control, or may, or decides how others do: see
+/// [`Arch::jumps_by_state`] and [`Arch::in_conditional_block`].
+const STEERS: u8 = 64;
+/// The instruction decoded here is padding.
+const PADS: u8 = 128;
+
+/// Whether the `flags` of an address say that a kernel's alternative or jump label rewrites the
+/// instruction there, so that a `nop` is code and not padding.
+fn is_rewritten(flags: u8) -> bool {
+    flags & (IN_TABLE | MARKED_DATA) == MARKED_DATA
+}
 
 /// The gap scan works through a section in pages of this many bytes.
 const PAGE: usize = 4096;
@@ -123,6 +134,12 @@ impl Region<'_> {
         self.flags[offset] & FOLLOWS_BREAK != 0
     }
 
+    /// Whether an indirect jump that did not resolve may lie within [`RETRY_REACH`] of `offset`.
+    fn may_reach_unresolved(&self, offset: usize) -> bool {
+        let block = offset / RETRY_REACH as usize;
+        self.unresolved_near[block] || self.unresolved_near[block + 1]
+    }
+
     /// Notes that `insn_len` or a [`FOLLOWS_BREAK`] flag changed at `offset`.
     fn touch(&mut self, offset: usize, time: u32) {
         self.changed[offset / PAGE] = time;
@@ -136,6 +153,41 @@ impl Region<'_> {
         // A change made during the scan itself counts: the scan may have looked there first.
         let unchanged = self.changed[entry.0 / PAGE..=last].iter().all(|&changed| changed < scan.time);
         (scan.entry == entry && scan.tables == tables && unchanged).then_some(scan)
+    }
+}
+
+/// What discovery decoded of one section: enough to step over an instruction that steers no
+/// control without decoding it again.
+pub struct Marks {
+    /// The section's place in [`Image::sections`], and where it begins.
+    section: usize,
+    addr: u64,
+    /// Per byte, the length of the instruction that begins there, with [`PADS`], or zero where
+    /// none does or it steers control.
+    plain: Vec<u8>,
+}
+
+impl Marks {
+    fn new(image: &Image, region: Region) -> Marks {
+        let mut plain = region.insn_len;
+        for (len, flags) in plain.iter_mut().zip(region.flags) {
+            *len = if *len == 0 || flags & STEERS != 0 { 0 } else { *len | flags & PADS };
+        }
+        let section = image.sections.iter().position(|section| std::ptr::eq(section, region.section)).expect("a region is of a section");
+        Marks { section, addr: region.section.addr, plain }
+    }
+
+    /// Whether these are of the section that [`Image::bytes_from`] reads `addr` from, and not of
+    /// one that overlaps it with other bytes.
+    pub fn are_of_bytes_from(&self, image: &Image, addr: u64) -> bool {
+        image.section_at(addr).is_some_and(|section| std::ptr::eq(section, &image.sections[self.section]))
+    }
+
+    /// The length of the instruction decoded at `addr` of the section, and whether it is padding,
+    /// unless it steers control.
+    pub fn plain_insn(&self, addr: u64) -> Option<(u8, bool)> {
+        let mark = *self.plain.get((addr - self.addr) as usize)?;
+        (mark != 0).then_some((mark & !PADS, mark & PADS != 0))
     }
 }
 
@@ -169,6 +221,8 @@ pub struct Discovery {
     /// Calls through a register that the code on the way to them loaded from a slot, as call
     /// address to slot. Decoding the call on its own cannot tell where it goes.
     pub register_calls: FxHashMap<u64, u64>,
+    /// What was decoded, per section that holds functions.
+    pub marks: Vec<Marks>,
 }
 
 /// A set of addresses, for asking of very many ranges whether any member lies inside. Most
@@ -520,8 +574,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
             let queue = if self.pending.is_empty() { &mut self.deferred } else { &mut self.pending };
             let Some(next) = queue.last() else { break };
             let region = self.regions.iter().position(|r| r.section.contains(next.addr));
-            let decoded = region.is_some_and(|index| self.regions[index].insn_len[(next.addr - self.regions[index].section.addr) as usize] != 0);
-            if region.is_none() || decoded && !(next.trusted && self.unresolved.range(next.addr..next.addr + RETRY_REACH).next().is_some()) {
+            let offset = region.map_or(0, |index| (next.addr - self.regions[index].section.addr) as usize);
+            let decoded = region.is_some_and(|index| self.regions[index].insn_len[offset] != 0);
+            if region.is_none() || decoded && !(next.trusted && region.is_some_and(|index| self.regions[index].may_reach_unresolved(offset))) {
                 queue.pop();
                 continue;
             }
@@ -560,15 +615,15 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     self.regions[index].flags[offset] |= FOLLOWS_BREAK;
                     break;
                 }
-                let label = self.regions[index].flags[offset] & JUMP_LABEL != 0;
-                let patched = label || self.regions[index].flags[offset] & PATCHED != 0;
-                let Some(insn) = decoded.insn.filter(|insn| !(after_call && A::ends_code(insn) && !patched)) else {
+                let rewritten = is_rewritten(self.regions[index].flags[offset]);
+                let Some(insn) = decoded.insn.filter(|insn| !(after_call && A::ends_code(insn) && !rewritten)) else {
                     self.regions[index].insn_len[offset] = 0;
                     break;
                 };
                 after_call = false;
                 self.regions[index].cover(offset, usize::from(decoded.len.max(1)));
-                if label && let Some(target) = self.image.jump_label(decoded.addr) {
+                if rewritten && let Some(target) = self.image.jump_label(decoded.addr) {
+                    self.regions[index].flags[offset] |= STEERS;
                     if !speculative {
                         self.jumps.push((decoded.addr, target));
                     }
@@ -582,6 +637,12 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     self.branches_reach_far = true;
                 }
                 let Some(flow) = A::flow(insn, &state, self.image) else {
+                    if A::jumps_by_state(insn) || A::in_conditional_block(insn) {
+                        self.regions[index].flags[offset] |= STEERS;
+                    }
+                    if A::is_padding(insn) {
+                        self.regions[index].flags[offset] |= PADS;
+                    }
                     if let Some((base, data)) = A::based_data_address(insn, &state) {
                         let from_image_base = self.image.base != 0 && base == self.image.base;
                         if from_image_base {
@@ -624,9 +685,10 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     A::step(&mut state, insn);
                     continue;
                 };
+                self.regions[index].flags[offset] |= STEERS;
                 // As [`crate::arch::flow_at`] says.
                 let flow = match flow {
-                    Flow::Jump(target) if self.regions[index].flags[offset] & PATCHED != 0 => Flow::Branch(target),
+                    Flow::Jump(target) if rewritten => Flow::Branch(target),
                     flow => flow,
                 };
                 // A call or jump through a variable reads it, as an instruction that loads it
@@ -690,6 +752,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                             Some(table) => self.accept_table(jump, table, A::after_jump(state, insn), trusted, speculative),
                             None => {
                                 self.unresolved.insert(jump);
+                                self.regions[index].unresolved_near[offset / RETRY_REACH as usize] = true;
                             }
                         }
                         true
@@ -865,8 +928,11 @@ impl<'a, A: Arch> Explorer<'a, A> {
     /// jump follows in a straight line, replays the instructions up to it with this path's
     /// state, which may know the table that the first path to get there did not.
     fn retry_jump_ahead(&mut self, index: usize, addr: u64, mut state: A::State) {
-        let Some(&jump) = self.unresolved.range(addr..addr + RETRY_REACH).next() else { return };
         let section = self.regions[index].section;
+        if !self.regions[index].may_reach_unresolved((addr - section.addr) as usize) {
+            return;
+        }
+        let Some(&jump) = self.unresolved.range(addr..addr + RETRY_REACH).next() else { return };
         for decoded in A::decode(self.image, &section.data[(addr - section.addr) as usize..], addr) {
             let Some(insn) = decoded.insn else { return };
             match A::flow(&insn, &state, self.image) {
@@ -1136,20 +1202,21 @@ impl<'a, A: Arch> Explorer<'a, A> {
         let heads: Vec<u64> = self
             .jumps
             .iter()
-            .filter(|&&(from, to)| from > to && self.starts.get(&to) == Some(&Origin::GapAligned) && self.starts.range(to + 1..=from).next().is_none())
+            .filter(|&&(from, to)| from > to && self.asked_by_layout(to) && self.starts.get(&to) == Some(&Origin::GapAligned) && self.starts.range(to + 1..=from).next().is_none())
             .map(|&(_, to)| to)
             .collect::<BTreeSet<u64>>()
             .into_iter()
-            .filter(|&head| !self.is_referenced(head) && self.call_before(head).is_some())
+            .filter(|&head| self.call_before(head).is_some())
             .collect();
         for head in heads {
             self.demote_run_into(head);
         }
     }
 
-    /// Whether something calls `addr`, takes it, exports it or points to it from data.
-    fn is_referenced(&self, addr: u64) -> bool {
-        self.region_index(addr).is_some_and(|index| self.regions[index].flags[(addr - self.regions[index].section.addr) as usize] & REFERENCED != 0)
+    /// Whether `addr` was asked about as an entry point, and nothing calls it, takes it, exports it
+    /// or points to it from data: told without a search of the entry points.
+    fn asked_by_layout(&self, addr: u64) -> bool {
+        self.region_index(addr).is_some_and(|index| self.regions[index].flags[(addr - self.regions[index].section.addr) as usize] & (ASKED_AS_START | REFERENCED) == ASKED_AS_START)
     }
 
     /// Removes the entry points that only calls reach which are jumps within a function: in code
@@ -1636,8 +1703,8 @@ impl<'a, A: Arch> Explorer<'a, A> {
                             !A::LITERAL_POOLS && self.regions[index].flags.get((scanned_to - section.addr) as usize).is_some_and(|flags| flags & (IN_TABLE | MARKED_DATA) == IN_TABLE)
                         };
                         let opens_after_hash = || padding_opens_after_hash && self.hash_before(index, decoded.addr);
-                        let patched = self.regions[index].flags[at] & (PATCHED | JUMP_LABEL) != 0;
-                        if (A::is_padding(insn) && !patched && !opens_after_hash()) || before_table() {
+                        let rewritten = is_rewritten(self.regions[index].flags[at]);
+                        if (A::is_padding(insn) && !rewritten && !opens_after_hash()) || before_table() {
                             skipped_padding = true;
                             continue;
                         }
@@ -1802,7 +1869,9 @@ pub fn discover<A: Arch>(image: &Image, frames: &[(u64, u64)], symbols: &[(u64, 
     let after_calls = std::mem::take(&mut explorer.after_calls);
     let frame_ends = std::mem::take(&mut explorer.frame_ends);
     let register_calls = std::mem::take(&mut explorer.register_calls);
-    Discovery { starts, jump_tables: explorer.jump_tables(), referenced: explorer.referenced, data_refs, uncertain_refs, code, inline_tables, after_calls, frame_ends, register_calls }
+    let jump_tables = explorer.jump_tables();
+    let marks = explorer.regions.into_iter().map(|region| Marks::new(image, region)).collect();
+    Discovery { starts, jump_tables, referenced: explorer.referenced, data_refs, uncertain_refs, code, inline_tables, after_calls, frame_ends, register_calls, marks }
 }
 
 /// Sorted ranges with those that overlap or touch joined.
@@ -1847,7 +1916,7 @@ impl Pointers {
 /// a damaged file lays over each other, are each cut to the section.
 fn initial_flags(marked: &[(u64, u64)], patched: &[(u64, u64)], labels: &[(u64, u64)], symbols: &[(u64, u64)], section: &Section) -> Vec<u8> {
     let mut flags = vec![0; section.data.len()];
-    for (ranges, flag) in [(marked, IN_TABLE | MARKED_DATA), (patched, PATCHED)] {
+    for (ranges, flag) in [(marked, IN_TABLE | MARKED_DATA), (patched, MARKED_DATA)] {
         let first = ranges.partition_point(|&(_, end)| end <= section.addr);
         for &(start, end) in ranges[first..].iter().take_while(|&&(start, _)| start < section.end()) {
             let (from, to) = (start.max(section.addr), end.min(section.end()));
@@ -1858,7 +1927,7 @@ fn initial_flags(marked: &[(u64, u64)], patched: &[(u64, u64)], labels: &[(u64, 
     }
     let first = labels.partition_point(|&(label, _)| label < section.addr);
     for &(label, _) in labels[first..].iter().take_while(|&&(label, _)| label < section.end()) {
-        flags[(label - section.addr) as usize] |= JUMP_LABEL;
+        flags[(label - section.addr) as usize] |= MARKED_DATA;
     }
     // Each lies in the section it starts in.
     let first = symbols.partition_point(|&(start, _)| start < section.addr);
@@ -1889,6 +1958,7 @@ fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a
             flags: initial_flags(&marked, &image.patched_code, &image.jump_labels, symbols, section),
             changed: vec![0; section.data.len() / PAGE + 1],
             scans: vec![None; section.data.len() / PAGE + 1],
+            unresolved_near: vec![false; section.data.len() / RETRY_REACH as usize + 2],
             covered: vec![0; section.data.len() / 64 + 2],
             shared: vec![0; section.data.len() / 64 + 2],
         })

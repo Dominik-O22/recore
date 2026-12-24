@@ -170,6 +170,18 @@ pub trait Arch: 'static {
     /// track registers where it cannot.
     const FLOW_READS_STATE: bool = true;
 
+    /// Whether `insn` is a jump that is one only where [`Arch::flow`] finds in the state what it
+    /// jumps through.
+    fn jumps_by_state(_insn: &Self::Insn) -> bool {
+        false
+    }
+
+    /// Whether `insn` makes some of those after it conditional, or was made so, as in a Thumb `IT`
+    /// block: how it decodes hangs on the instructions before it, so none is stepped over.
+    fn in_conditional_block(_insn: &Self::Insn) -> bool {
+        false
+    }
+
     /// Decodes consecutive instructions from `bytes` of `image`, which are loaded at `addr`.
     /// The image says what the bytes are where a machine has more than one instruction set.
     fn decode<'a>(image: &'a Image, bytes: &'a [u8], addr: u64) -> impl Iterator<Item = Decoded<Self::Insn>> + 'a;

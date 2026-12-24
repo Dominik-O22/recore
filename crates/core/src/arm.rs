@@ -92,6 +92,21 @@ impl A32 {
         self.addr + 8
     }
 
+    /// Whether the encoding is of a group that holds instructions that transfer control.
+    fn may_transfer(self) -> bool {
+        self.word >> 25 & 7 == 0b101 || self.may_leave()
+    }
+
+    /// Whether the instruction may go elsewhere than a branch to a label does: what writes PC names
+    /// it as its destination, or in its list of registers, but for UDF.
+    fn may_leave(self) -> bool {
+        match self.word >> 25 & 7 {
+            0b100 => self.word >> PC & 1 != 0,
+            0b101..=0b111 => false,
+            _ => self.rd() == PC || self.word & 0x0FF0_00F0 == 0x07F0_00F0,
+        }
+    }
+
     /// `B`, `BL` and `BLX` to a label, which goes to Thumb code at a halfword.
     pub(crate) fn direct(self) -> Option<(u64, Transfer)> {
         if self.word >> 25 & 7 != 0b101 {
@@ -198,6 +213,9 @@ impl A32 {
     /// `[start, end)` of the data a PC-relative load reads: `LDR`, `LDRB`, the halfword and
     /// doubleword forms, and `VLDR`.
     pub(crate) fn literal_range(self) -> Option<(u64, u64)> {
+        if self.rn() != PC {
+            return None;
+        }
         let address = |offset: u32, up: bool| if up { self.pc().wrapping_add(u64::from(offset)) } else { self.pc().wrapping_sub(u64::from(offset)) };
         if let Some(transfer) = self.transfer() {
             let Offset::Immediate(offset) = transfer.offset else { return None };
@@ -216,6 +234,9 @@ impl A32 {
 
     /// The register a literal `LDR` of a word loads.
     fn literal_word_register(self) -> Option<usize> {
+        if self.rn() != PC {
+            return None;
+        }
         let transfer = self.transfer()?;
         (self.literal_range().is_some() && transfer.size == 4 && !transfer.signed).then_some(transfer.rt)
     }
@@ -252,6 +273,10 @@ impl A32 {
 
     /// `CMP Rn, #imm` and `CMP Rn, Rm` where `Rm` holds a number.
     fn compare(self, state: &State) -> Option<(usize, u32)> {
+        // A data-processing instruction of opcode 10 that sets the flags.
+        if self.word & 0x0DF0_0000 != 0x0150_0000 {
+            return None;
+        }
         match self.data_processing()? {
             (10, true, rn, _, Operand::Immediate(bound)) => Some((rn, bound)),
             (10, true, rn, _, Operand::Shifted { rm, left: 0 }) => match state.registers[rm] {
@@ -336,7 +361,7 @@ impl Insn {
 }
 
 /// Decodes the A32 word at `offset` into `bytes`, which are loaded at `base`. Inlined into
-/// [`Decoder::next`] whatever else calls it: out of line, analyzing A32 code executes 5% more
+/// [`Decoder::advance`] whatever else calls it: out of line, analyzing A32 code executes 5% more
 /// instructions.
 #[inline(always)]
 pub(crate) fn decode_a32(bytes: &[u8], base: u64, offset: usize) -> Option<Decoded<Insn>> {
@@ -372,21 +397,26 @@ pub struct Decoder<'a> {
 }
 
 impl Decoder<'_> {
-    fn next(&mut self) -> Option<Decoded<Insn>> {
+    /// Decodes the instruction it is at into `insn`, where it can be read without copying it
+    /// again, and moves past it. Gives the length, and whether it is an instruction.
+    fn advance(&mut self) -> Option<(u8, bool)> {
         let addr = self.base + self.offset as u64;
         if !self.run.contains(&addr) {
             (self.set, self.run) = self.image.instruction_set(addr);
             self.it = 0;
         }
-        let decoded = match self.set {
-            InstructionSet::A32 => decode_a32(self.bytes, self.base, self.offset)?,
+        let (len, found) = match self.set {
+            InstructionSet::A32 => {
+                let Decoded { len, insn, .. } = decode_a32(self.bytes, self.base, self.offset)?;
+                (len, insn.map(|insn| self.insn = insn).is_some())
+            }
             InstructionSet::Thumb => {
-                let decoded = thumb::decode_at(self.bytes, self.base, self.offset, &mut self.it, true)?;
-                Decoded { addr: decoded.addr, len: decoded.len, insn: decoded.insn.map(Insn::Thumb) }
+                let Decoded { len, insn, .. } = thumb::decode_at(self.bytes, self.base, self.offset, &mut self.it, true)?;
+                (len, insn.map(|insn| self.insn = Insn::Thumb(insn)).is_some())
             }
         };
-        self.offset += usize::from(decoded.len);
-        Some(decoded)
+        self.offset += usize::from(len);
+        Some((len, found))
     }
 }
 
@@ -403,7 +433,7 @@ fn completed_address(insn: &Insn, state: &State, image: &Image) -> Option<u32> {
     match insn {
         Insn::Thumb(insn) => match pc_sum_thumb(insn) {
             Some(rd) => constant(rd).map(|offset| offset.wrapping_add(insn.addr as u32 + 4)),
-            None if insn.adr().is_some() || !absolute && (insn.literal_word_register().is_some() || insn.move_half().is_some()) => None,
+            None if !absolute || insn.adr().is_some() => None,
             None => Thumb::completed_address(insn, state),
         },
         Insn::A32(insn) => {
@@ -435,9 +465,9 @@ fn step_a32(state: &mut State, insn: A32) {
     }
     let kept = state.compare.filter(|_| !insn.sets_flags());
     state.written = 0;
-    let before = state.registers;
+    let before = insn.conditional().then_some(state.registers);
     apply_a32(state, insn);
-    if insn.conditional() {
+    if let Some(before) = before {
         for register in (0..16).filter(|register| state.written >> register & 1 != 0) {
             if state.registers[register] != before[register] {
                 state.registers[register] = Value::Unknown;
@@ -453,50 +483,53 @@ fn apply_a32(state: &mut State, insn: A32) {
         state.set(register, insn.literal.map_or(Value::Unknown, Value::Const));
         return;
     }
-    if let Some((register, address)) = insn.adr() {
-        state.set(register, Value::Const(address as u32));
-        return;
-    }
-    if let Some((register, other)) = insn.adds_pc() {
-        let value = match state.registers[other] {
-            Value::Const(offset) => Value::Const(offset.wrapping_add(insn.pc() as u32)),
-            _ => Value::Unknown,
-        };
-        state.set(register, value);
-        return;
-    }
-    if let Some((register, half, top)) = insn.move_half() {
-        let value = match (top, state.registers[register]) {
-            (false, _) => Value::Const(half),
-            (true, Value::Const(low)) => Value::Const(half << 16 | low & 0xFFFF),
-            (true, _) => Value::Unknown,
-        };
-        state.set(register, value);
-        return;
+    // Data processing, and what shares its encoding.
+    if word >> 26 & 3 == 0 {
+        if let Some((register, address)) = insn.adr() {
+            state.set(register, Value::Const(address as u32));
+            return;
+        }
+        if let Some((register, other)) = insn.adds_pc() {
+            let value = match state.registers[other] {
+                Value::Const(offset) => Value::Const(offset.wrapping_add(insn.pc() as u32)),
+                _ => Value::Unknown,
+            };
+            state.set(register, value);
+            return;
+        }
+        if let Some((register, half, top)) = insn.move_half() {
+            let value = match (top, state.registers[register]) {
+                (false, _) => Value::Const(half),
+                (true, Value::Const(low)) => Value::Const(half << 16 | low & 0xFFFF),
+                (true, _) => Value::Unknown,
+            };
+            state.set(register, value);
+            return;
+        }
+        if let Some((_, true)) = insn.exchange() {
+            state.clobber(CALLER_SAVED);
+            return;
+        }
+        if let Some((opcode, _, rn, rd, operand)) = insn.data_processing() {
+            // TST, TEQ, CMP and CMN write nothing.
+            if (8..=11).contains(&opcode) || rd == PC {
+                return;
+            }
+            let value = match (opcode, operand) {
+                // MOV and MVN of a number, MOV of a register and LSL.
+                (13, Operand::Immediate(value)) => Value::Const(value),
+                (15, Operand::Immediate(value)) => Value::Const(!value),
+                (13, Operand::Shifted { rm, left }) => state.registers[rm].shifted(left),
+                // ADD Rd, Rn, Rn: the index doubled, on its way to a table of halfwords.
+                (4, Operand::Shifted { rm, left: 0 }) if rm == rn => state.registers[rn].shifted(1),
+                _ => Value::Unknown,
+            };
+            state.set(rd, value);
+            return;
+        }
     }
     if let Some((_, Transfer::Call)) = insn.direct() {
         state.clobber(CALLER_SAVED);
-        return;
-    }
-    if let Some((_, true)) = insn.exchange() {
-        state.clobber(CALLER_SAVED);
-        return;
-    }
-    if let Some((opcode, _, rn, rd, operand)) = insn.data_processing() {
-        // TST, TEQ, CMP and CMN write nothing.
-        if (8..=11).contains(&opcode) || rd == PC {
-            return;
-        }
-        let value = match (opcode, operand) {
-            // MOV and MVN of a number, MOV of a register and LSL.
-            (13, Operand::Immediate(value)) => Value::Const(value),
-            (15, Operand::Immediate(value)) => Value::Const(!value),
-            (13, Operand::Shifted { rm, left }) => state.registers[rm].shifted(left),
-            // ADD Rd, Rn, Rn: the index doubled, on its way to a table of halfwords.
-            (4, Operand::Shifted { rm, left: 0 }) if rm == rn => state.registers[rn].shifted(1),
-            _ => Value::Unknown,
-        };
-        state.set(rd, value);
         return;
     }
     if let Some(transfer) = insn.transfer() {
@@ -565,7 +598,8 @@ fn apply_a32(state: &mut State, insn: A32) {
     }
 }
 
-/// The control flow of an A32 instruction.
+/// The control flow of an A32 instruction that [`A32::may_transfer`].
+#[inline(never)]
 fn flow_a32(insn: A32, state: &State) -> Option<Flow> {
     let target = |register: usize| match state.registers[register] {
         Value::Const(value) => Some(u64::from(value & !1)),
@@ -629,6 +663,23 @@ fn flow_a32(insn: A32, state: &State) -> Option<Flow> {
     // as into libgcc's unrolled division, fall through as far as the analysis goes.
     let dispatches = matches!(leaves, Flow::JumpIndirect(None)) && dispatch_a32(insn).is_some_and(|dispatch| index_a32(insn, state, dispatch).is_some());
     (!insn.conditional() || dispatches).then_some(leaves)
+}
+
+/// The control flow of a Thumb instruction that [`thumb::Insn::may_transfer`], in code that may
+/// run A32.
+#[inline(never)]
+fn flow_thumb(insn: &thumb::Insn, state: &State, image: &Image) -> Option<Flow> {
+    // BX and BLX of an address that has no Thumb bit go to A32 code, which a Cortex-M has
+    // not.
+    if let Some((3, _, rm)) = insn.high()
+        && rm != LR
+        && let Value::Const(value) = state.registers[rm]
+        && value & 1 == 0
+    {
+        let calls = insn.hw1 & 0x80 != 0;
+        return if calls { Some(Flow::Call(u64::from(value))) } else { (!insn.conditional).then_some(Flow::Jump(u64::from(value))) };
+    }
+    Thumb::flow(insn, state, image)
 }
 
 /// What the index register of `dispatch` holds where the jump is taken: a jump that runs only
@@ -736,7 +787,10 @@ impl Arch for Arm {
 
     fn decode<'a>(image: &'a Image, bytes: &'a [u8], addr: u64) -> impl Iterator<Item = Decoded<Insn>> + 'a {
         let mut decoder = Self::decoder(image, bytes, addr);
-        std::iter::from_fn(move || decoder.next())
+        std::iter::from_fn(move || {
+            let Decoded { addr, len, insn } = Self::decode_next(&mut decoder)?;
+            Some(Decoded { addr, len, insn: insn.copied() })
+        })
     }
 
     type Decoder<'a> = Decoder<'a>;
@@ -748,31 +802,33 @@ impl Arch for Arm {
 
     /// Nothing branches into an `IT` block, so a new place to decode from is outside one.
     fn seek(decoder: &mut Decoder<'_>, offset: usize) {
-        (decoder.offset, decoder.it, decoder.run) = (offset, 0, 0..0);
+        (decoder.offset, decoder.it) = (offset, 0);
     }
 
     fn decode_next<'d>(decoder: &'d mut Decoder<'_>) -> Option<Decoded<&'d Insn>> {
-        let decoded = decoder.next()?;
-        let insn = &mut decoder.insn;
-        Some(Decoded { addr: decoded.addr, len: decoded.len, insn: decoded.insn.map(|decoded| &*{ *insn = decoded; insn }) })
+        let addr = decoder.base + decoder.offset as u64;
+        let (len, found) = decoder.advance()?;
+        Some(Decoded { addr, len, insn: found.then_some(&decoder.insn) })
     }
 
+    /// Inlined up to where an instruction is of a group that may transfer control, which few are.
+    #[inline(always)]
     fn flow(insn: &Insn, state: &State, image: &Image) -> Option<Flow> {
-        let insn = match insn {
-            Insn::A32(insn) => return flow_a32(*insn, state),
-            Insn::Thumb(insn) => insn,
-        };
-        // BX and BLX of an address that has no Thumb bit go to A32 code, which a Cortex-M has
-        // not.
-        if let Some((3, _, rm)) = insn.high()
-            && rm != LR
-            && let Value::Const(value) = state.registers[rm]
-            && value & 1 == 0
-        {
-            let calls = insn.hw1 & 0x80 != 0;
-            return if calls { Some(Flow::Call(u64::from(value))) } else { (!insn.conditional).then_some(Flow::Jump(u64::from(value))) };
+        match insn {
+            Insn::A32(insn) if insn.may_transfer() => flow_a32(*insn, state),
+            Insn::Thumb(insn) if insn.may_transfer() => flow_thumb(insn, state, image),
+            _ => None,
         }
-        Thumb::flow(insn, state, image)
+    }
+
+    /// In A32 code, a jump that runs only when a condition holds, which goes through a table
+    /// where a compare before it bounds the index.
+    fn jumps_by_state(insn: &Insn) -> bool {
+        matches!(insn, Insn::A32(insn) if insn.conditional() && insn.may_leave())
+    }
+
+    fn in_conditional_block(insn: &Insn) -> bool {
+        matches!(insn, Insn::Thumb(insn) if insn.in_conditional_block())
     }
 
     /// A pointer to code: to Thumb code with the Thumb bit, to A32 code at a word without it.
