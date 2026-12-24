@@ -477,6 +477,20 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         let strings = body.iter().flat_map(|&(start, end)| program.refs_in(start, end)).filter_map(|reference| Some(quoted(&program.string_at(reference.to)?.text))).map(|text| (text.clone(), text));
         (calls.collect(), strings.collect())
     };
+    // Lists what only the earlier build of a function refers to, and what only the later does.
+    let references = |out: &mut String, pair: &Pair| -> Result<()> {
+        let (calls_before, strings_before) = refers(old, pair.old, &|callee| paired.get(&callee).copied());
+        let (calls_after, strings_after) = refers(new, pair.new, &|callee| Some(callee));
+        for (what, before, after) in [("calls", &calls_before, &calls_after), ("uses", &strings_before, &strings_after)] {
+            for (sign, here, there) in [("no longer", before, after), ("now", after, before)] {
+                let listed: Vec<&str> = here.iter().filter(|(key, _)| !there.contains_key(*key)).map(|(_, shown)| shown.as_str()).collect();
+                if !listed.is_empty() {
+                    writeln!(out, "    {sign} {what} {}", listed.join(", "))?;
+                }
+            }
+        }
+        Ok(())
+    };
     writeln!(out, "\nchanged, as before -> after with bytes of code{}; under each, lines of C only the earlier (-) or the later (+) build has, which `function` shows in full", shown(changed.len(), limit))?;
     for pair in changed.iter().take(limit) {
         let how = match pair.evidence {
@@ -489,16 +503,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         };
         let listed = table_names(new, pair.new).first().map_or_else(String::new, |(_, name)| format!(", listed as {name:?}"));
         writeln!(out, "{} {} -> {} {}  ({how}{listed})", old.label(pair.old), size(&old_sizes, &pair.old), new.label(pair.new), size(&new_sizes, &pair.new))?;
-        let (calls_before, strings_before) = refers(old, pair.old, &|callee| paired.get(&callee).copied());
-        let (calls_after, strings_after) = refers(new, pair.new, &|callee| Some(callee));
-        for (what, before, after) in [("calls", &calls_before, &calls_after), ("uses", &strings_before, &strings_after)] {
-            for (sign, here, there) in [("no longer", before, after), ("now", after, before)] {
-                let listed: Vec<&str> = here.iter().filter(|(key, _)| !there.contains_key(*key)).map(|(_, shown)| shown.as_str()).collect();
-                if !listed.is_empty() {
-                    writeln!(out, "    {sign} {what} {}", listed.join(", "))?;
-                }
-            }
-        }
+        references(&mut out, pair)?;
         if let Some(lines) = in_c.get(&pair.old) {
             for line in lines.iter().take(LINES) {
                 writeln!(out, "    {line}")?;
@@ -526,6 +531,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
             let differ: Vec<String> = if before.len() == after.len() { before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, b)| format!("{} -> {}", number(a), number(b))).collect() } else { Vec::new() };
             let listed = differ.iter().take(NUMBERS).cloned().collect::<Vec<_>>().join(", ");
             writeln!(out, "{} -> {}  {listed}{}", old.label(pair.old), new.label(pair.new), cut(NUMBERS, differ.len(), "", &format!("`diff` with `function` {:#x} shows the C", pair.old)))?;
+            references(&mut out, pair)?;
         }
     }
     for (title, entries, program, sizes) in [("removed", &found.removed, old, &old_sizes), ("added", &found.added, new, &new_sizes)] {

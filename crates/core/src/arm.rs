@@ -369,6 +369,7 @@ impl Insn {
 }
 
 /// How code reaches an address from an offset in a register.
+#[derive(Clone, Copy)]
 pub(crate) enum Reach {
     /// It adds the PC, to the offset or in a load.
     Pc(u64),

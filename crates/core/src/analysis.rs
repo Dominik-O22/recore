@@ -956,9 +956,10 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         candidates.extend(std::iter::once(0).chain(ends).map(|offset| section.addr + offset).filter(|&addr| section.contains(addr)));
     }
     // A slot the loader relocates holds an address, whatever text its bytes spell: in a small
-    // image an address such as 0x202f reads as "/ ".
+    // image an address such as 0x202f reads as "/ ". The first word of the global offset table is
+    // the address of `.dynamic`, and no relocation fills it.
     let relocated: FxHashSet<u64> = image.relative_targets.iter().map(|&(slot, _)| slot).collect();
-    candidates.retain(|addr| !relocated.contains(addr));
+    candidates.retain(|addr| !relocated.contains(addr) && Some(*addr) != image.got);
     candidates.sort_unstable();
     candidates.dedup();
     let is_literal = |addr: u64| from_code.contains(&addr) || literals.is_some_and(|section| section.contains(addr));
@@ -1180,6 +1181,20 @@ mod tests {
 
     fn function(functions: &[AnalyzedFunction], addr: u64) -> &AnalyzedFunction {
         functions.iter().find(|function| function.addr == addr).unwrap()
+    }
+
+    #[test]
+    fn the_first_word_of_the_global_offset_table_is_no_string() {
+        // ldr r3, [pc, #4]; add r3, pc, r3; bx lr; and the offset of the table, which starts with
+        // the address 0x28294c.
+        let code = [0xE59F_3004u32, 0xE08F_3003, 0xE12F_FF1E, 0x1_FFF4].into_iter().flat_map(u32::to_le_bytes).collect();
+        let section = |name: &str, addr, data, executable| Section { name: name.into(), addr, data, file_offset: None, executable, writable: !executable };
+        let sections = vec![section(".text", 0x1_0000, code, true), section(".got", 0x3_0000, b"L)(\0\0\0\0\0".to_vec(), false)];
+        let mut image = Image::bare(String::new(), Format::Elf, Machine::Arm, 0x1_0000, sections);
+        let strings = |image: &Image| crate::analyze(image).strings.into_iter().map(|string| string.text).collect::<Vec<_>>();
+        assert_eq!(strings(&image), ["L)("]);
+        image.got = Some(0x3_0000);
+        assert!(strings(&image).is_empty());
     }
 
     /// Watcom's runtime loads a value and runs on into a `ret` that other code calls on its own.

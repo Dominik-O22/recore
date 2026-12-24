@@ -6,6 +6,8 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use std::cell::Cell;
+
 use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
 
 use crate::arch::Decoded;
@@ -330,13 +332,13 @@ fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, mut fou
         if min_words.is_some() {
             continue;
         }
-        let (field, value) = aarch64_number(word).unzip();
-        if let (Some(value), Some(found)) = (value.filter(|_| field.is_some_and(|field| field & blank == 0)), found.as_deref_mut()) {
+        let (kept, value) = aarch64_number(word).unzip();
+        if let (Some(value), Some(found)) = (value.filter(|_| blank != LOW_12), found.as_deref_mut()) {
             found(value);
         }
         // The shape does not say which instruction moves a constant, since the constant decides it.
-        let word = if moves_constant(word) { word & 0x8000_001F | MOVZ } else { word };
-        feed(&mut shape, hashed(word, blank | field.unwrap_or(0)));
+        let kept = if moves_constant(word) { word & 0x8000_001F | MOVZ } else { kept.unwrap_or(word) };
+        feed(&mut shape, hashed(kept, blank));
     }
     Some((body, shape))
 }
@@ -350,8 +352,8 @@ fn moves_constant(word: u32) -> bool {
     matches!(word & 0x7F80_0000, MOVZ | 0x1280_0000) || word & 0x7F80_03E0 == 0x3200_03E0
 }
 
-/// The number an AArch64 instruction holds: the bits it takes, and the number as the instruction
-/// uses it. A test of one bit and a field of a register give the bits they pick as a mask, as C
+/// The number an AArch64 instruction holds: the instruction without it, and the number as the
+/// instruction uses it. A test of one bit and a field of a register give the bits they pick as a mask, as C
 /// would write the flag.
 fn aarch64_number(word: u32) -> Option<(u32, i128)> {
     let bits = |low: u32, count: u32| word >> low & ((1 << count) - 1);
@@ -359,7 +361,9 @@ fn aarch64_number(word: u32) -> Option<(u32, i128)> {
     // Of a 64-bit register rather than its low half.
     let wide = word >> 31 == 1;
     let vector = word >> 26 & 1 == 1;
-    Some(if word & 0x1F00_0000 == 0x1100_0000 {
+    // Which operation it is, where the bits of the number say that too.
+    let mut form = 0;
+    let (field, value) = if word & 0x1F80_0000 == 0x1100_0000 {
         // `add` and `sub` of an immediate, `cmp` among them.
         (0x007F_FC00, i128::from(bits(10, 12)) << (12 * bits(22, 1)))
     } else if word & 0x3B00_0000 == 0x3900_0000 {
@@ -377,7 +381,9 @@ fn aarch64_number(word: u32) -> Option<(u32, i128)> {
         // `movz`, `movn`, which moves the complement, and `movk`.
         let value = u64::from(bits(5, 16)) << (16 * bits(21, 2));
         let value = if bits(29, 2) == 0 { !value } else { value };
-        (0x007F_FFE0, i128::from(if wide { value } else { value & 0xFFFF_FFFF }))
+        // A `movk` of zero reads the same into any quarter of the register.
+        let field = if bits(29, 2) == 3 { 0x001F_FFE0 } else { 0x007F_FFE0 };
+        (field, i128::from(if wide { value } else { value & 0xFFFF_FFFF }))
     } else if word & 0x1F80_0000 == 0x1200_0000 {
         // `and`, `orr`, `eor` and `tst` of a mask: a run of ones, rotated within an element that
         // repeats over the register.
@@ -395,14 +401,17 @@ fn aarch64_number(word: u32) -> Option<(u32, i128)> {
         if rotation == 0 && matches!(last, 7 | 15 | 31) || rotation.max(last) >= size {
             return None;
         }
-        let value = if last == size - 1 {
-            i128::from(rotation)
-        } else if last + 1 == rotation {
-            i128::from(size - rotation)
+        // `bfi` and `bfxil` have no shift among their forms.
+        let shifts = bits(29, 2) != 1;
+        let value;
+        (form, value) = if shifts && last == size - 1 {
+            (1 << 10, i128::from(rotation))
+        } else if shifts && last + 1 == rotation {
+            (2 << 10, i128::from(size - rotation))
         } else if last >= rotation {
-            mask(rotation, last - rotation + 1)
+            (3 << 10, mask(rotation, last - rotation + 1))
         } else {
-            mask(size - rotation, last + 1)
+            (4 << 10, mask(size - rotation, last + 1))
         };
         (0x003F_FC00, value)
     } else if word & 0x7E00_0000 == 0x3600_0000 {
@@ -413,7 +422,8 @@ fn aarch64_number(word: u32) -> Option<(u32, i128)> {
         (0x001F_0000, i128::from(bits(16, 5)))
     } else {
         return None;
-    })
+    };
+    Some((word & !field | form, value))
 }
 
 /// The instructions of an ARM function's `body` in order, each A32 or Thumb as the image says,
@@ -493,14 +503,22 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
     };
     // How the code reaches an address from what the instruction at `index` puts in `register`,
     // before anything else is put there.
+    // The last answer for each register holds for every instruction up to where that look ended,
+    // so a long run of conditional moves is walked once.
+    let last = [const { Cell::new((0, 0, None)) }; 16];
     let reached = |index: usize, register: usize| {
-        for insn in decoded[index + 1..].iter().filter_map(|one| one.insn) {
-            let reach = insn.reaches(register);
-            if reach.is_some() || !insn.conditional() && insn.overwritten() >> register & 1 == 1 {
-                return reach;
-            }
+        let (from, to, reach) = last[register].get();
+        if (from..to).contains(&index) {
+            return reach;
         }
-        None
+        let ends = |(at, one): (usize, &Decoded<arm::Insn>)| {
+            let insn = one.insn?;
+            let reach = insn.reaches(register);
+            (reach.is_some() || !insn.conditional() && insn.overwritten() >> register & 1 == 1).then_some((at, reach))
+        };
+        let (to, reach) = decoded.iter().enumerate().skip(index + 1).find_map(ends).unwrap_or((decoded.len(), None));
+        last[register].set((index, to, reach));
+        reach
     };
     // A slot of the global offset table, which the loader fills.
     let is_slot = |addr: u64| image.import_slots.contains_key(&addr) || pointer_slots.contains_key(&addr);
@@ -530,19 +548,28 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
             None => Held::Nothing,
         })
         .collect();
-    let partner = |index: usize, register: usize, top: bool| {
-        let step = |other: usize| match held[other] {
-            Held::Move { register: with, value, top: other_top, .. } if with == register && other_top != top => Some(Some((other, value))),
-            Held::Move { register: with, .. } if with == register && decoded[other].insn.is_some_and(|insn| !insn.conditional()) => Some(None),
-            _ => None,
-        };
-        if top { (0..index).rev().find_map(step)? } else { (index + 1..held.len()).find_map(step)? }
-    };
+    let mut partners = vec![None; held.len()];
+    for tops in [true, false] {
+        // For each register, the nearest half of the other kind on the way to the one at hand.
+        let mut nearest = [None; 16];
+        for step in 0..held.len() {
+            let index = if tops { step } else { held.len() - 1 - step };
+            let Held::Move { register, value, top, .. } = held[index] else { continue };
+            if top != tops {
+                nearest[register] = Some((index, value));
+                continue;
+            }
+            partners[index] = nearest[register];
+            if decoded[index].insn.is_some_and(|insn| !insn.conditional()) {
+                nearest[register] = None;
+            }
+        }
+    }
     // What the half at an index stands for: the number or address of its pair, or its own bits.
     // Nothing for a `MOVW` whose `MOVT` stands for them both.
     let half = |index: usize, register: usize, value: u32, top: bool| {
-        let Some((other, paired)) = partner(index, register, top) else { return Some(Some(i128::from(if top { value << 16 } else { value }))) };
-        if !top && partner(other, register, true).is_some_and(|(low, _)| low == index) {
+        let Some((other, paired)) = partners[index] else { return Some(Some(i128::from(if top { value << 16 } else { value }))) };
+        if !top && partners[other].is_some_and(|(low, _)| low == index) {
             return None;
         }
         let whole = if top { value << 16 | paired & 0xFFFF } else { paired << 16 | value & 0xFFFF };
@@ -1178,6 +1205,34 @@ mod tests {
         };
         assert_eq!(numbers_of(Machine::Arm, code(0x1234_5678, 0x1_0001)), [Some(0x1_0001), Some(0x1234_5678)]);
         assert_eq!(numbers_of(Machine::Arm, code(0x40_0004, 0x40_0008)), [None, None]);
+    }
+
+    #[test]
+    fn a_shift_that_becomes_another_operation_is_changed_code() {
+        let hashes = |word: u32| arm_hashes(Machine::Aarch64, [word, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect(), 0x40_0000, 0x50_0000, None);
+        let same_shape = |one, other| {
+            assert_ne!(hashes(one).0, hashes(other).0);
+            hashes(one).1 == hashes(other).1
+        };
+        for (one, other) in [
+            (0xD37D_F020, 0xD343_FC20), // lsl x0, x1, #3; lsr x0, x1, #3
+            (0xD343_FC20, 0xD343_1020), // lsr x0, x1, #3; ubfx x0, x1, #3, #2
+            (0xD343_1020, 0xD37D_0420), // ubfx x0, x1, #3, #2; ubfiz x0, x1, #3, #2
+            (0x331D_0420, 0x3303_1020), // bfi w0, w1, #3, #2; bfxil w0, w1, #3, #2
+            (0xF2A0_0001, 0xF2C0_0001), // movk x1, #0, lsl #16; movk x1, #0, lsl #32
+            (0x11C0_0C20, 0x11CC_0C20), // smax w0, w1, #3; umin w0, w1, #3
+        ] {
+            assert!(!same_shape(one, other), "{one:#x} {other:#x}");
+        }
+        for (one, other) in [
+            (0xD37D_F020, 0xD37C_EC20), // lsl x0, x1, #3 and #4
+            (0xD343_FC20, 0xD344_FC20), // lsr x0, x1, #3 and #4
+            (0xD343_1020, 0xD343_1820), // ubfx x0, x1, #3, #2 and #4
+            (0xD37D_0420, 0xD37C_0420), // ubfiz x0, x1, #3 and #4, #2
+            (0x3303_1020, 0x3303_7C20), // bfxil w0, w1, #3, #2 and #29
+        ] {
+            assert!(same_shape(one, other), "{one:#x} {other:#x}");
+        }
     }
 
     #[test]
