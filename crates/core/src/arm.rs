@@ -314,8 +314,9 @@ impl Insn {
         }
     }
 
-    /// How the instruction reaches an address from the offset that `register` holds, if it does.
-    pub(crate) fn reaches(self, register: usize) -> Option<Reach> {
+    /// The registers whose offset the instruction reaches an address from, and how: either of the
+    /// two it adds may hold it.
+    pub(crate) fn reaches(self) -> Option<[(usize, Reach); 2]> {
         // The two registers a sum adds, and whether a load of a word reads what is there.
         let (one, other, load) = match self {
             Insn::A32(insn) => match (insn.data_processing(), insn.transfer()) {
@@ -325,19 +326,15 @@ impl Insn {
             },
             Insn::Thumb(insn) => insn.sum()?,
         };
-        let base = match register {
-            _ if register == other => one,
-            _ if register == one => other,
-            _ => return None,
-        };
-        Some(match (base, load) {
+        let from = |base: usize| match (base, load) {
             (PC, _) => Reach::Pc(match self {
                 Insn::A32(insn) => insn.pc(),
                 Insn::Thumb(insn) => insn.addr + 4,
             }),
             (_, true) => Reach::Index,
             (_, false) => Reach::Sum,
-        })
+        };
+        Some([(one, from(other)), (other, from(one))])
     }
 
     /// The registers the instruction overwrites, those a call may change among them. None where

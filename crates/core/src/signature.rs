@@ -6,8 +6,6 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use std::cell::Cell;
-
 use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
 
 use crate::arch::Decoded;
@@ -501,33 +499,41 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
         let value = u64::from(value);
         image.section_at(value).is_some() || image.is_zero_filled(value) || ends.contains(&value) || sram(value)
     };
-    // How the code reaches an address from what the instruction at `index` puts in `register`,
-    // before anything else is put there.
-    // The last answer for each register holds for every instruction up to where that look ended,
-    // so a long run of conditional moves is walked once.
-    let last = [const { Cell::new((0, 0, None)) }; 16];
-    let reached = |index: usize, register: usize| {
-        let (from, to, reach) = last[register].get();
-        if (from..to).contains(&index) {
-            return reach;
+    let held: Vec<Held> = decoded
+        .iter()
+        .map(|one| match one.insn {
+            Some(arm::Insn::A32(insn)) => a32_held(insn),
+            Some(arm::Insn::Thumb(insn)) => thumb_held(insn),
+            None => Held::Nothing,
+        })
+        .collect();
+    // How the code reaches an address from what each instruction puts in a register, before
+    // anything else is put there.
+    let mut reached = vec![None; held.len()];
+    let mut ahead = [None; 16];
+    for (index, one) in decoded.iter().enumerate().rev() {
+        if let Held::Word { register, .. } | Held::Move { register, .. } = held[index] {
+            reached[index] = ahead[register];
         }
-        let ends = |(at, one): (usize, &Decoded<arm::Insn>)| {
-            let insn = one.insn?;
-            let reach = insn.reaches(register);
-            (reach.is_some() || !insn.conditional() && insn.overwritten() >> register & 1 == 1).then_some((at, reach))
-        };
-        let (to, reach) = decoded.iter().enumerate().skip(index + 1).find_map(ends).unwrap_or((decoded.len(), None));
-        last[register].set((index, to, reach));
-        reach
-    };
+        let Some(insn) = one.insn else { continue };
+        if !insn.conditional() && ahead.iter().any(Option::is_some) {
+            let written = insn.overwritten();
+            for (register, reach) in ahead.iter_mut().enumerate() {
+                reach.take_if(|_| written >> register & 1 == 1);
+            }
+        }
+        for (register, reach) in insn.reaches().into_iter().flatten() {
+            ahead[register] = Some(reach);
+        }
+    }
     // A slot of the global offset table, which the loader fills.
     let is_slot = |addr: u64| image.import_slots.contains_key(&addr) || pointer_slots.contains_key(&addr);
     // Whether the word the instruction at `index` puts in `register` is an address, or an offset
     // from the PC or the global offset table to one. Position-independent code holds no address
     // itself, as the loader would have to relocate it.
-    let is_address = |value: u32, index: usize, register: usize| {
+    let is_address = |value: u32, index: usize| {
         let from = |base: u64| (base as u32).wrapping_add(value);
-        match (reached(index, register), image.got) {
+        match (reached[index], image.got) {
             (Some(Reach::Pc(pc)), _) if lands(from(pc)) => true,
             (Some(Reach::Index), Some(got)) if is_slot(from(got).into()) => true,
             (Some(Reach::Sum), Some(got)) if image.position_independent => lands(from(got)),
@@ -540,14 +546,6 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
     // can hold, and each such move with the nearest `MOVT` after it, in either direction up to
     // one of its own kind that sets the register whatever the condition. A pair under each of
     // two conditions is then two pairs.
-    let held: Vec<Held> = decoded
-        .iter()
-        .map(|one| match one.insn {
-            Some(arm::Insn::A32(insn)) => a32_held(insn),
-            Some(arm::Insn::Thumb(insn)) => thumb_held(insn),
-            None => Held::Nothing,
-        })
-        .collect();
     let mut partners = vec![None; held.len()];
     for tops in [true, false] {
         // For each register, the nearest half of the other kind on the way to the one at hand.
@@ -567,13 +565,13 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
     }
     // What the half at an index stands for: the number or address of its pair, or its own bits.
     // Nothing for a `MOVW` whose `MOVT` stands for them both.
-    let half = |index: usize, register: usize, value: u32, top: bool| {
+    let half = |index: usize, value: u32, top: bool| {
         let Some((other, paired)) = partners[index] else { return Some(Some(i128::from(if top { value << 16 } else { value }))) };
         if !top && partners[other].is_some_and(|(low, _)| low == index) {
             return None;
         }
         let whole = if top { value << 16 | paired & 0xFFFF } else { paired << 16 | value & 0xFFFF };
-        Some((!is_address(whole, index.max(other), register)).then_some(i128::from(whole)))
+        Some((!is_address(whole, index.max(other))).then_some(i128::from(whole)))
     };
 
     let literal = |(start, end): (u64, u64)| {
@@ -601,8 +599,8 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
                 found(literal(at).map(i128::from));
                 kept(field)
             }
-            Held::Word { operation, register, at } => {
-                let address = |value: u64| pointer_slots.contains_key(&at.0) || is_address(value as u32, index, register);
+            Held::Word { operation, at, .. } => {
+                let address = |value: u64| pointer_slots.contains_key(&at.0) || is_address(value as u32, index);
                 found(literal(at).filter(|&value| !address(value)).map(i128::from));
                 operation.into()
             }
@@ -610,8 +608,8 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
                 found(Some(value));
                 kept(field)
             }
-            Held::Move { operation, register, value, top } => {
-                half(index, register, value, top).into_iter().for_each(&mut *found);
+            Held::Move { operation, value, top, .. } => {
+                half(index, value, top).into_iter().for_each(&mut *found);
                 operation.into()
             }
         };
@@ -721,7 +719,13 @@ fn thumb_held(insn: thumb::Insn) -> Held {
         return Held::Place { field: if insn.wide() { both(0x04A0, 0x70FF) } else { 0x00FF }, target, call: false };
     }
     if let Some((register, value)) = insn.constant() {
-        return Held::Move { operation: register as u32, register, value, top: false };
+        // A compiler picks the short form, which sets the flags, where the register and the number
+        // allow it. Where it did not, the code may go by the flags from before. A `MOVW`, which has
+        // no such form, may be half of an address, whose size says nothing.
+        let sets = insn.sets_flags() && (insn.wide() || !insn.conditional);
+        let usual = register < 8 && value < 256 && !insn.conditional;
+        let odd = sets != usual && insn.move_half().is_none();
+        return Held::Move { operation: register as u32 | u32::from(odd) << 4, register, value, top: false };
     }
     if let Some((register, value, top)) = insn.move_half() {
         return Held::Move { operation: both(hw1 & 0xFBF0, register as u32), register, value, top };
@@ -1257,6 +1261,10 @@ mod tests {
         // ldr r1, [pc] of the word 0x101, as code for processors without movw has it.
         let pooled = hashes(Machine::Arm, [0xE59F_1000u32, 0xE12F_FF1E, 0x101].into_iter().flat_map(u32::to_le_bytes).collect());
         assert_eq!(pooled.1, a32(0xE3A0_1F8E).1);
+        // The flags of the instruction before survive mov.w r1, #57, unlike movs and movs.w.
+        let [kept, short, wide] = [&[0xF04F, 0x0139][..], &[0x2139], &[0xF05F, 0x0139]].map(thumb);
+        assert_eq!(short, wide);
+        assert_ne!(kept.1, short.1);
         // The same constant in another encoding changes nothing: mov r1, #56 and movw r1, #56.
         assert_eq!(a32(0xE3A0_1038), a32(0xE300_1038));
         // add r1, r4, #1424 is another instruction, and so is the move into another register.
