@@ -83,9 +83,11 @@ enum Step<I> {
 fn steps<'a, A: Arch>(image: &'a Image, bytes: &'a [u8], from: u64, marks: &'a [Marks]) -> impl Iterator<Item = Step<A::Insn>> + 'a {
     let marks = marks.iter().find(|marks| marks.are_of_bytes_from(image, from));
     let mut decoder = A::decoder(image, bytes, from);
-    let (mut offset, mut moved) = (0, false);
+    // The marks of an instruction are of how discovery came to it, which may have been by a jump
+    // into the conditional block that this comes to it through.
+    let (mut offset, mut moved, mut in_block) = (0, false, false);
     std::iter::from_fn(move || {
-        let plain = marks.and_then(|marks| marks.plain_insn(from + offset as u64));
+        let plain = marks.filter(|_| !in_block).and_then(|marks| marks.plain_insn(from + offset as u64));
         if let Some((len, padding)) = plain.filter(|&(len, _)| offset + usize::from(len) <= bytes.len()) {
             offset += usize::from(len);
             moved = true;
@@ -96,6 +98,7 @@ fn steps<'a, A: Arch>(image: &'a Image, bytes: &'a [u8], from: u64, marks: &'a [
         }
         let Decoded { addr, len, insn } = A::decode_next(&mut decoder)?;
         offset += usize::from(len);
+        in_block = insn.is_some_and(A::in_conditional_block);
         Some(Step::Decoded(Decoded { addr, len, insn: insn.copied() }))
     })
 }
