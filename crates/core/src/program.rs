@@ -36,6 +36,8 @@ pub struct Program {
     /// Method entry to the indices in `Analysis::sends` of the message sends that only it can
     /// answer.
     sends_to: FxHashMap<u64, Vec<usize>>,
+    /// Import slot to the index in `Analysis::imports` of the first import there.
+    import_at: FxHashMap<u64, usize>,
 }
 
 /// The address a call or tail call goes to: a function entry or an import slot.
@@ -135,7 +137,11 @@ impl Program {
                 sends_to.entry(method).or_default().push(index);
             }
         }
-        Program { image, analysis, extents, reach, by_owner, refs_to, calls_to, sends_to }
+        let mut import_at = FxHashMap::default();
+        for (index, import) in analysis.imports.iter().enumerate() {
+            import_at.entry(import.slot).or_insert(index);
+        }
+        Program { image, analysis, extents, reach, by_owner, refs_to, calls_to, sends_to, import_at }
     }
 
     /// The function entered at `entry`, if it is one in its own right and not a fragment.
@@ -202,7 +208,7 @@ impl Program {
     }
 
     pub fn import_name(&self, slot: u64) -> Option<&str> {
-        self.analysis.imports.iter().find(|i| i.slot == slot).map(|i| i.name.as_str()).or_else(|| self.image.import_slots.get(&slot).map(String::as_str))
+        self.import_at.get(&slot).map(|&index| self.analysis.imports[index].name.as_str()).or_else(|| self.image.import_slots.get(&slot).map(String::as_str))
     }
 
     pub fn string_at(&self, addr: u64) -> Option<&StringLiteral> {
