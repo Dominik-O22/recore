@@ -157,10 +157,11 @@ pub(super) fn base_types(blob: &Blob) -> HashMap<u32, Option<u64>> {
             for _ in 0..CHAIN {
                 id = blob.stripped(id);
                 let Some(array) = blob.entry(id).filter(|array| array.kind == ARRAY) else { break };
+                // An array of no size at the end of a struct says nothing of what it holds.
                 most = most.checked_div(u64::from(blob.trailer(array, 2))).unwrap_or(0);
                 id = blob.trailer(array, 0);
             }
-            if let Some(known) = found.get_mut(&id) {
+            if let Some(known) = found.get_mut(&id).filter(|_| most > 0) {
                 *known = Some(known.map_or(most, |known| known.min(most)));
             }
         }
