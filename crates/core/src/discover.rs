@@ -439,12 +439,14 @@ impl<'a, A: Arch> Explorer<'a, A> {
         self.image.bytes_from(addr).and_then(|bytes| A::decode(self.image, bytes, addr).next()?.insn).is_some_and(|insn| A::is_padding(&insn))
     }
 
-    /// Whether the jump at `jump` to `target` makes a function with the entry marker before it, as
+    /// Whether the jump at `offset` of region `index` to `target` makes a function with the entry marker before it, as
     /// in `bti c; b f`, and lands on another. A function that jumps from there into its own loop
     /// lands on none.
-    fn is_marked_stub(&self, jump: u64, target: u64) -> bool {
-        const MARKER_LEN: u64 = 4;
-        let start = jump.wrapping_sub(MARKER_LEN);
+    fn is_marked_stub(&self, index: usize, offset: usize, target: u64) -> bool {
+        const MARKER_LEN: usize = 4;
+        let region = &self.regions[index];
+        let Some(before) = offset.checked_sub(MARKER_LEN).filter(|&before| region.flags[before] & ASKED_AS_START != 0) else { return false };
+        let start = region.section.addr + before as u64;
         let marked = |addr: u64| self.image.bytes_from(addr).and_then(|bytes| A::decode(self.image, bytes, addr).next()?.insn).is_some_and(|insn| A::is_entry_marker(&insn));
         self.starts.contains_key(&start) && marked(start) && marked(target)
     }
@@ -592,8 +594,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
             A::seek(decoder, (start - section.addr) as usize);
             while let Some(decoded) = A::decode_next(decoder) {
                 let offset = (decoded.addr - section.addr) as usize;
+                let flags = self.regions[index].flags[offset];
                 // Code does not run on into its constants, nor into a table.
-                if self.regions[index].flags[offset] & IN_TABLE != 0 {
+                if flags & IN_TABLE != 0 {
                     break;
                 }
                 if std::mem::replace(&mut self.regions[index].insn_len[offset], decoded.len.max(1)) != 0 {
@@ -615,14 +618,13 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     self.regions[index].flags[offset] |= FOLLOWS_BREAK;
                     break;
                 }
-                let rewritten = is_rewritten(self.regions[index].flags[offset]);
-                let Some(insn) = decoded.insn.filter(|insn| !(after_call && A::ends_code(insn) && !rewritten)) else {
+                let Some(insn) = decoded.insn.filter(|insn| !(after_call && A::ends_code(insn) && !is_rewritten(flags))) else {
                     self.regions[index].insn_len[offset] = 0;
                     break;
                 };
                 after_call = false;
                 self.regions[index].cover(offset, usize::from(decoded.len.max(1)));
-                if rewritten && let Some(target) = self.image.jump_label(decoded.addr) {
+                if is_rewritten(flags) && let Some(target) = self.image.jump_label(decoded.addr) {
                     self.regions[index].flags[offset] |= STEERS;
                     if !speculative {
                         self.jumps.push((decoded.addr, target));
@@ -688,7 +690,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                 self.regions[index].flags[offset] |= STEERS;
                 // As [`crate::arch::flow_at`] says.
                 let flow = match flow {
-                    Flow::Jump(target) if rewritten => Flow::Branch(target),
+                    Flow::Jump(target) if is_rewritten(flags) => Flow::Branch(target),
                     flow => flow,
                 };
                 // A call or jump through a variable reads it, as an instruction that loads it
@@ -720,7 +722,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     // for patches lands on the filler after it. Nor inside a sized symbol,
                     // where it goes on in that function.
                     Flow::Jump(target)
-                        if (decoded.addr == start && self.starts.contains_key(&start) || self.is_marked_stub(decoded.addr, target))
+                        if (decoded.addr == start && self.starts.contains_key(&start) || self.is_marked_stub(index, offset, target))
                             && !self.is_padding_at(target)
                             && !self.in_symbol(target) =>
                     {
