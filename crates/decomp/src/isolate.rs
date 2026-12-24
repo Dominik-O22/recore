@@ -1029,6 +1029,10 @@ pub struct Worker {
     crashed: Vec<u64>,
     /// The calls to each function given with [`Worker::callers`].
     callers: HashMap<u64, Vec<u64>>,
+    /// See [`Worker::until`].
+    until: Option<Instant>,
+    /// See [`Worker::callees_left`].
+    callees_left: usize,
 }
 
 impl Worker {
@@ -1050,7 +1054,7 @@ impl Worker {
             command.arg(&binary).arg(&json);
             command
         };
-        Worker { command: Box::new(command), options: options.clone(), process: None, avoid: HashSet::new(), lost: false, crashed: Vec::new(), callers: HashMap::new() }
+        Worker { command: Box::new(command), options: options.clone(), process: None, avoid: HashSet::new(), lost: false, crashed: Vec::new(), callers: HashMap::new(), until: None, callees_left: 0 }
     }
 
     /// Gives the calls to `function` from other functions that come back, as
@@ -1061,6 +1065,24 @@ impl Worker {
     /// Without them it stays as its own code has it.
     pub fn callers(&mut self, function: u64, calls: impl FnOnce() -> Vec<u64>) {
         self.callers.entry(function).or_insert_with(calls);
+    }
+
+    /// From `until` on, no callee is decompiled ahead of its caller any more, and a function that
+    /// failed is not tried again, so that what is under way comes to an end. `None` sets no end.
+    pub fn until(&mut self, until: Option<Instant>) {
+        self.until = until;
+        self.callees_left = 0;
+    }
+
+    /// Whether the time given with [`Worker::until`] is over.
+    pub fn out_of_time(&self) -> bool {
+        self.until.is_some_and(|until| Instant::now() >= until)
+    }
+
+    /// How many callees of the function asked for last were not decompiled ahead of it, because
+    /// the time was over. Those done are kept, so the next request for it goes on from there.
+    pub fn callees_left(&self) -> usize {
+        self.callees_left
     }
 
     /// Decompiles one function. If the child dies or exceeds `timeout`, the record says so.
@@ -1076,7 +1098,7 @@ impl Worker {
         let mut result = self.ask(Request::Decompile(addr), timeout);
         if result.is_err() {
             self.avoid.insert(addr);
-            if ahead > 0 {
+            if ahead > 0 && !self.out_of_time() {
                 // Known parameters at its calls can send a function astray that decompiles well
                 // without them. The new child knows none.
                 result = self.ask(Request::Decompile(addr), timeout);
@@ -1123,10 +1145,15 @@ impl Worker {
     /// since the child last started.
     fn callees_first(&mut self, addr: u64, timeout: Duration) -> usize {
         let mut ahead = 0;
+        self.callees_left = 0;
         if self.options.callees_first
             && let Ok(Event::Callees(callees)) = self.ask(Request::Callees(addr), timeout)
         {
-            for callee in callees {
+            for (index, &callee) in callees.iter().enumerate() {
+                if self.out_of_time() {
+                    self.callees_left = callees.len() - index;
+                    break;
+                }
                 if self.avoid.contains(&callee) {
                     continue;
                 }

@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use crate::binary::{Binary, Cache};
+use crate::binary::{Binary, Cache, QUICK, REQUEST};
 use crate::{code, edit, emulate};
 
 /// Rows a listing shows unless the caller sets `limit`.
@@ -101,7 +101,7 @@ pub(crate) mod schema {
         json!({ "type": "string", "description": "The function: its name, or a hex address anywhere inside it." })
     }
     pub fn timeout() -> Value {
-        json!({ "type": "number", "description": "Seconds each decompilation may take (default 30)." })
+        json!({ "type": "number", "exclusiveMinimum": 0, "description": "Seconds each decompilation may take (default 30)." })
     }
     pub fn limit() -> Value {
         json!({ "type": "integer", "minimum": 1, "description": format!("Most rows to return (default {}).", super::DEFAULT_LIMIT) })
@@ -446,7 +446,8 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     let (old, new) = cache.pair(&path, &args.to)?;
     ensure!(old.program.image.machine == new.program.image.machine, "the two are built for different processors, which leaves no code in common");
     if let Some(function) = &args.function {
-        let timeout = Duration::try_from_secs_f64(args.timeout.unwrap_or(30.0)).map_err(|_| anyhow!("`timeout` must be a positive number of seconds"))?;
+        let timeout = time_limits(old, args.timeout, None)?;
+        time_limits(new, args.timeout, None)?;
         return diff_function(old, new, function, args.limit, timeout);
     }
     let found = recore::diff::diff(&old.program, &new.program);
@@ -457,9 +458,15 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     /// Changed functions whose C is compared, and lines shown of each.
     const COMPARED: usize = 12;
     const LINES: usize = 8;
-    let timeout = Duration::try_from_secs_f64(args.timeout.unwrap_or(30.0)).map_err(|_| anyhow!("`timeout` must be a positive number of seconds"))?;
+    let timeout = time_limits(old, args.timeout, None)?;
+    time_limits(new, args.timeout, None)?;
     let mut in_c: FxHashMap<u64, Vec<String>> = FxHashMap::default();
+    let mut no_time = 0;
     for pair in found.pairs.iter().filter(|pair| pair.change == Change::Code).take(limit.min(COMPARED)) {
+        if new.out_of_time() {
+            no_time += 1;
+            continue;
+        }
         let Ok(merged) = changed_lines(old, new, pair, &paired, timeout) else { continue };
         let body = merged.iter().position(|(_, line)| line.trim().is_empty() && !merged.is_empty()).map_or(0, |blank| merged[blank + 1..].iter().position(|(_, line)| line.trim().is_empty()).map_or(blank, |next| blank + 1 + next));
         let changed: Vec<String> = merged[body..].iter().filter(|(sign, line)| *sign != ' ' && !line.trim().is_empty()).map(|(sign, line)| format!("{sign} {}", line.trim())).collect();
@@ -525,6 +532,9 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     })?;
     writeln!(out, "\nchanged, as before -> after with bytes of code{}; under each, lines of C only the earlier (-) or the later (+) build has, which `function` shows in full", shown(changed.len(), count))?;
     out += &listed;
+    if no_time > 0 {
+        writeln!(out, "the request ran out of time before the C of {no_time} of these was compared; `function` compares one")?;
+    }
     if !renumbered.is_empty() {
         /// Numbers shown for each function.
         const NUMBERS: usize = 6;
@@ -549,6 +559,19 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         out += &listed;
     }
     Ok(out)
+}
+
+/// A number of seconds given as the option `name`.
+pub(crate) fn seconds_arg(name: &str, seconds: f64) -> Result<Duration> {
+    Duration::try_from_secs_f64(seconds).ok().filter(|time| !time.is_zero()).with_context(|| format!("`{name}` is a number of seconds above 0, not {seconds}"))
+}
+
+/// How long each decompilation of a request on `binary` may take, from its `timeout`. The request
+/// as a whole gets its `deadline`, or else the longer of that and its usual time.
+pub(crate) fn time_limits(binary: &mut Binary, timeout: Option<f64>, deadline: Option<f64>) -> Result<Duration> {
+    let timeout = timeout.map_or(Ok(QUICK), |seconds| seconds_arg("timeout", seconds))?;
+    binary.give(deadline.map_or(Ok(REQUEST.max(timeout)), |seconds| seconds_arg("deadline", seconds))?);
+    Ok(timeout)
 }
 
 pub(crate) fn addr_arg(text: &str) -> Result<u64> {
@@ -1375,7 +1398,8 @@ options! {
         around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given"),
         from: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": "The line of one function's C to start at, where an earlier answer stopped." }),
         limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most lines of C to show of each function (default as many as fit an answer of {ANSWER} characters, which says what it leaves out).") }),
-        timeout: Option<f64> = json!({ "type": "number", "description": "Seconds each function may take (default 30)." }),
+        timeout: Option<f64> = json!({ "type": "number", "exclusiveMinimum": 0, "description": "Seconds each function may take (default 30)." }),
+        deadline: Option<f64> = json!({ "type": "number", "exclusiveMinimum": 0, "description": "Seconds after which no more functions are begun, and the answer says which are left (default 60, or `timeout` where that is longer)." }),
     }
 }
 
@@ -1424,7 +1448,7 @@ options! {
 
 fn structs(binary: &mut Binary, args: Structs) -> Result<String> {
     let function = resolve_function(binary, &args.function)?;
-    let timeout = Duration::try_from_secs_f64(args.timeout.unwrap_or(30.0)).map_err(|_| anyhow!("`timeout` must be a positive number of seconds"))?;
+    let timeout = time_limits(binary, args.timeout, None)?;
     let report = binary.structs(function, timeout)?;
     // Nothing read or written through a pointer is no struct to miss.
     let shown: Vec<&ObjectReport> = report.objects.iter().filter(|object| object.decision.is_ok() || args.refused && object.decision != Err(Refusal::Unused)).collect();
@@ -1453,6 +1477,9 @@ fn structs(binary: &mut Binary, args: Structs) -> Result<String> {
     for warning in &report.warnings {
         writeln!(out, "warning: {warning}")?;
     }
+    if let Some(note) = binary.callees_left() {
+        writeln!(out, "{note}")?;
+    }
     Ok(out)
 }
 
@@ -1465,7 +1492,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     };
     ensure!(!functions.is_empty(), "`decompile` needs at least one function, or `around`");
     let args = Decompile { functions, ..args };
-    let timeout = Duration::try_from_secs_f64(args.timeout.unwrap_or(30.0)).map_err(|_| anyhow!("`timeout` must be a positive number of seconds"))?;
+    let timeout = time_limits(binary, args.timeout, args.deadline)?;
     // A name first: `add` is a hex number too. An address in no function is decompiled as it
     // is, for code the analysis did not make a function of.
     let resolve = |text: &String| match (binary.program.function_named(text), parse_addr(text)) {
@@ -1484,7 +1511,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     const LEAST: usize = 2_000;
     let mut out = String::new();
     let mut failed = 0;
-    let mut left_out = Vec::new();
+    let (mut left_out, mut why) = (Vec::new(), "");
     for (index, (asked, entry)) in args.functions.iter().zip(entries).enumerate() {
         let entry = match entry {
             Ok(entry) => entry,
@@ -1495,7 +1522,9 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
             }
         };
         let room = if args.limit.is_some() { usize::MAX } else { ANSWER.saturating_sub(out.len()) };
-        if room < LEAST {
+        let full = room < LEAST;
+        if full || index > 0 && binary.out_of_time() {
+            why = if full { "the answer is full" } else { "the request ran out of time" };
             left_out.push(asked.as_str());
             continue;
         }
@@ -1529,6 +1558,9 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
                 for (addr, comment) in comments(binary, &binary.program.body(entry)).into_iter().filter(|(_, comment)| !text.contains(comment)) {
                     writeln!(out, "// {addr:#x}: {comment}")?;
                 }
+                if let Some(note) = binary.callees_left() {
+                    writeln!(out, "// {note}")?;
+                }
                 writeln!(out, "{text}")?;
                 // Only those of the calls it shows.
                 let word = |c: char| c.is_alphanumeric() || c == '_';
@@ -1550,7 +1582,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
         }
     }
     if !left_out.is_empty() {
-        writeln!(out, "// {} of the {} functions are left out, for the answer is full. Ask for them again: {}", left_out.len(), args.functions.len(), left_out.join(" "))?;
+        writeln!(out, "// {} of the {} functions are left out, for {why}. Ask for them again: {}", left_out.len(), args.functions.len(), left_out.join(" "))?;
     }
     // Partial results are results; only a call with nothing to show is an error.
     ensure!(failed < args.functions.len(), "{}", out.trim());
