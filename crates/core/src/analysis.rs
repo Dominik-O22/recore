@@ -637,7 +637,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         _phase = phase::scope("noreturn");
         let mut controls: Vec<Control> = Vec::with_capacity(functions.iter().chain(&chunks).map(|f| f.controls.len()).sum());
         controls.extend(functions.iter().chain(&chunks).flat_map(|f| f.controls.iter().copied()));
-        controls.par_sort_unstable_by_key(|c| c.addr);
+        controls.par_sort_by_key(|c| c.addr);
         let mut extents: Vec<(u64, u64)> = functions.iter().chain(&chunks).map(|f| (f.start, f.end)).collect();
         extents.sort_unstable();
         let program = Program { controls: Sorted::new(controls), starts: &starts, extents: Sorted::new(extents), imports: &imports, tables: &tables, pointer_slots: &pointer_slots, runs_on: A::RUNS_ON, frame_ends: &frame_ends };
@@ -912,7 +912,9 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             })
         })
         .collect();
-    calls.sort_unstable_by_key(|call| call.at);
+    // Stable, as that sort merges what is in order already: the calls of all functions, and then
+    // those of the chunks.
+    calls.sort_by_key(|call| call.at);
 
     let noreturn_calls: Vec<u64> = calls.iter().filter(|call| call.noreturn && !call.tail).map(|call| call.at).collect();
     let used_slots: FxHashSet<u64> = calls
@@ -948,8 +950,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
     }
     // A slot the loader relocates holds an address, whatever text its bytes spell: in a small
     // image an address such as 0x202f reads as "/ ".
-    let relocated: FxHashSet<u64> = image.relative_targets.iter().map(|&(slot, _)| slot).collect();
-    candidates.retain(|addr| !relocated.contains(addr));
+    candidates.retain(|addr| !pointer_slots.contains_key(addr));
     candidates.sort_unstable();
     candidates.dedup();
     let is_literal = |addr: u64| from_code.contains(&addr) || literals.is_some_and(|section| section.contains(addr));
@@ -1075,12 +1076,12 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
     extents.sort_unstable();
     let in_function = |addr: u64| extents[..extents.partition_point(|&(start, _)| start <= addr)].last().is_some_and(|&(_, end)| addr < end);
     let is_data = |addr: u64| image.section_at(addr).map_or_else(|| image.is_zero_filled(addr), |section| !section.executable);
-    let mut data_refs = discovery.data_refs.clone();
+    let mut data_refs = std::mem::take(&mut discovery.data_refs);
     data_refs.extend(discovery.uncertain_refs.iter().copied().filter(|&(from, target, access)| {
         in_function(from) && (is_data(target) || (!access && extents.binary_search_by_key(&target, |&(start, _)| start).is_ok()))
     }));
     data_refs.extend(text_refs.iter().map(|pointer| (pointer.from, pointer.to, false)));
-    data_refs.sort_unstable();
+    data_refs.sort();
     data_refs.dedup();
     // A body that ends where another function begins runs on into it, unless its last
     // instruction sends control elsewhere. Elsewhere than where functions run on, as `walk`
