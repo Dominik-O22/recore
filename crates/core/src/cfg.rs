@@ -115,20 +115,22 @@ pub fn text_arguments(image: &Image, body: &[(u64, u64)], calls: &[u64], is_text
 /// Whether the function in `[start, end)` begins as one that takes a variable number of
 /// arguments does, by saving the registers they arrive in.
 pub fn takes_variable_arguments(image: &Image, start: u64, end: u64) -> bool {
-    /// Instructions looked at: the saving is done before anything else.
+    /// Instructions looked at: the saving is done before anything else. arm64 code shows it by the
+    /// address it takes, which can come a little later.
     const OPENING: usize = 40;
-    fn with<A: Arch>(image: &Image, start: u64, end: u64) -> bool {
+    const OPENING_ARM64: usize = 64;
+    fn with<A: Arch>(image: &Image, start: u64, end: u64, opening: usize) -> bool {
         let Some(bytes) = image.bytes_from(start) else { return false };
         let bytes = &bytes[..bytes.len().min((end - start) as usize)];
-        let insns: Vec<A::Insn> = A::decode(image, bytes, start).take(OPENING).map_while(|decoded| decoded.insn).collect();
+        let insns: Vec<A::Insn> = A::decode(image, bytes, start).take(opening).map_while(|decoded| decoded.insn).collect();
         A::takes_variable_arguments(&insns)
     }
     match image.machine {
-        Machine::X86_64 => with::<X86<64, false>>(image, start, end),
+        Machine::X86_64 => with::<X86<64, false>>(image, start, end, OPENING),
         Machine::X86 | Machine::I8051 => false,
-        Machine::Thumb => with::<crate::thumb::Thumb>(image, start, end),
-        Machine::Aarch64 => with::<crate::arm64::Arm64>(image, start, end),
-        Machine::Arm => with::<crate::arm::Arm>(image, start, end),
+        Machine::Thumb => with::<crate::thumb::Thumb>(image, start, end, OPENING),
+        Machine::Aarch64 => with::<crate::arm64::Arm64>(image, start, end, OPENING_ARM64),
+        Machine::Arm => with::<crate::arm::Arm>(image, start, end, OPENING),
     }
 }
 
