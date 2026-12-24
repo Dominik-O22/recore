@@ -138,6 +138,11 @@ fn several_functions_share_an_answer() {
     let listed = client.tool("functions", json!({ "sort": "size", "limit": 2_000 })).unwrap();
     let many: Vec<&str> = listed.lines().rev().take(60).map(|line| line.split(' ').next().unwrap()).collect();
     let text = client.tool("decompile", json!({ "functions": many, "timeout": 120.0 })).unwrap();
+    // Names of nothing are counted, and cost the functions among them no room.
+    let mut names: Vec<String> = (0..1_500).map(|index| format!("no_such_function_{index}")).collect();
+    names.push(entry.clone());
+    let mistaken = client.tool("decompile", json!({ "functions": names, "timeout": 120.0 })).unwrap();
+    assert!(mistaken.len() < 25_000 && mistaken.contains(&format!("\n// {entry}")) && mistaken.contains("\n// 1495 more of the 1501 asked for are no function either: no_such_function_5 "), "{mistaken}");
     assert!(text.len() < 25_000 && text.trim_end().lines().last().unwrap().contains(" of the 60 functions are left out, for the answer is full. Ask for them again: 0x"), "{text}");
 }
 
@@ -239,6 +244,16 @@ fn the_next_part_of_a_function_costs_no_decompilation() {
         assert_eq!(second.lines().nth(1), whole.lines().nth(2), "{second}\n{whole}");
     }
     assert!(decompiler().lines().all(|child| child == first.trim()));
+    // The same for the operations, in the worker a first part starts again.
+    let operations = |client: &mut Client, from: usize| {
+        let text = client.tool("pcode", json!({ "path": ORACLE_ELF, "function": "0x1254", "from": from, "limit": 3 })).unwrap();
+        text.lines().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>()
+    };
+    let start = operations(&mut client, 1);
+    let first = decompiler();
+    assert!(Command::new("kill").args(first.split_whitespace()).status().unwrap().success());
+    assert_eq!(operations(&mut client, 2)[..2], start[1..]);
+    assert!(decompiler().lines().all(|child| first.contains(child)));
     client.tool("rename", json!({ "path": ORACLE_ELF, "addr": "0x1254", "name": "turned" })).unwrap();
     assert!(part(&mut client, json!({})).unwrap().contains(" turned("));
 }
@@ -259,6 +274,11 @@ fn a_request_out_of_time_says_what_is_missing() {
     let mut client = Client::start();
     let alone = decompile(&mut client, json!({ "functions": [top], "deadline": 1e-9 }));
     assert!(alone.starts_with(&format!("// {top}\n// the request ran out of time before 1 of the functions this one calls")), "{alone}");
+    // Its later parts are of that same text, and say so too.
+    let part = decompile(&mut client, json!({ "functions": [top], "from": 6 }));
+    let (note, rest) = part.split_once("\n").unwrap().1.split_once("\n").unwrap();
+    assert!(note.starts_with("// the request ran out of time before 1 of"), "{part}");
+    assert_eq!(rest.split("\n  ... (").next().unwrap(), alone.lines().skip(2 + 5).collect::<Vec<_>>().join("\n").trim_end(), "{part}\n{alone}");
     // The small one comes first, though the large one was asked for first.
     let cut = decompile(&mut client, json!({ "deadline": 1e-9 }));
     assert!(cut.starts_with(&format!("// {top}\n")) && cut.contains("return"), "{cut}");

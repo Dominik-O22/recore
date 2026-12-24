@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
@@ -20,6 +21,9 @@ pub const QUICK: Duration = Duration::from_secs(30);
 /// How long a request goes on beginning decompilations, unless it gives one of them longer. Then
 /// it answers with what it has and says what is missing.
 pub const REQUEST: Duration = Duration::from_secs(60);
+
+/// Functions of a binary whose C is kept for its later parts: as many as one answer cuts.
+const TEXTS: usize = 8;
 
 /// Binaries kept at once. Each holds its analysis and a decompiler process.
 const KEPT: usize = 8;
@@ -48,17 +52,25 @@ pub struct Binary {
     /// The objects of a kernel image that hold functions, and the struct each is, read from its
     /// BTF when first asked for.
     objects: std::cell::OnceCell<recore_decomp::btf::Objects>,
-    /// The C of the function decompiled last, for the next part of one too long for an answer.
-    /// It holds until an edit.
-    last: Option<Decompiled>,
+    parts: Parts,
+    /// The callees left out of the kept answer given last: see [`Binary::callees_left`].
+    kept_left: Option<usize>,
 }
 
-struct Decompiled {
+/// What the functions asked for last came out as, for the later parts of one too long for one
+/// answer. Decompiled again it can come out otherwise, and then the parts would not join. An
+/// edit ends them.
+#[derive(Default)]
+struct Parts {
+    c_text: Vec<Made<(FunctionRecord, Rc<String>)>>,
+    addressed: Vec<Made<Rc<String>>>,
+    flow: Vec<Made<Rc<Flow>>>,
+}
+
+struct Made<T> {
     addr: u64,
-    record: FunctionRecord,
-    c_text: String,
-    /// The same with addresses, once asked for.
-    addressed: Option<String>,
+    what: T,
+    callees_left: usize,
 }
 
 /// The decompiler process for the binary at `path`, started now or by its first request.
@@ -97,7 +109,7 @@ impl Binary {
         let program = Program::new(image, analysis);
         // What loading freed would otherwise be held while queries are answered.
         recore_decomp::give_back_freed_memory();
-        Ok(Binary { key, stamp, program, edits, edits_file, edits_stamp, found_names, analysis_ms, worker, objects: std::cell::OnceCell::new(), last: None })
+        Ok(Binary { key, stamp, program, edits, edits_file, edits_stamp, found_names, analysis_ms, worker, objects: std::cell::OnceCell::new(), parts: Parts::default(), kept_left: None })
     }
 
     /// Changes the binary's edits as saved now, which may hold edits another process saved since
@@ -129,7 +141,7 @@ impl Binary {
             return;
         }
         self.edits = edits;
-        self.last = None;
+        self.parts = Parts::default();
         for (function, found) in self.program.analysis.functions.iter_mut().zip(&self.found_names) {
             function.name.clone_from(found);
         }
@@ -166,6 +178,7 @@ impl Binary {
 
     /// Lets the request under way go on beginning decompilations for `time` from now.
     pub fn give(&mut self, time: Duration) {
+        self.kept_left = None;
         // A time past the end of the clock is no limit.
         self.worker.until(Instant::now().checked_add(time));
     }
@@ -178,7 +191,7 @@ impl Binary {
     /// What to say of the last function decompiled if the request had no time for all the
     /// functions it calls, which then come first when it is asked for again.
     pub fn callees_left(&self) -> Option<String> {
-        let left = self.worker.callees_left();
+        let left = self.kept_left.unwrap_or(self.worker.callees_left());
         (left > 0).then(|| format!("the request ran out of time before {left} of the functions this one calls were decompiled, so a call to one of them may show other arguments than it takes; asked for again, it goes on from there"))
     }
 
@@ -189,23 +202,40 @@ impl Binary {
         self.worker.callers(addr, || returning_callers(program, addr));
     }
 
+    /// What `make` makes of the function at `addr`. A `later` part comes from what the first was
+    /// made from, if that is still kept: `kept` holds the last `most`.
+    fn part<T: Clone, E>(&mut self, kept: fn(&mut Parts) -> &mut Vec<Made<T>>, most: usize, addr: u64, later: bool, make: impl FnOnce(&mut Worker) -> Result<T, E>) -> Result<T, E> {
+        let made = kept(&mut self.parts);
+        if let Some(made) = made.iter().find(|made| later && made.addr == addr) {
+            self.kept_left = Some(made.callees_left);
+            return Ok(made.what.clone());
+        }
+        self.kept_left = None;
+        made.retain(|made| made.addr != addr);
+        self.give_callers(addr);
+        let what = make(&mut self.worker)?;
+        let made = kept(&mut self.parts);
+        made.insert(0, Made { addr, what: what.clone(), callees_left: self.worker.callees_left() });
+        made.truncate(most);
+        Ok(what)
+    }
+
     /// The data flow of the function at `addr`, which costs one decompilation.
     pub fn flow(&mut self, addr: u64, timeout: Duration) -> Result<Flow> {
         self.give_callers(addr);
         self.worker.flow(addr, timeout).map_err(anyhow::Error::msg)
     }
 
-    /// The C of the function at `addr` with the address of its instruction before each line.
-    pub fn addressed(&mut self, addr: u64, timeout: Duration) -> Result<String> {
-        if let Some(Decompiled { addressed: Some(c_text), .. }) = self.last.as_ref().filter(|last| last.addr == addr) {
-            return Ok(c_text.clone());
-        }
-        self.give_callers(addr);
-        let c_text = self.worker.addressed(addr, timeout).map_err(anyhow::Error::msg)?;
-        if let Some(last) = self.last.as_mut().filter(|last| last.addr == addr) {
-            last.addressed = Some(c_text.clone());
-        }
-        Ok(c_text)
+    /// As [`Binary::flow`], for an answer that may be a `later` part.
+    pub fn flow_part(&mut self, addr: u64, timeout: Duration, later: bool) -> Result<Rc<Flow>> {
+        // The flow of a long function takes tens of megabytes.
+        self.part(|parts| &mut parts.flow, 1, addr, later, |worker| worker.flow(addr, timeout).map(Rc::new).map_err(anyhow::Error::msg))
+    }
+
+    /// The C of the function at `addr` with the address of its instruction before each line, for
+    /// an answer that may be a `later` part.
+    pub fn addressed(&mut self, addr: u64, timeout: Duration, later: bool) -> Result<Rc<String>> {
+        self.part(|parts| &mut parts.addressed, TEXTS, addr, later, |worker| worker.addressed(addr, timeout).map(Rc::new).map_err(anyhow::Error::msg))
     }
 
     /// The variables of the function at `addr`, which costs one decompilation.
@@ -241,17 +271,17 @@ impl Binary {
     }
 
     /// Decompiles the function at `addr` in the child process. A crash or a function that runs
-    /// past `timeout` costs that child and is reported in the record.
-    pub fn decompile(&mut self, addr: u64, timeout: Duration) -> (FunctionRecord, Option<String>) {
-        if let Some(last) = self.last.as_ref().filter(|last| last.addr == addr) {
-            return (last.record.clone(), Some(last.c_text.clone()));
+    /// past `timeout` costs that child and is reported in the record. The answer may be a `later`
+    /// part.
+    pub fn decompile(&mut self, addr: u64, timeout: Duration, later: bool) -> (FunctionRecord, Option<Rc<String>>) {
+        let made = self.part(|parts| &mut parts.c_text, TEXTS, addr, later, |worker| match worker.decompile(addr, timeout) {
+            (record, Some(c_text)) => Ok((record, Rc::new(c_text))),
+            (record, None) => Err(record),
+        });
+        match made {
+            Ok((record, c_text)) => (record, Some(c_text)),
+            Err(record) => (record, None),
         }
-        self.give_callers(addr);
-        let (record, c_text) = self.worker.decompile(addr, timeout);
-        // Asked for again, one whose callees were left out comes out better.
-        let whole = c_text.as_ref().filter(|_| self.worker.callees_left() == 0);
-        self.last = whole.map(|c_text| Decompiled { addr, record: record.clone(), c_text: c_text.clone(), addressed: None });
-        (record, c_text)
     }
 }
 

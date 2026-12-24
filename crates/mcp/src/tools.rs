@@ -365,8 +365,8 @@ fn common_lines(before: &[String], after: &[String]) -> (Vec<bool>, Vec<bool>) {
 
 /// The C of the two builds of a paired function as one sequence of lines: `' '` for a line
 /// both have, `'-'` for one only the earlier build has, `'+'` for one only the later has.
-fn changed_lines(old: &mut Binary, new: &mut Binary, pair: &Pair, paired: &FxHashMap<u64, u64>, timeout: Duration) -> Result<Vec<(char, String)>> {
-    let c_text = |binary: &mut Binary, entry: u64| match binary.decompile(entry, timeout) {
+fn changed_lines(old: &mut Binary, new: &mut Binary, pair: &Pair, paired: &FxHashMap<u64, u64>, timeout: Duration, later: bool) -> Result<Vec<(char, String)>> {
+    let c_text = |binary: &mut Binary, entry: u64| match binary.decompile(entry, timeout, later) {
         (_, Some(text)) => Ok(text),
         (record, None) => bail!("{} was not decompiled: {}", binary.program.label(entry), record.message.unwrap_or_default()),
     };
@@ -407,7 +407,7 @@ fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, page: Page,
         }
     };
     let paired: FxHashMap<u64, u64> = found.pairs.iter().map(|pair| (pair.old, pair.new)).collect();
-    let merged = changed_lines(old, new, pair, &paired, timeout)?;
+    let merged = changed_lines(old, new, pair, &paired, timeout, page.from > 1)?;
     let mut out = String::new();
     writeln!(out, "{} -> {}", old.program.label(pair.old), new.program.label(pair.new))?;
     let changed: Vec<usize> = merged.iter().enumerate().filter(|(_, line)| line.0 != ' ').map(|(index, _)| index).collect();
@@ -468,7 +468,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
             no_time += 1;
             continue;
         }
-        let Ok(merged) = changed_lines(old, new, pair, &paired, timeout) else { continue };
+        let Ok(merged) = changed_lines(old, new, pair, &paired, timeout, false) else { continue };
         let body = merged.iter().position(|(_, line)| line.trim().is_empty() && !merged.is_empty()).map_or(0, |blank| merged[blank + 1..].iter().position(|(_, line)| line.trim().is_empty()).map_or(blank, |next| blank + 1 + next));
         let changed: Vec<String> = merged[body..].iter().filter(|(sign, line)| *sign != ' ' && !line.trim().is_empty()).map(|(sign, line)| format!("{sign} {}", line.trim())).collect();
         in_c.insert(pair.old, changed);
@@ -1508,7 +1508,7 @@ fn lines_of(c_text: &str, page: Page, room: usize) -> Result<String> {
         return Ok(c_text.to_string());
     }
     let lines: Vec<&str> = c_text.lines().collect();
-    ensure!(page.from <= lines.len(), "it has {} lines of C, so none at `from` {}", lines.len(), page.from);
+    ensure!(page.from <= lines.len(), "there are {} lines to show, so none at `from` {}", lines.len(), page.from);
     let (listed, cut) = rows(&lines, page.usual(usize::MAX), room, |out, line| Ok(writeln!(out, "{line}")?))?;
     Ok(if cut.is_empty() { listed.trim_end_matches('\n').to_string() } else { format!("{listed}  ...{cut}") })
 }
@@ -1575,12 +1575,16 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
 
     /// What is left of an answer, in characters, for a function still to be worth beginning.
     const LEAST: usize = 2_000;
+    /// Names of no function that are told why, and the others that are named.
+    const REASONS: usize = 5;
     // The smallest first, so that one that takes all the time or room there is costs no other.
+    // What is no function comes last.
     let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by_cached_key(|&index| entries[index].as_ref().map_or(0, |&entry| binary.program.body(entry).iter().map(|(start, end)| end - start).sum::<u64>()));
+    order.sort_by_cached_key(|&index| entries[index].as_ref().map_or(u64::MAX, |&entry| binary.program.body(entry).iter().map(|(start, end)| end - start).sum::<u64>()));
     let mut answers = vec![String::new(); entries.len()];
     let mut failed = 0;
     let (mut left_out, mut why) = (Vec::new(), "");
+    let mut unresolved = Vec::new();
     for (done, index) in order.into_iter().enumerate() {
         let asked = &functions[index];
         let taken: usize = answers.iter().map(String::len).sum();
@@ -1589,7 +1593,10 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
             &Ok(entry) => entry,
             Err(error) => {
                 failed += 1;
-                writeln!(out, "// {asked}: {error:#}\n")?;
+                if unresolved.len() < REASONS {
+                    writeln!(out, "// {asked}: {error:#}\n")?;
+                }
+                unresolved.push(asked.clone());
                 continue;
             }
         };
@@ -1600,15 +1607,15 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
             left_out.push(index);
             continue;
         }
-        let (record, c_text) = binary.decompile(entry, timeout);
+        let (record, c_text) = binary.decompile(entry, timeout, page.from > 1);
         // With addresses the C is printed again, which the function's first decompilation
         // has shown to work.
         let c_text = match c_text {
-            Some(_) if args.addresses || near.is_some() => binary.addressed(entry, timeout).ok(),
+            Some(_) if args.addresses || near.is_some() => binary.addressed(entry, timeout, page.from > 1).ok(),
             c_text => c_text,
         };
         let c_text = match near {
-            Some(addr) => c_text.map(|text| around(&text, addr)),
+            Some(addr) => c_text.map(|text| around(&text, addr).into()),
             None => c_text,
         };
         let label = binary.program.label(entry);
@@ -1655,8 +1662,11 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     let mut out = answers.concat();
     if !left_out.is_empty() {
         left_out.sort_unstable();
-        let again: Vec<&str> = left_out.iter().map(|&index| functions[index].as_str()).collect();
-        writeln!(out, "// {} of the {} functions are left out, for {why}. Ask for them again: {}", left_out.len(), functions.len(), again.join(" "))?;
+        let again: Vec<String> = left_out.iter().map(|&index| functions[index].clone()).collect();
+        writeln!(out, "// {} of the {} functions are left out, for {why}. Ask for them again: {}", left_out.len(), functions.len(), few(&again, DEFAULT_LIMIT, "the others are those not above"))?;
+    }
+    if let Some(others) = unresolved.get(REASONS..).filter(|others| !others.is_empty()) {
+        writeln!(out, "// {} more of the {} asked for are no function either: {}", others.len(), functions.len(), few(others, REASONS, "one asked for alone says why"))?;
     }
     // Partial results are results; only a call with nothing to show is an error.
     ensure!(failed < functions.len(), "{}", out.trim());

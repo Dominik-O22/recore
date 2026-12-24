@@ -179,7 +179,7 @@ options! {
     pub struct Pcode {
         function: String = schema::function(),
         from: Option<usize> = schema::from(),
-        limit: Option<usize> = schema::limit(),
+        limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most operations to return (default {OPERATIONS}).") }),
         timeout: Option<f64> = schema::timeout(),
     }
 }
@@ -187,8 +187,8 @@ options! {
 pub fn pcode(binary: &mut Binary, args: Pcode) -> Result<String> {
     let entry = resolve_function(binary, &args.function)?;
     let timeout = time_limits(binary, args.timeout, None)?;
-    let flow = binary.flow(entry, timeout)?;
     let page = Page::new(args.from, args.limit)?.usual(OPERATIONS);
+    let flow = binary.flow_part(entry, timeout, page.from > 1)?;
     let mut parameters: Vec<(usize, &str, u32)> = flow.values.values().filter_map(|value| match &value.kind {
         Kind::Param { index, name } => Some((*index, name.as_str(), value.size)),
         _ => None,
