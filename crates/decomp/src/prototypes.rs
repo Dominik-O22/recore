@@ -129,7 +129,7 @@ fn archived(platform: Platform, name: &str) -> Option<(&'static str, &'static st
 /// The prototype of a kernel function for a module built for the release `built_for`, and whether
 /// its arguments are known to be that release's. The nearest release that has a line decides, the
 /// older of two as near, and the newest for a module that does not say. The arguments are known
-/// within the versions of the line, and anywhere if every line passes the same ones.
+/// within the versions of the line, and assumed elsewhere if every line passes the same ones.
 fn kernel(built_for: Option<Release>, name: &str) -> Option<(&'static str, bool)> {
     let lines: Vec<_> = entries(KERNEL, name).collect();
     let (_, newest) = *lines.last()?;
