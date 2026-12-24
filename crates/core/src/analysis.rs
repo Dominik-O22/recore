@@ -268,9 +268,8 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut r
         let mut index = first_control_from(addr);
         let boundary = next_start(addr);
         let mut run_start = addr;
-        // Whether the last control passed was a call, and whether it was a direct one to a
-        // function with a return in it.
-        let (mut after_call, mut called) = (false, false);
+        // The last control passed.
+        let mut before: Option<Flow> = None;
         loop {
             let Some(control) = controls.get(index).filter(|c| c.addr < boundary) else {
                 // Ran off the end of a function, which only code that never returns does, or
@@ -296,8 +295,9 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut r
                 // a `ret` it shares.
                 // Hand-written code such as MSVC's `cos` also calls a loader and comes back right
                 // at the entry of the routine it shares, which takes a callee with a return.
-                let came_back = called && run_start == boundary;
-                if (program.runs_on || !after_call || came_back) && program.is_start(boundary) && program.is_covered(boundary - 1) && target_returns(boundary) {
+                let after_call = matches!(before, Some(Flow::Call(_) | Flow::CallIndirect(_)));
+                let came_back = || run_start == boundary && matches!(before, Some(Flow::Call(target)) if program.has_return(target));
+                if (program.runs_on || !after_call || came_back()) && program.is_start(boundary) && program.is_covered(boundary - 1) && target_returns(boundary) {
                     result.may_return = true;
                 }
                 break;
@@ -308,8 +308,7 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut r
             }
             reached(run_start, control.next);
             run_start = control.next;
-            after_call = matches!(control.flow, Flow::Call(_) | Flow::CallIndirect(_));
-            called = matches!(control.flow, Flow::Call(target) if program.has_return(target));
+            before = Some(control.flow);
             if in_extent(control.addr) {
                 result.reach_end = result.reach_end.max(control.next);
             } else {
