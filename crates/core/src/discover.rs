@@ -1018,13 +1018,11 @@ impl<'a, A: Arch> Explorer<'a, A> {
     /// layout: a function too can hold `nop; b x; b y`.
     fn continues_jump_table(&self, index: usize, offset: usize, insn: &A::Insn) -> bool {
         let region = &self.regions[index];
+        let Some(before) = region.insn_ending_at(offset).filter(|&before| region.flags[before] & ASKED_AS_START != 0) else { return false };
+        let addr = region.section.addr + before as u64;
+        let is_entry = || self.jump_table_entries.contains(&addr) || self.starts.get(&addr).is_some_and(|&origin| self.evidence(addr, origin) > Evidence::Layout);
         let jumps = |insn: &A::Insn| matches!(A::flow(insn, &A::State::default(), self.image), Some(Flow::Jump(_)));
-        jumps(insn)
-            && region.insn_ending_at(offset).is_some_and(|before| {
-                let addr = region.section.addr + before as u64;
-                let is_entry = self.jump_table_entries.contains(&addr) || self.starts.get(&addr).is_some_and(|&origin| self.evidence(addr, origin) > Evidence::Layout);
-                is_entry && A::decode(self.image, &region.section.data[before..offset], addr).next().and_then(|decoded| decoded.insn).is_some_and(|insn| jumps(&insn))
-            })
+        is_entry() && jumps(insn) && A::decode(self.image, &region.section.data[before..offset], addr).next().and_then(|decoded| decoded.insn).is_some_and(|insn| jumps(&insn))
     }
 
     /// Whether execution cannot fall into `addr`: it sits right after a terminator, a jump
