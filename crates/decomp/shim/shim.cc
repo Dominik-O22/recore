@@ -2420,8 +2420,49 @@ static bool leaves_as_found(Funcdata &fd, ParamActive &active, int4 index) {
   return true;
 }
 
+// Whether `address` is the stack pointer the function was entered with plus a constant, which goes
+// to `offset`.
+static bool in_frame(const Funcdata &fd, const Varnode *address, uintb &offset) {
+  offset = 0;
+  while (address->isWritten()) {
+    const PcodeOp *op = address->getDef();
+    if (op->code() == CPUI_INT_ADD || op->code() == CPUI_INT_SUB) {
+      if (!op->getIn(1)->isConstant()) return false;
+      offset += op->code() == CPUI_INT_ADD ? op->getIn(1)->getOffset() : -op->getIn(1)->getOffset();
+    } else if (op->code() != CPUI_COPY) {
+      return false;
+    }
+    address = op->getIn(0);
+  }
+  offset &= calc_mask(address->getSize());
+  const AddrSpace *stack = fd.getArch()->getStackSpace();
+  if (!address->isInput() || stack == nullptr || stack->numSpacebase() == 0) return false;
+  const VarnodeData &pointer = stack->getSpacebase(0);
+  return address->getAddr() == Address(pointer.space, pointer.offset);
+}
+
+// The value the only store to the stack slot at `offset` puts there, or null. Null too where a call
+// or a store is given an address in the frame, through which other code may fill the slot.
+static const Varnode *only_stored(const Funcdata &fd, uintb offset) {
+  uintb at;
+  for (int4 i = 0; i < fd.numCalls(); ++i) {
+    const PcodeOp *call = fd.getCallSpecs(i)->getOp();
+    for (int4 slot = 1; slot < call->numInput(); ++slot)
+      if (in_frame(fd, call->getIn(slot), at)) return nullptr;
+  }
+  const Varnode *value = nullptr;
+  for (auto op = fd.beginOp(CPUI_STORE); op != fd.endOp(CPUI_STORE); ++op) {
+    if ((*op)->isDead()) continue;
+    if (in_frame(fd, (*op)->getIn(2), at)) return nullptr;
+    if (!in_frame(fd, (*op)->getIn(1), at) || at != offset) continue;
+    if (value != nullptr) return nullptr;
+    value = (*op)->getIn(2);
+  }
+  return value;
+}
+
 // Whether on some path `vn` is what the register at `low` held as the function was entered.
-static bool may_be_entry_value(const Varnode *vn, const Address &low, set<const Varnode *> &seen) {
+static bool may_be_entry_value(const Funcdata &fd, const Varnode *vn, const Address &low, set<const Varnode *> &seen) {
   if (!seen.insert(vn).second) return false;
   if (vn->isInput()) return vn->getAddr() == low;
   if (!vn->isWritten()) return false;
@@ -2429,13 +2470,19 @@ static bool may_be_entry_value(const Varnode *vn, const Address &low, set<const 
   switch (op->code()) {
     case CPUI_INDIRECT:
     case CPUI_COPY:
-      return may_be_entry_value(op->getIn(0), low, seen);
+      return may_be_entry_value(fd, op->getIn(0), low, seen);
     case CPUI_SUBPIECE:
-      return op->getIn(1)->getOffset() == 0 && may_be_entry_value(op->getIn(0), low, seen);
+      return op->getIn(1)->getOffset() == 0 && may_be_entry_value(fd, op->getIn(0), low, seen);
     case CPUI_MULTIEQUAL:
       for (int4 i = 0; i < op->numInput(); ++i)
-        if (may_be_entry_value(op->getIn(i), low, seen)) return true;
+        if (may_be_entry_value(fd, op->getIn(i), low, seen)) return true;
       return false;
+    case CPUI_LOAD: {
+      // A register the function pushed and popped: the stack is not yet part of the SSA here.
+      uintb offset;
+      const Varnode *stored = in_frame(fd, op->getIn(1), offset) ? only_stored(fd, offset) : nullptr;
+      return stored != nullptr && stored->getSize() == vn->getSize() && may_be_entry_value(fd, stored, low, seen);
+    }
     default:
       return false;
   }
@@ -2451,7 +2498,7 @@ void SectionArchitecture::judgedReturns(Funcdata &fd, ParamActive &active) {
     set<const Varnode *> seen;
     for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op) {
       if ((*op)->isDead() || (*op)->getHaltType() != 0 || trial.getSlot() >= (*op)->numInput()) continue;
-      if (may_be_entry_value((*op)->getIn(trial.getSlot()), trial.getAddress(), seen)) {
+      if (may_be_entry_value(fd, (*op)->getIn(trial.getSlot()), trial.getAddress(), seen)) {
         trial.markInactive();
         break;
       }

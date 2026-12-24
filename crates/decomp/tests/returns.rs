@@ -214,6 +214,17 @@ fn a_double_is_returned_and_not_the_register_that_was_pushed_to_align_the_stack(
     assert_eq!(function.return_shape, DOUBLE, "{}", function.c_text);
 }
 
+/// `push rax; mov rdi, rsp; call 0x1010; mov rax, [rsp]; pop rcx; ret` pushes `rax` to make room for
+/// a value that the function it calls fills in.
+#[test]
+fn a_value_a_callee_writes_where_the_register_was_pushed_is_returned() {
+    let mut code = vec![0x50, 0x48, 0x89, 0xe7, 0xe8, 0x07, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x04, 0x24, 0x59, 0xc3, 0x90];
+    // 0x1010: mov qword [rdi], 5; ret
+    code.extend([0x48, 0xc7, 0x07, 0x05, 0x00, 0x00, 0x00, 0xc3]);
+    let function = alone(Target::X86_64Gcc, &code);
+    assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+}
+
 /// Nothing in these calculates with the value, so only the register says it is a double.
 #[test]
 fn a_double_that_is_loaded_or_a_constant_is_returned_as_one() {
