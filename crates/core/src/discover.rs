@@ -19,8 +19,8 @@ struct Region<'a> {
     /// Per byte, the length of the decoded instruction that begins there, or zero.
     insn_len: Vec<u8>,
     /// Per byte, what is known about the address: [`FOLLOWS_BREAK`], [`ASKED_AS_START`],
-    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`] and [`IN_SYMBOL`]. One array, so that
-    /// looking up a call's target touches one place in memory.
+    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`], [`IN_SYMBOL`], [`TRANSFERS`] and [`PADS`].
+    /// One array, so that looking up a call's target touches one place in memory.
     flags: Vec<u8>,
     /// Per page, the time `insn_len` or a [`FOLLOWS_BREAK`] flag last changed in it, on the
     /// explorer's clock.
@@ -51,6 +51,10 @@ const MARKED_DATA: u8 = 16;
 /// The address lies strictly inside a function an ELF symbol gives a size, where only what the
 /// file says starts another: a symbol or an unwind frame, or a call from outside the symbol.
 const IN_SYMBOL: u8 = 32;
+/// The instruction decoded here transfers control.
+const TRANSFERS: u8 = 64;
+/// The instruction decoded here is padding.
+const PADS: u8 = 128;
 
 /// The gap scan works through a section in pages of this many bytes.
 const PAGE: usize = 4096;
@@ -144,6 +148,28 @@ impl Region<'_> {
     }
 }
 
+/// What discovery decoded of one section: enough to step over an instruction that transfers no
+/// control without decoding it again.
+pub struct Marks {
+    addr: u64,
+    insn_len: Vec<u8>,
+    flags: Vec<u8>,
+}
+
+impl Marks {
+    pub fn covers(&self, addr: u64) -> bool {
+        addr >= self.addr && addr - self.addr < self.insn_len.len() as u64
+    }
+
+    /// The length of the instruction decoded at `addr`, which this covers, and whether it is
+    /// padding, unless it transfers control.
+    pub fn plain_insn(&self, addr: u64) -> Option<(u8, bool)> {
+        let at = (addr - self.addr) as usize;
+        let len = *self.insn_len.get(at)?;
+        (len != 0 && self.flags[at] & TRANSFERS == 0).then(|| (len, self.flags[at] & PADS != 0))
+    }
+}
+
 pub struct Discovery {
     /// Function entry points with the evidence that first identified each.
     pub starts: BTreeMap<u64, Origin>,
@@ -174,6 +200,8 @@ pub struct Discovery {
     /// Calls through a register that the code on the way to them loaded from a slot, as call
     /// address to slot. Decoding the call on its own cannot tell where it goes.
     pub register_calls: FxHashMap<u64, u64>,
+    /// What was decoded, per section that holds functions.
+    pub marks: Vec<Marks>,
 }
 
 /// A set of addresses, for asking of very many ranges whether any member lies inside. Most
@@ -568,6 +596,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
                 if A::CALL_MAY_BE_FAR_JUMP && !speculative && trusted && A::branches_reach_far(insn) {
                     self.branches_reach_far = true;
                 }
+                if !A::FLOW_READS_STATE && A::is_padding(insn) {
+                    self.regions[index].flags[offset] |= PADS;
+                }
                 let Some(flow) = A::flow(insn, &state, self.image) else {
                     if let Some((base, data)) = A::based_data_address(insn, &state) {
                         let from_image_base = self.image.base != 0 && base == self.image.base;
@@ -611,6 +642,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     A::step(&mut state, insn);
                     continue;
                 };
+                self.regions[index].flags[offset] |= TRANSFERS;
                 // A call or jump through a variable reads it, as an instruction that loads it
                 // does. An import's slot is reported with the call instead.
                 if let Flow::CallIndirect(Some(slot)) | Flow::JumpIndirect(Some(slot)) = flow
@@ -1770,7 +1802,9 @@ pub fn discover<A: Arch>(image: &Image, frames: &[(u64, u64)], symbols: &[(u64, 
     let after_calls = std::mem::take(&mut explorer.after_calls);
     let frame_ends = std::mem::take(&mut explorer.frame_ends);
     let register_calls = std::mem::take(&mut explorer.register_calls);
-    Discovery { starts, jump_tables: explorer.jump_tables(), referenced: explorer.referenced, data_refs, uncertain_refs, code, inline_tables, after_calls, frame_ends, register_calls }
+    let jump_tables = explorer.jump_tables();
+    let marks = explorer.regions.into_iter().map(|region| Marks { addr: region.section.addr, insn_len: region.insn_len, flags: region.flags }).collect();
+    Discovery { starts, jump_tables, referenced: explorer.referenced, data_refs, uncertain_refs, code, inline_tables, after_calls, frame_ends, register_calls, marks }
 }
 
 /// Sorted ranges with those that overlap or touch joined.

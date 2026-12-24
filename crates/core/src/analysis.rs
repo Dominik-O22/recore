@@ -8,8 +8,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use rayon::prelude::*;
 
-use crate::arch::{Arch, Flow, TextPointer};
-use crate::discover::{discover, is_function_section, symbol_holding};
+use crate::arch::{Arch, Decoded, Flow, TextPointer};
+use crate::discover::{Marks, discover, is_function_section, symbol_holding};
 use crate::image::{Format, Image, Machine};
 use crate::noreturn::is_noreturn_import;
 use crate::phase;
@@ -71,11 +71,40 @@ fn code_pieces(start: u64, end: u64, tables: &[(u64, u64)]) -> impl Iterator<Ite
     })
 }
 
+/// One instruction, or bytes that are none, on the way through a function.
+enum Step<I> {
+    /// One that discovery decoded and that transfers no control, up to `next`.
+    Plain { next: u64, padding: bool },
+    Decoded(Decoded<I>),
+}
+
+/// Goes through `bytes`, which are loaded at `from`, decoding what `marks` does not say is plain.
+/// Where flow depends on what the registers hold, every instruction before has to be seen.
+fn steps<'a, A: Arch>(image: &'a Image, bytes: &'a [u8], from: u64, marks: &'a [Marks]) -> impl Iterator<Item = Step<A::Insn>> + 'a {
+    let marks = marks.iter().find(|marks| !A::FLOW_READS_STATE && marks.covers(from));
+    let mut decoder = A::decoder(image, bytes, from);
+    let (mut offset, mut moved) = (0, false);
+    std::iter::from_fn(move || {
+        let plain = marks.and_then(|marks| marks.plain_insn(from + offset as u64));
+        if let Some((len, padding)) = plain.filter(|&(len, _)| offset + usize::from(len) <= bytes.len()) {
+            offset += usize::from(len);
+            moved = true;
+            return Some(Step::Plain { next: from + offset as u64, padding });
+        }
+        if std::mem::take(&mut moved) {
+            A::seek(&mut decoder, offset);
+        }
+        let Decoded { addr, len, insn } = A::decode_next(&mut decoder)?;
+        offset += usize::from(len);
+        Some(Step::Decoded(Decoded { addr, len, insn: insn.copied() }))
+    })
+}
+
 /// Decodes `[start, end)` linearly, stepping over `tables`, and keeps its control-flow
 /// instructions. With `trim`, `end` is only an upper bound and the function ends before any
 /// trailing padding that nothing runs. A call through a register goes where `register_calls`
 /// says, which discovery learned on its way there.
-fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u64, u64)], register_calls: &FxHashMap<u64, u64>) -> Function {
+fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u64, u64)], register_calls: &FxHashMap<u64, u64>, marks: &[Marks]) -> Function {
     let mut function = Function { start, end, controls: Vec::new(), instructions: 0 };
     let mut body_end = start;
     for (from, to) in code_pieces(start, end, tables) {
@@ -84,7 +113,17 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
         };
         let bytes = &bytes[..bytes.len().min((to - from) as usize)];
         let mut state = A::State::default();
-        for decoded in A::decode(image, bytes, from) {
+        for step in steps::<A>(image, bytes, from, marks) {
+            let decoded = match step {
+                Step::Plain { next, padding } => {
+                    function.instructions += 1;
+                    if !padding {
+                        body_end = next;
+                    }
+                    continue;
+                }
+                Step::Decoded(decoded) => decoded,
+            };
             let Some(insn) = decoded.insn else { continue };
             function.instructions += 1;
             if !A::is_padding(&insn) {
@@ -372,13 +411,14 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, only_
 /// Where the code of a function without a frame ends, for images that keep data among the
 /// code: the first unconditional terminator that no earlier forward branch jumps past. Decoding
 /// up to the next function instead would read a trailing jump table as instructions.
-fn code_end<A: Arch>(image: &Image, start: u64, bound: u64, tables: &FxHashMap<u64, &[u64]>, inline_tables: &[(u64, u64)]) -> u64 {
+fn code_end<A: Arch>(image: &Image, start: u64, bound: u64, tables: &FxHashMap<u64, &[u64]>, inline_tables: &[(u64, u64)], marks: &[Marks]) -> u64 {
     let state = A::State::default();
     let mut furthest_target = start;
     for (from, to) in code_pieces(start, bound, inline_tables) {
         let Some(bytes) = image.bytes_from(from) else { return from };
         let bytes = &bytes[..bytes.len().min((to - from) as usize)];
-        for decoded in A::decode(image, bytes, from) {
+        for step in steps::<A>(image, bytes, from, marks) {
+            let Step::Decoded(decoded) = step else { continue };
             let Some(insn) = decoded.insn else { return decoded.addr };
             match A::flow(&insn, &state, image) {
                 Some(Flow::Branch(target)) if target > decoded.addr && target < bound => {
@@ -552,6 +592,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
     let frame_ends = std::mem::take(&mut discovery.frame_ends);
     let register_calls = std::mem::take(&mut discovery.register_calls);
     let register_calls = &register_calls;
+    let mut marks = std::mem::take(&mut discovery.marks);
 
     // Functions by the entry and the bound they were decoded from. A round of the loop below
     // that adds entry points starts over, and all but the functions next to the new entry
@@ -579,9 +620,9 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             .zip(reused)
             .map(|(&(start, bound), reused)| {
                 reused.unwrap_or_else(|| match frame_end.contains_key(&start) {
-                    true => decode::<A>(image, start, bound, false, inline_tables, register_calls),
-                    false if image.data_in_code => decode::<A>(image, start, code_end::<A>(image, start, bound, &tables, inline_tables), true, inline_tables, register_calls),
-                    false => decode::<A>(image, start, bound, true, inline_tables, register_calls),
+                    true => decode::<A>(image, start, bound, false, inline_tables, register_calls, &marks),
+                    false if image.data_in_code => decode::<A>(image, start, code_end::<A>(image, start, bound, &tables, inline_tables, &marks), true, inline_tables, register_calls, &marks),
+                    false => decode::<A>(image, start, bound, true, inline_tables, register_calls, &marks),
                 })
             })
             .collect();
@@ -592,10 +633,12 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         _phase = phase::scope("decode chunks");
         let chunks: Vec<Function> = if image.data_in_code {
             let covered: Vec<(u64, u64)> = functions.iter().map(|f| (f.start, f.end)).collect();
-            uncovered(&discovery.code, &covered).into_iter().map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls)).collect()
+            uncovered(&discovery.code, &covered).into_iter().map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls, &marks)).collect()
         } else {
             Vec::new()
         };
+        // Twice the size of the code. A later round decodes only what changed.
+        marks = Vec::new();
 
         // A chunk that several functions jump to the top of is a function they all tail-call,
         // not a cold block of one of them, and so is one that opens like a function. Not inside a
