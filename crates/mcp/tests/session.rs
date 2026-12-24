@@ -365,18 +365,19 @@ fn a_call_that_passes_a_constant_says_which_parameter_it_is() {
 
 #[test]
 fn a_name_only_one_build_has_for_an_argument_is_no_change() {
-    // The same module, built for a kernel older than any whose prototypes recore has.
+    // The same module, that says which kernel it is built for, and so which `bio_alloc_bioset` it calls.
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/calls.o");
-    let mut older = std::fs::read(path).unwrap();
-    let license = older.windows(12).position(|bytes| bytes == b"license=GPL\0").unwrap();
-    older[license..license + 12].copy_from_slice(b"vermagic=5.4");
+    let mut known = std::fs::read(path).unwrap();
+    let license = known.windows(12).position(|bytes| bytes == b"license=GPL\0").unwrap();
+    known[license..license + 12].copy_from_slice(b"vermagic=6.1");
     let dir = edits_dir();
     std::fs::create_dir_all(&dir).unwrap();
-    let older_path = dir.join("older.o");
-    std::fs::write(&older_path, older).unwrap();
+    let known_path = dir.join("known.o");
+    std::fs::write(&known_path, known).unwrap();
     let mut client = Client::start();
-    assert!(!client.tool("decompile", json!({ "path": older_path, "functions": ["allocates"] })).unwrap().contains("/*"));
-    let diff = client.tool("diff", json!({ "path": older_path, "to": path, "function": "allocates" })).unwrap();
+    let text = client.tool("decompile", json!({ "path": known_path, "functions": ["reserves"] })).unwrap();
+    assert!(text.contains("/*gfp_mask*/"), "{text}");
+    let diff = client.tool("diff", json!({ "path": path, "to": known_path, "function": "reserves" })).unwrap();
     assert!(diff.contains("the C is the same line for line"), "{diff}");
 }
 
