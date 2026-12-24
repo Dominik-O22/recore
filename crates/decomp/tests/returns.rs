@@ -6,13 +6,18 @@ use std::process::Command;
 use std::time::Duration;
 
 use recore::program::Program;
-use recore::report::CallTarget;
 use recore_decomp::isolate::{Options, Status, Worker, returning_callers};
-use recore_decomp::{Decompiled, Facts, Kind, Section, Session, Shape, Target, vendored_spec_dir};
+use recore_decomp::{Decompiled, Kind, Section, Session, Shape, Target, vendored_spec_dir};
 
 /// Whether the worker takes the function at 0x1010 of `code`, raw x86-64 code at 0x1000, for one
 /// that returns a value. Execution starts at 0x1000.
 fn returns_value(name: &str, code: &[u8]) -> bool {
+    decompiled_by_worker(name, code).0
+}
+
+/// Whether the function at 0x1010 of `code`, raw x86-64 code at 0x1000 where execution starts,
+/// returns a value as a worker decompiles it, and its C.
+fn decompiled_by_worker(name: &str, code: &[u8]) -> (bool, String) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("code.bin"), code).unwrap();
@@ -28,8 +33,9 @@ fn returns_value(name: &str, code: &[u8]) -> bool {
     worker.callers(0x1010, || returning_callers(&program, 0x1010));
     let (record, c_text) = worker.decompile(0x1010, Duration::from_secs(60));
     assert_eq!(record.status, Status::Ok, "{:?}", record.message);
-    println!("{}", c_text.unwrap_or_default());
-    record.returns_value
+    let c_text = c_text.unwrap_or_default();
+    println!("{c_text}");
+    (record.returns_value, c_text)
 }
 
 /// The code at 0x1000 calls the function at 0x1010, which ends by calling through a pointer and
@@ -295,17 +301,16 @@ fn a_function_that_sets_the_lower_half_of_the_result_register_returns_that() {
     }
 }
 
-/// The function at 0x1000 jumps to `mov ecx, [rdi]; mov eax, ecx; ret` at 0x1010. The value comes
-/// back in `eax`, whatever register it was copied from.
+/// The function at 0x1010 jumps to `xor ecx, ecx; cmp [rdi], 0; sete cl; mov eax, ecx; ret` at
+/// 0x1020. The value comes back in `eax`, whatever register it was copied from.
 #[test]
 fn a_function_that_jumps_to_one_that_copies_its_result_returns_the_call() {
-    let mut code = vec![0xeb, 0x0e];
+    // call 0x1010; call 0x1020; ret
+    let mut code = vec![0xe8, 0x0b, 0x00, 0x00, 0x00, 0xe8, 0x16, 0x00, 0x00, 0x00, 0xc3];
     code.resize(0x10, 0xcc);
-    code.extend([0x8b, 0x0f, 0x89, 0xc8, 0xc3]);
-    let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::X86_64Gcc, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
-    session.add_functions(&Facts { functions: vec![(0x1000, false), (0x1010, false)], tail_calls: vec![(0x1000, 0x1000)], ..Facts::default() }).unwrap();
-    session.decompile(0x1010).unwrap();
-    assert!(session.returns_like(0x1000, CallTarget::Function(0x1010)));
-    let function = session.decompile(0x1000).unwrap();
-    assert!(function.c_text.contains("= func_0x00001010("), "{}", function.c_text);
+    code.extend([0xeb, 0x0e]);
+    code.resize(0x20, 0xcc);
+    code.extend([0x31, 0xc9, 0x83, 0x3f, 0x00, 0x0f, 0x94, 0xc1, 0x89, 0xc8, 0xc3]);
+    let (_, c_text) = decompiled_by_worker("jumps-to-copy", &code);
+    assert!(c_text.contains("bVar1 = (bool)func_0x00001020(param_1);\n  return bVar1;"), "{c_text}");
 }
