@@ -507,24 +507,21 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
             None => Held::Nothing,
         })
         .collect();
-    // How the code reaches an address from what each instruction puts in a register, before
-    // anything else is put there.
+    // How the code reaches an address from the word or the pair of halves that ends at an index,
+    // before anything else is put in its register. From the last to the first, so that a look ends
+    // at the next one for its register, whose answer is then its own.
     let mut reached = vec![None; held.len()];
-    let mut ahead = [None; 16];
-    for (index, one) in decoded.iter().enumerate().rev() {
-        if let Held::Word { register, .. } | Held::Move { register, .. } = held[index] {
-            reached[index] = ahead[register];
-        }
-        let Some(insn) = one.insn else { continue };
-        if !insn.conditional() && ahead.iter().any(Option::is_some) {
-            let written = insn.overwritten();
-            for (register, reach) in ahead.iter_mut().enumerate() {
-                reach.take_if(|_| written >> register & 1 == 1);
-            }
-        }
-        for (register, reach) in insn.reaches().into_iter().flatten() {
-            ahead[register] = Some(reach);
-        }
+    let mut later = [(held.len(), None); 16];
+    for index in (0..held.len()).rev() {
+        let (Held::Word { register, .. } | Held::Move { register, top: true, .. }) = held[index] else { continue };
+        let (next, answer) = later[register];
+        let ends = |one: &Decoded<arm::Insn>| {
+            let insn = one.insn?;
+            let reach = insn.reaches(register);
+            (reach.is_some() || !insn.conditional() && insn.overwritten() >> register & 1 == 1).then_some(reach)
+        };
+        reached[index] = decoded[index + 1..].iter().take(next - index).find_map(ends).unwrap_or(answer);
+        later[register] = (index, reached[index]);
     }
     // A slot of the global offset table, which the loader fills.
     let is_slot = |addr: u64| image.import_slots.contains_key(&addr) || pointer_slots.contains_key(&addr);
