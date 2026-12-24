@@ -638,7 +638,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         } else {
             Vec::new()
         };
-        // Twice the size of the code. A later round decodes only what changed.
+        // The size of the code. A later round decodes only what changed.
         marks = Vec::new();
 
         // A chunk that several functions jump to the top of is a function they all tail-call,
