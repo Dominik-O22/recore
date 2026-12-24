@@ -423,7 +423,16 @@ fn a_function_changed_in_numbers_only_shows_the_numbers() {
     // and on line 1009 in the other.
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data");
     let diff = Client::start().tool("diff", json!({ "path": format!("{data}/lines.elf"), "to": format!("{data}/lines-moved.elf") })).unwrap();
-    assert!(diff.contains("\n0x1160 -> 0x1160  0x3e9 -> 0x3f1\n"), "{diff}");
+    assert!(diff.contains("\n0x1160 -> 0x1160  0x3e9 -> 0x3f1\n\n"), "{diff}");
+    // With another text for the assertion too, that comes under the numbers.
+    let mut reworded = std::fs::read(format!("{data}/lines-moved.elf")).unwrap();
+    let at = reworded.windows(9).position(|text| text == b"value > 0").unwrap();
+    reworded[at + 8] = b'1';
+    let path = edits_dir().with_extension("elf");
+    std::fs::write(&path, reworded).unwrap();
+    let diff = Client::start().tool("diff", json!({ "path": format!("{data}/lines.elf"), "to": path })).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(diff.contains("\n0x1160 -> 0x1160  0x3e9 -> 0x3f1\n    no longer uses \"value > 0\"\n    now uses \"value > 1\"\n\n"), "{diff}");
 }
 
 #[test]

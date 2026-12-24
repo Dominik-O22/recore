@@ -180,6 +180,10 @@ pub struct Image {
     /// code are function pointers or, in computed-goto tables, labels. Not those of a Linux
     /// kernel's jump labels, which point inside functions (see [`crate::kernel`]).
     pub relative_targets: Vec<(u64, u64)>,
+    /// The global offset table of a 32-bit ARM image, which its code adds offsets to.
+    pub got: Option<u64>,
+    /// An ELF image the loader may place anywhere, so its code holds no address itself.
+    pub position_independent: bool,
     /// Whether a PE image that holds absolute addresses keeps no record of where: linked to
     /// load only at its base. `relative_targets` is then the words of its data that land in
     /// it, and any value in its code that lands in it may be an address.
@@ -236,6 +240,8 @@ impl Image {
             symbol_names: FxHashMap::default(),
             frames: Vec::new(),
             relative_targets: Vec::new(),
+            got: None,
+            position_independent: false,
             relocations_stripped: false,
             version_resource: None,
             data_in_code: matches!(format, Format::Pe | Format::Raw),
@@ -369,6 +375,8 @@ impl Image {
             exports,
             frames,
             relative_targets,
+            got: None,
+            position_independent: !is_pe && file.kind() == object::ObjectKind::Dynamic,
             relocations_stripped,
             version_resource,
             // ARM code reads its constants from pools among it.

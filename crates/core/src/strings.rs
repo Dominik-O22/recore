@@ -58,12 +58,16 @@ fn unreferenced_in(base: u64, bytes: &[u8], known: &[StringLiteral], found: &mut
             offset = offset.max((string.addr - base) as usize + width * (string.text.len() + 1));
             continue;
         }
-        let run = bytes[offset..].iter().take(MAX_CHARS).take_while(|&&byte| is_text(u32::from(byte))).count();
         let starts_fresh = offset == 0 || bytes[offset - 1] == 0;
-        if starts_fresh && run >= MIN_CHARS_UNREFERENCED && bytes.get(offset + run) == Some(&0) {
-            found.push(StringLiteral { addr, text: String::from_utf8_lossy(&bytes[offset..offset + run]).into_owned(), wide: false });
+        if starts_fresh {
+            let run = bytes[offset..].iter().take(MAX_CHARS).take_while(|&&byte| is_text(u32::from(byte))).count();
+            if run >= MIN_CHARS_UNREFERENCED && bytes.get(offset + run) == Some(&0) {
+                found.push(StringLiteral { addr, text: String::from_utf8_lossy(&bytes[offset..offset + run]).into_owned(), wide: false });
+            }
+            offset += run;
         }
-        offset += run + 1;
+        // The next string begins right after a zero.
+        offset += bytes.get(offset..).unwrap_or_default().iter().position(|&byte| byte == 0).map_or(bytes.len(), |zero| zero + 1);
     }
 }
 

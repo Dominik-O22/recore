@@ -498,17 +498,8 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         let strings = body.iter().flat_map(|&(start, end)| program.refs_in(start, end)).filter_map(|reference| Some(quoted(&program.string_at(reference.to)?.text))).map(|text| (text.clone(), text));
         (calls.collect(), strings.collect())
     };
-    let (listed, cut_off) = rows(&changed, page, ANSWER / 2, |out, pair| {
-        let how = match pair.evidence {
-            Evidence::Name => "same name",
-            Evidence::Body => "same code",
-            Evidence::Callee => "called from the same place",
-            // Being called from the same places does not make it the same function.
-            Evidence::Callers => "same callers: this function changed, or another took its place",
-            Evidence::Order => "same place among its neighbours",
-        };
-        let listed = table_names(new, pair.new).first().map_or_else(String::new, |(_, name)| format!(", listed as {name:?}"));
-        writeln!(out, "{} {} -> {} {}  ({how}{listed})", old.label(pair.old), size(&old_sizes, &pair.old), new.label(pair.new), size(&new_sizes, &pair.new))?;
+    // Lists what only the earlier build of a function refers to, and what only the later does.
+    let references = |out: &mut String, pair: &Pair| -> Result<()> {
         let (calls_before, strings_before) = refers(old, pair.old, &|callee| paired.get(&callee).copied());
         let (calls_after, strings_after) = refers(new, pair.new, &|callee| Some(callee));
         for (what, before, after) in [("calls", &calls_before, &calls_after), ("uses", &strings_before, &strings_after)] {
@@ -520,6 +511,20 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
                 }
             }
         }
+        Ok(())
+    };
+    let (listed, cut_off) = rows(&changed, page, ANSWER / 2, |out, pair| {
+        let how = match pair.evidence {
+            Evidence::Name => "same name",
+            Evidence::Body => "same code",
+            Evidence::Callee => "called from the same place",
+            // Being called from the same places does not make it the same function.
+            Evidence::Callers => "same callers: this function changed, or another took its place",
+            Evidence::Order => "same place among its neighbours",
+        };
+        let listed = table_names(new, pair.new).first().map_or_else(String::new, |(_, name)| format!(", listed as {name:?}"));
+        writeln!(out, "{} {} -> {} {}  ({how}{listed})", old.label(pair.old), size(&old_sizes, &pair.old), new.label(pair.new), size(&new_sizes, &pair.new))?;
+        references(out, pair)?;
         if let Some(lines) = in_c.get(&pair.old) {
             for line in lines.iter().take(LINES) {
                 writeln!(out, "    {line}")?;
@@ -542,15 +547,17 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         const NUMBERS: usize = 6;
         let slots = |program: &Program| -> FxHashMap<u64, u64> { program.image.relative_targets.iter().copied().collect() };
         let (old_slots, new_slots) = (slots(old), slots(new));
-        // The numbers of a function's code, in order over all of its body.
-        let numbers = |program: &Program, slots: &FxHashMap<u64, u64>, entry: u64| -> Vec<u64> {
-            program.body(entry).into_iter().flat_map(|(start, end)| recore::signature::numbers(&program.image, slots, start, end)).collect()
+        let numbers = |program: &Program, slots: &FxHashMap<u64, u64>, entry: u64| recore::signature::numbers(&program.image, slots, &program.body(entry));
+        let number = |number: &Option<i128>| match number {
+            Some(number) => format!("{}{:#x}", if *number < 0 { "-" } else { "" }, number.unsigned_abs()),
+            None => "an address".to_string(),
         };
         let (listed, cut_off) = rows(&renumbered, page, ANSWER / 6, |out, pair| {
             let (before, after) = (numbers(old, &old_slots, pair.old), numbers(new, &new_slots, pair.new));
-            let differ: Vec<String> = if before.len() == after.len() { before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, b)| format!("{a:#x} -> {b:#x}")).collect() } else { Vec::new() };
+            let differ: Vec<String> = if before.len() == after.len() { before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, b)| format!("{} -> {}", number(a), number(b))).collect() } else { Vec::new() };
             let listed = differ.iter().take(NUMBERS).cloned().collect::<Vec<_>>().join(", ");
-            Ok(writeln!(out, "{} -> {}  {listed}{}", old.label(pair.old), new.label(pair.new), cut(NUMBERS, differ.len(), "", format_args!("`diff` with `function` {:#x} shows the C", pair.old)))?)
+            writeln!(out, "{} -> {}  {listed}{}", old.label(pair.old), new.label(pair.new), cut(NUMBERS, differ.len(), "", format_args!("`diff` with `function` {:#x} shows the C", pair.old)))?;
+            references(out, pair)
         })?;
         writeln!(out, "\nchanged in numbers only, {}{cut_off}: the same instructions with other constants or offsets, as when a structure gained a field or an assertion moved to another line of the source; after each, the numbers that differ, before -> after", renumbered.len())?;
         out += &listed;
