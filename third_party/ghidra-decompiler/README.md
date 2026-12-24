@@ -70,6 +70,16 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   that register's trial active, so the function returns a value in the same decompilation.
   Upstream has no way to take what the callers show. Marked with `recore:` comments.
 
+- `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/printc.cc`,
+  `Architecture::isAtomicLoad`, `Architecture::isAtomicStore` and `Heritage::guardAtomicLoads`:
+  the load and the store of an atomic operation that `crates/decomp` folded out of its retry
+  loop (`crates/core/src/idioms.rs`). The two virtual methods say no in the engine. A global
+  that such a load reads gets a value of its own there, by an `INDIRECT` on a `CALLOTHER` the
+  shim puts before the load, as a store through a pointer gives it one. Without the loop the
+  engine would take the value it read last for the one the operation loads, find that the two
+  agree, and remove the comparison that notices another processor's write. `PrintC` prints
+  `/* atomic */` after the store. Marked with `recore:` comments.
+
 - `cpp/funcdata_varnode.cc`, `Funcdata::onlyOpUse`: a value that reaches one of the function's
   returns is still taken for what it returns when a call that never returns, to a function
   whose prototype is not locked, also reads it. Upstream counts any call that reads the value

@@ -66,6 +66,16 @@ const uint32_t RD_BAD_DATA = 4;        // flow ran into bytes that do not decode
 const uint32_t RD_UNIMPLEMENTED = 8;  // flow hit an instruction without p-code semantics
 const uint32_t RD_RETURNS_VALUE = 16;
 
+// The kinds of rd_fold.
+enum : uint32_t {
+  RD_FOLD_READS,
+  RD_FOLD_ATOMIC_LOAD,
+  RD_FOLD_ATOMIC_STORE,
+  RD_FOLD_CANARY,
+  RD_FOLD_OPENS_USER_ACCESS,
+  RD_FOLD_CLOSES_USER_ACCESS,
+};
+
 // Pointers stay valid until the next call on the same session.
 struct RdDecompiled {
   const char *c_text;
@@ -218,6 +228,19 @@ class SectionImage : public LoadImage {
   // the others do not: see rd_runs_on.
   bool functions_run_on = false;
   set<uint64_t> runs_on;
+  // Instructions of an idiom, each with the word to read in its place: see rd_fold.
+  unordered_map<uint64_t, uint32_t> reads_as;
+  // Instructions that read as one of OPERATIONS, and the index the engine knows the first by.
+  unordered_map<uint64_t, uint4> operations;
+  uint4 first_operation = 0;
+  // The loads and the stores that atomic operations are made of.
+  unordered_set<uint64_t> atomic_loads, atomic_stores;
+  // The instructions of each function's stack protector, all in `reads_as`.
+  unordered_map<uint64_t, vector<uint64_t>> canaries;
+  // The addresses that `reads_as` is decoded at: those of its instructions with this bit turned
+  // over, where no image has code. The engine keeps what it decoded by address, and the listing
+  // shows the instruction that is there.
+  static constexpr uint64_t ASIDE = (uint64_t)1 << 62;
 
   SectionImage(const string &lang, const RdSection *secs, size_t count)
       : LoadImage("recore"), language(lang) {
@@ -270,6 +293,14 @@ class SectionImage : public LoadImage {
   void loadFill(uint1 *ptr, int4 size, const Address &addr) override {
     uintb cur = addr.getOffset();
     int4 done = 0;
+    if (!reads_as.empty()) {
+      auto word = reads_as.find(cur ^ ASIDE);
+      if (word != reads_as.end() && find(cur) == nullptr) {
+        memset(ptr, 0, size);
+        for (int4 i = 0; i < min(size, 4); ++i) ptr[i] = (uint1)(word->second >> 8 * i);
+        return;
+      }
+    }
     while (done < size && addr.getSpace() == space) {
       uintb room;
       uintb from = kept(cur, room);
@@ -334,6 +365,21 @@ class Retargeted : public PcodeEmit {
   }
 };
 
+// Hands on the p-code of an instruction decoded elsewhere as that of the one at `at`.
+class Placed : public PcodeEmit {
+  PcodeEmit &out;
+  const Address &at;
+
+ public:
+  Placed(PcodeEmit &o, const Address &a) : out(o), at(a) {}
+  void dump(const Address &, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override { out.dump(at, opc, outvar, vars, isize); }
+};
+
+// The operations an idiom can read as, which come after the processor's own. The last stands
+// before the load of an atomic operation and is not printed: see Heritage::guardAtomicLoads.
+static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "atomic_load"};
+enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, ATOMIC_LOAD };
+
 // The translator, which decodes what the image lets the function being decompiled see.
 class SectionSleigh : public Sleigh {
   const SectionImage &image;
@@ -341,9 +387,26 @@ class SectionSleigh : public Sleigh {
  public:
   SectionSleigh(SectionImage *img, ContextDatabase *context) : Sleigh(img, context), image(*img) {}
 
+  void getUserOpNames(vector<string> &names) const override {
+    Sleigh::getUserOpNames(names);
+    names.insert(names.end(), begin(OPERATIONS), end(OPERATIONS));
+  }
+
   int4 oneInstruction(PcodeEmit &emit, const Address &addr) const override {
     uintb at = addr.getOffset();
     if (image.hidden(at)) throw BadDataError("The instruction is the entry of another function");
+    if (image.current != ~(uint64_t)0) {
+      auto operation = image.operations.find(at);
+      if (operation != image.operations.end()) {
+        VarnodeData index = {getConstantSpace(), image.first_operation + operation->second, 4};
+        emit.dump(addr, CPUI_CALLOTHER, nullptr, &index, 1);
+        if (operation->second != ATOMIC_LOAD) return 4;
+      }
+      if (image.reads_as.count(at) != 0) {
+        Placed placed(emit, addr);
+        return Sleigh::oneInstruction(placed, Address(addr.getSpace(), at ^ SectionImage::ASIDE));
+      }
+    }
     bool runs_on = image.functions_run_on || image.runs_on.count(image.current) != 0;
     if (image.mirrors.empty() && image.redirects.empty() && image.switch_calls.empty() && image.data_after.empty() && !runs_on)
       return Sleigh::oneInstruction(emit, addr);
@@ -542,6 +605,7 @@ class SectionArchitecture : public SleighArchitecture {
     Architecture::postSpecFile();
     image->space = getDefaultCodeSpace();
     image->constant = translate->getConstantSpace();
+    image->first_operation = userops.getOp(OPERATIONS[0])->getIndex();
     image->assist_place = {translate->getUniqueSpace(), translate->getUniqueStart(Translate::RUNTIME_RETURN_LOCATION), image->space->getAddrSize()};
   }
 
@@ -556,6 +620,15 @@ class SectionArchitecture : public SleighArchitecture {
   std::function<void(Funcdata &)> start_types;
   void startTypes(Funcdata &data) override {
     if (start_types) start_types(data);
+  }
+
+  bool isAtomicLoad(const PcodeOp *op) const override {
+    return !image->atomic_loads.empty() && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
+  }
+  bool isAtomicStore(const PcodeOp *op) const override {
+    if (image->atomic_stores.empty() || image->atomic_stores.count(op->getAddr().getOffset()) == 0) return false;
+    // A copy into a register that the engine placed here is no store.
+    return op->code() == CPUI_STORE || (op->getOut() != nullptr && op->getOut()->isAddrTied());
   }
 
   // What the session does when a function's own code shows no value returned: see
@@ -1244,6 +1317,47 @@ static Symbol *local_at(Funcdata *fd, const string &place) {
   return symbol != nullptr && symbol->getScope() == scope ? symbol : nullptr;
 }
 
+// Keeps what stands in for an idiom without being part of the program out of the C: the marks
+// before atomic loads, and the slot of the canary. Returns false, with nothing done about the
+// slot, if it is not a variable that only the stack protector uses.
+static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
+  const SectionImage &image = *session->image;
+  if (!image.atomic_loads.empty()) {
+    for (auto it = fd->beginOp(CPUI_CALLOTHER); it != fd->endOp(CPUI_CALLOTHER); ++it)
+      if ((*it)->getIn(0)->getOffset() == image.first_operation + ATOMIC_LOAD) fd->opMarkNonPrinting(*it);
+  }
+  auto canary = image.canaries.find(addr);
+  if (canary == image.canaries.end()) return true;
+  ScopeLocal *scope = fd->getScopeLocal();
+  vector<pair<PcodeOp *, Symbol *>> hidden;
+  for (uint64_t part : canary->second) {
+    Address at = session->address(part);
+    for (auto it = fd->beginOpMain(at); it != fd->endOpMain(at); ++it) {
+      PcodeOp *op = it->second;
+      if (op->isDead() || op->isMarker()) continue;
+      const Varnode *slot = op->getOut();
+      if (slot == nullptr || slot->getSpace()->getType() != IPTR_SPACEBASE || op->code() != CPUI_COPY) return false;
+      Symbol *symbol = slot->getHigh()->getSymbol();
+      if (symbol == nullptr || symbol->getScope() != scope || symbol->numEntries() != 1 || symbol->getFirstWholeMap()->getSize() != slot->getSize()) return false;
+      const HighVariable *high = slot->getHigh();
+      for (int4 i = 0; i < high->numInstances(); ++i) {
+        const Varnode *instance = high->getInstance(i);
+        const PcodeOp *setter = instance->getDef();
+        if (setter != nullptr && setter != op && !setter->isMarker()) return false;
+        for (auto reader = instance->beginDescend(); reader != instance->endDescend(); ++reader)
+          if (!(*reader)->isMarker()) return false;
+      }
+      hidden.push_back({op, symbol});
+    }
+  }
+  for (const auto &store : hidden) {
+    fd->opMarkNonPrinting(store.first);
+    // The printer declares no variable without a name.
+    scope->renameSymbol(store.second, "");
+  }
+  return true;
+}
+
 // Gives the variables of a decompiled function the names rd_name_local recorded, then lists
 // every variable under the name it now has.
 static string name_locals(RdSession *session, uint64_t addr, Funcdata *fd) {
@@ -1259,7 +1373,7 @@ static string name_locals(RdSession *session, uint64_t addr, Funcdata *fd) {
   for (MapIterator it = scope->begin(); it != scope->end(); ++it) {
     const MapEntry *entry = *it;
     const Symbol *symbol = entry->getSymbol();
-    if (is_variable(symbol) && symbol->getFirstWholeMap() == entry)
+    if (is_variable(symbol) && !symbol->getName().empty() && symbol->getFirstWholeMap() == entry)
       out << symbol->getName() << '\t' << local_place(entry) << '\n';
   }
   return out.str();
@@ -1719,6 +1833,31 @@ void rd_functions_run_on(RdSession *session, int on) { session->image->functions
 // Says the same of the function at `function` alone: it comes back from a call into the start
 // of the next function, as hand-written x86 code such as MSVC's `cos` does.
 void rd_runs_on(RdSession *session, uint64_t function) { session->image->runs_on.insert(function); }
+
+// Says what stands in for the instruction at `addr` in the C of `function`: `word` in its place,
+// or by `kind` one of OPERATIONS. The listing shows the instruction that is there.
+void rd_fold(RdSession *session, uint64_t function, uint64_t addr, uint32_t kind, uint32_t word) {
+  SectionImage &image = *session->image;
+  switch (kind) {
+    case RD_FOLD_ATOMIC_LOAD:
+      image.atomic_loads.insert(addr);
+      image.operations[addr] = ATOMIC_LOAD;
+      return;
+    case RD_FOLD_OPENS_USER_ACCESS:
+      image.operations[addr] = OPENS_USER_ACCESS;
+      return;
+    case RD_FOLD_CLOSES_USER_ACCESS:
+      image.operations[addr] = CLOSES_USER_ACCESS;
+      return;
+    case RD_FOLD_ATOMIC_STORE:
+      image.atomic_stores.insert(addr);
+      break;
+    case RD_FOLD_CANARY:
+      image.canaries[function].push_back(addr);
+      break;
+  }
+  image.reads_as[addr] = word;
+}
 
 // Says that the convention returns a result in the register it passes the first argument in.
 void rd_result_in_first_argument(RdSession *session, int shared) { session->result_in_first_argument = shared != 0; }
@@ -3423,6 +3562,15 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       string names;
       for (const string &name : wraps) names += (names.empty() ? "" : ", ") + name;
       fd->warningHeader("Decompiled again without recovered structs the code reaches past the end of: " + names);
+    }
+    if (!hide_folded(session, addr, fd)) {
+      // The slot of the canary holds something else too, so the function keeps its text.
+      for (uint64_t part : session->image->canaries[addr]) session->image->reads_as.erase(part);
+      session->image->canaries.erase(addr);
+      arch->clearAnalysis(fd);
+      root->reset(*fd);
+      if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
+      hide_folded(session, addr, fd);
     }
     session->locals = name_locals(session, addr, fd);
     ostringstream text;

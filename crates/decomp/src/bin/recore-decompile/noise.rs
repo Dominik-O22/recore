@@ -24,6 +24,30 @@ const MARKS: [Mark; 8] = [
     ("unreachable block", |c| c.contains("Removing unreachable block")),
 ];
 
+/// The words that a sequence the compiler of a kernel inlines everywhere leaves in the C, by the
+/// name its lines are reported under.
+const IDIOMS: [(&str, &[&str]); 8] = [
+    ("atomic retry loop", &["ExclusiveMonitorPass", "ExclusiveMonitorsStatus"]),
+    ("prefetch", &["Hint_Prefetch"]),
+    ("shadow call stack", &["in_x18", "unaff_x30"]),
+    ("sp_el0", &["sp_el0"]),
+    ("canary failure", &["__stack_chk_fail"]),
+    ("interrupt mask", &["daif"]),
+    ("page table switch", &["ttbr0_el1", "ttbr1_el1"]),
+    ("barrier", &["DataMemoryBarrier", "DataSynchronizationBarrier", "InstructionSynchronizationBarrier"]),
+];
+
+/// The lines of a function's C that have a word of each of [`IDIOMS`].
+fn idiom_lines(c: &str) -> [usize; IDIOMS.len()] {
+    let mut lines = [0; IDIOMS.len()];
+    for line in c.lines() {
+        for (count, (_, marks)) in lines.iter_mut().zip(IDIOMS) {
+            *count += usize::from(words(line).any(|word| marks.contains(&word)));
+        }
+    }
+    lines
+}
+
 /// Whether a line of C only declares a variable, as `  char extraout_PSW;` does, and is no
 /// statement of two words such as `return in_CY;`.
 fn declares(line: &str) -> bool {
@@ -45,10 +69,13 @@ fn words(c: &str) -> impl Iterator<Item = &str> {
 
 /// Prints, for the run in `out_dir`, how many functions came back as C, how many of those
 /// carry each of [`MARKS`], and how long a function took. With `list`, also the functions
-/// that carry the mark of that name.
+/// that carry the mark of that name. Then how many lines of C there are, and how many of them, in
+/// how many functions, belong to each of [`IDIOMS`].
 pub fn report(out_dir: &Path, list: Option<&str>) -> Result<()> {
     let (mut functions, mut with_c) = (0, 0);
     let mut marked = [0usize; MARKS.len()];
+    let mut idioms = [(0, 0); IDIOMS.len()];
+    let mut lines = 0;
     let mut times = Vec::new();
     let mut paths: Vec<_> = std::fs::read_dir(out_dir)?.filter_map(|entry| Some(entry.ok()?.path())).filter(|path| path.extension().is_some_and(|e| e == "c")).collect();
     paths.sort();
@@ -60,6 +87,11 @@ pub fn report(out_dir: &Path, list: Option<&str>) -> Result<()> {
         // `run::finish` puts `// <address>` before each function.
         let text = std::fs::read_to_string(&path)?;
         for function in text.split("\n// 0x").filter(|function| !function.trim().is_empty()) {
+            lines += function.trim().lines().count();
+            for ((lines, functions), found) in idioms.iter_mut().zip(idiom_lines(function)) {
+                *lines += found;
+                *functions += usize::from(found > 0);
+            }
             for (count, (name, found)) in marked.iter_mut().zip(MARKS) {
                 if found(function) {
                     *count += 1;
@@ -76,6 +108,10 @@ pub fn report(out_dir: &Path, list: Option<&str>) -> Result<()> {
     println!("{:<20}{with_c:>7}", "returning C");
     for (count, (name, _)) in marked.iter().zip(MARKS) {
         println!("{name:<20}{count:>7}{:>7.1}%", 100.0 * *count as f64 / with_c.max(1) as f64);
+    }
+    println!("{:<20}{lines:>9}", "lines of C");
+    for ((lines, functions), (name, _)) in idioms.iter().zip(IDIOMS) {
+        println!("  {name:<18}{lines:>9} in {functions} functions");
     }
     println!("{:<20}{:>10.3}", "mean ms", times.iter().sum::<f64>() / times.len().max(1) as f64);
     println!("{:<20}{p99:>10.3}", "p99 ms");
@@ -95,6 +131,14 @@ mod tests {
         assert!(found("  if (extraout_CY_00 != '\\0') {\n"));
         assert!(!found("  bool in_CY;\n  if (param_1 < 3) {\n"));
         assert!(found("  bool in_CY;\n  return in_CY;\n"));
+    }
+
+    #[test]
+    fn a_line_counts_for_the_idiom_it_names() {
+        let named = |name: &str| idiom_lines("  uVar1 = daif;\n  daif = uVar1 | 0xc0;\n  ttbr0_el1 = uVar2;\n  daifodil = 1;\n")[IDIOMS.iter().position(|idiom| idiom.0 == name).unwrap()];
+        assert_eq!(named("interrupt mask"), 2);
+        assert_eq!(named("page table switch"), 1);
+        assert_eq!(named("shadow call stack"), 0);
     }
 
     #[test]

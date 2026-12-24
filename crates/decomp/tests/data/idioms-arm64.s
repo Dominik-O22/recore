@@ -1,0 +1,161 @@
+// The sequences an arm64 kernel inlines, as clang lays them out in a GKI 5.15 and a 6.12 kernel,
+// and beside them code that has the same shape and is something else. `idioms-arm64.o` is made
+// from it with `llvm-mc -triple=aarch64-linux-gnu -mattr=+lse -filetype=obj`.
+	.text
+
+	.macro function name
+	.p2align 4
+	.globl \name
+	.type \name, %function
+\name:
+	.endm
+
+	function atomic_add
+	prfm	pstl1strm, [x0]
+1:	ldxr	w8, [x0]
+	add	w8, w8, #5
+	stxr	w9, w8, [x0]
+	cbnz	w9, 1b
+	ret
+	.size atomic_add, . - atomic_add
+
+	function compare_exchange
+	prfm	pstl1strm, [x0]
+1:	ldaxr	x8, [x0]
+	eor	x9, x8, x1
+	cbnz	x9, 2f
+	stlxr	w9, x2, [x0]
+	cbnz	w9, 1b
+2:	mov	x0, x8
+	ret
+	.size compare_exchange, . - compare_exchange
+
+	// atomic_inc_not_zero(&users), which reads the global twice.
+	function add_unless_zero
+	adrp	x9, users
+	add	x9, x9, :lo12:users
+	ldr	w8, [x9]
+	cbz	w8, 2f
+	add	w11, w8, #1
+	prfm	pstl1strm, [x9]
+1:	ldxr	w10, [x9]
+	eor	w12, w10, w8
+	cbnz	w12, 2f
+	stlxr	w12, w11, [x9]
+	cbnz	w12, 1b
+	mov	w0, #1
+	ret
+2:	mov	w0, wzr
+	ret
+	.size add_unless_zero, . - add_unless_zero
+
+	// How often it tried is part of the result.
+	function count_tries
+	mov	w10, wzr
+1:	ldxr	w8, [x0]
+	add	w10, w10, #1
+	stxr	w9, w8, [x0]
+	cbnz	w9, 1b
+	mov	w0, w10
+	ret
+	.size count_tries, . - count_tries
+
+	function store_once
+	ldxr	w8, [x0]
+	add	w8, w8, #5
+	stxr	w9, w8, [x0]
+	cbnz	w9, 1f
+	mov	w0, wzr
+	ret
+1:	mov	w0, #-11
+	ret
+	.size store_once, . - store_once
+
+	// put_user(value in w0, address in x1), of a kernel that switches page tables where
+	// cpu_hwcaps has no bit 24.
+	function store_to_user
+	mrs	x10, SP_EL0
+	adrp	x8, cpu_hwcaps
+	ldr	w8, [x8, :lo12:cpu_hwcaps]
+	tbnz	w8, #24, 2f
+	mrs	x9, DAIF
+	and	w11, w9, #0x80
+	cbnz	w11, 1f
+	msr	DAIFSet, #3
+1:	add	x10, x10, #8
+	ldar	x10, [x10]
+	mov	x12, x10
+	mrs	x11, TTBR1_EL1
+	bfxil	x12, x11, #0, #48
+	msr	TTBR1_EL1, x12
+	isb
+	msr	TTBR0_EL1, x10
+	isb
+	msr	DAIF, x9
+2:	sttr	w0, [x1]
+	mrs	x8, DAIF
+	msr	DAIFSet, #3
+	mrs	x9, TTBR1_EL1
+	and	x9, x9, #0xffffffffffff
+	sub	x10, x9, #1, lsl #12
+	msr	TTBR0_EL1, x10
+	msr	TTBR1_EL1, x9
+	isb
+	msr	DAIF, x8
+	mov	w0, wzr
+	ret
+	.size store_to_user, . - store_to_user
+
+	// One of the two tables only.
+	function switch_mm
+	mrs	x8, DAIF
+	msr	DAIFSet, #3
+	ldr	x9, [x0, #8]
+	msr	TTBR0_EL1, x9
+	isb
+	msr	DAIF, x8
+	ret
+	.size switch_mm, . - switch_mm
+
+	.macro protected name, slot
+	function \name
+	sub	sp, sp, #48
+	str	x30, [x18], #8
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	str	x8, [sp, #24]
+	add	x0, sp, #8
+	bl	fill
+	ldr	w0, [sp, #8]
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	ldr	x9, [sp, #\slot]
+	cmp	x8, x9
+	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	ldr	x30, [x18, #-8]!
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size \name, . - \name
+	.endm
+
+	protected with_canary, 24
+	// What it compares is not what it saved.
+	protected other_slot, 16
+
+	.section .data..read_mostly,"aw",%progbits
+	.globl cpu_hwcaps
+	.type cpu_hwcaps, %object
+	.p2align 3
+cpu_hwcaps:
+	.xword 0
+	.size cpu_hwcaps, 8
+
+	.globl users
+	.type users, %object
+users:
+	.word 0
+	.size users, 4

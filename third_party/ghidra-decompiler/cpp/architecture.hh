@@ -257,6 +257,11 @@ public:
   /// to be its output. It may mark trials of \e active as active, which then make the output,
   /// and says whether it did.
   virtual bool returnsNoValue(Funcdata &data,ParamActive &active) { return false; }
+  /// recore: whether \e op is the load of an atomic operation, whose value another processor may
+  /// have changed. A CALLOTHER from the same instruction stands before it: see Heritage::guardAtomicLoads.
+  virtual bool isAtomicLoad(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is the store of an atomic operation, which PrintC says of its statement.
+  virtual bool isAtomicStore(const PcodeOp *op) const { return false; }
   string getScopeDelimiter(void) const { return print->getScopeDelimiter(); }	///< Get the character string separating scope names
 #ifdef OPACTION_DEBUG
   void setDebugStream(ostream *s) { debugstream = s; }	///< Establish the debug console stream

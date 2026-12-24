@@ -1182,6 +1182,8 @@ void Heritage::guard(const Address &addr,int4 size,bool addIndirects,
     vn->setActiveHeritage();
   }
 
+  guardAtomicLoads(addr,size,read,write);	// recore
+
   // The full syntax tree may form over several stages, so we see a new
   // free for an address that has already been guarded before.
   // Because INDIRECTs for a single CALL or STORE really issue simultaneously, having multiple INDIRECT guards
@@ -1556,6 +1558,32 @@ void Heritage::guardStores(const Address &addr,int4 size,vector<Varnode *> &writ
       indop->getOut()->setActiveHeritage();
       write.push_back(indop->getOut());
     }
+  }
+}
+
+/// \brief recore: Give the location that an atomic operation loads a value of its own there
+///
+/// Another processor may have written the location since the function last did or read it. An
+/// INDIRECT on the CALLOTHER before the load, as a STORE through a pointer gets, keeps the
+/// earlier value from standing in for the loaded one, and a comparison of the two from going.
+/// \param addr is the first address of the given range
+/// \param size is the number of bytes in the given range
+/// \param read is the list of free Varnodes in the range
+/// \param write is the list of written Varnodes in the range (may be updated)
+void Heritage::guardAtomicLoads(const Address &addr,int4 size,const vector<Varnode *> &read,vector<Varnode *> &write)
+
+{
+  for(int4 i=0;i<read.size();++i) {
+    PcodeOp *op = read[i]->loneDescend();
+    if (op == (PcodeOp *)0 || !fd->getArch()->isAtomicLoad(op)) continue;
+    PcodeOp *marker = op->previousOp();
+    while(marker != (PcodeOp *)0 && marker->getAddr() == op->getAddr() && marker->code() != CPUI_CALLOTHER)
+      marker = marker->previousOp();
+    if (marker == (PcodeOp *)0 || marker->code() != CPUI_CALLOTHER || marker->getAddr() != op->getAddr()) continue;
+    PcodeOp *indop = fd->newIndirectOp(marker,addr,size,PcodeOp::indirect_store);
+    indop->getIn(0)->setActiveHeritage();
+    indop->getOut()->setActiveHeritage();
+    write.push_back(indop->getOut());
   }
 }
 

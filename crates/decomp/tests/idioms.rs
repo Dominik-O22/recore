@@ -1,0 +1,81 @@
+//! What the C says of the sequences an arm64 kernel inlines everywhere, and of code that only
+//! looks like one. The functions are in `data/idioms-arm64.s`.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use recore::program::Program;
+use recore_decomp::isolate::{Options, Worker};
+
+/// The lines of the C of `function`, without the blank ones.
+fn decompiled(function: &str) -> Vec<String> {
+    let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/idioms-arm64.o");
+    let program = Program::load(&binary).unwrap();
+    let addr = program.analysis.functions.iter().find(|found| found.name.as_deref() == Some(function)).unwrap().addr;
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_recore-decompile"));
+        command.arg("worker");
+        command
+    };
+    let (record, c_text) = Worker::new(command, &binary, &Options::default()).decompile(addr, Duration::from_secs(60));
+    let c_text = c_text.unwrap_or_else(|| panic!("{:?}", record.message));
+    println!("{c_text}");
+    c_text.lines().map(str::trim).filter(|line| !line.is_empty()).map(String::from).collect()
+}
+
+fn says(c: &[String], text: &str) -> bool {
+    c.iter().any(|line| line.contains(text))
+}
+
+#[test]
+fn an_atomic_operation_is_one_statement_that_says_it_is_atomic() {
+    assert_eq!(decompiled("atomic_add")[2..], ["*param_1 = *param_1 + 5; /* atomic */", "return;", "}"]);
+}
+
+#[test]
+fn an_atomic_exchange_keeps_its_comparison() {
+    let c = decompiled("compare_exchange");
+    assert!(says(&c, "== param_2) {") && says(&c, "*param_1 = param_3; /* atomic */"), "{c:#?}");
+}
+
+#[test]
+fn a_global_that_an_atomic_operation_loads_is_read_again() {
+    // Another processor may have changed it since the first read, which is what it compares.
+    let c = decompiled("add_unless_zero");
+    assert_eq!(c.iter().filter(|line| line.starts_with("if (")).count(), 2, "{c:#?}");
+}
+
+#[test]
+fn a_loop_whose_tries_count_or_a_store_tried_once_keeps_its_text() {
+    for function in ["count_tries", "store_once"] {
+        assert!(says(&decompiled(function), "ExclusiveMonitorsStatus()"), "{function}");
+    }
+}
+
+#[test]
+fn a_store_to_user_memory_stands_between_two_named_switches() {
+    let c = decompiled("store_to_user");
+    let at = c.iter().position(|line| line == "uaccess_ttbr0_enable();").unwrap();
+    assert_eq!(c[at..], ["uaccess_ttbr0_enable();", "*param_2 = param_1;", "uaccess_ttbr0_disable();", "return 0;", "}"]);
+    assert!(!says(&c, "daif") && !says(&c, "ttbr1_el1") && !says(&c, "cpu_hwcaps"), "{c:#?}");
+}
+
+#[test]
+fn a_switch_of_one_page_table_keeps_its_text() {
+    let c = decompiled("switch_mm");
+    assert!(says(&c, "ttbr0_el1 =") && says(&c, "daif ="), "{c:#?}");
+}
+
+#[test]
+fn a_stack_protector_and_a_shadow_call_stack_leave_nothing_but_the_program() {
+    let c = decompiled("with_canary");
+    // The buffer ends where the canary was, after four words, and the call takes nothing else.
+    assert_eq!(c[2..], ["undefined4 auStack_28 [4];", "fill(auStack_28);", "return auStack_28[0];", "}"]);
+}
+
+#[test]
+fn a_check_of_something_else_keeps_its_text() {
+    let c = decompiled("other_slot");
+    assert!(says(&c, "if (") && says(&c, "__stack_chk_fail();"), "{c:#?}");
+}
