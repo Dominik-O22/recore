@@ -1,10 +1,10 @@
 //! Names from the symbol table an ELF file keeps when it is not stripped, `.symtab`, and the sizes
 //! that it and `.dynsym` give variables.
 //!
-//! These names only label addresses: a symbol makes no function start and gives none its size, so
-//! a file that lies in them has wrong names and the same functions as without them. A name that
-//! `.dynsym` gives an address stays, so an exported function is called the same whether the file
-//! is stripped or not.
+//! The names only label addresses. A function that the table gives a size starts where the code
+//! bears that out, and takes no size from it, so a file that lies has wrong names and, wherever
+//! the code shows better, the same functions. A name that `.dynsym` gives an address stays, so an
+//! exported function is called the same whether the file is stripped or not.
 
 use std::ops::Range;
 
@@ -24,7 +24,8 @@ const LONGEST: usize = 4096;
 /// (`write` before `__write`), and then the first in the table.
 type Rank = (bool, bool, bool, usize, usize);
 
-/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`.
+/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`, and
+/// takes what it says are functions.
 pub(crate) fn name(file: &object::File, image: &mut Image) {
     let _phase = phase::scope("load/symtab");
     // Of the sections that are loaded. Any other holds no address, whatever its symbols say.
@@ -51,6 +52,9 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         // The low bit of a function's address says that it is Thumb code.
         if image.machine == Machine::Arm && image.is_code(addr & !1) {
             addr &= !1;
+        }
+        if symbol.kind() == SymbolKind::Text && symbol.size() > 0 {
+            image.claimed_functions.push((addr, addr.saturating_add(symbol.size())));
         }
         if image.symbol_names.contains_key(&addr) {
             continue;

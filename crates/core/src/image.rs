@@ -163,6 +163,9 @@ pub struct Image {
     /// a raw image, what its layout says the trampoline tables and stubs are. In an IL2CPP
     /// build, also its methods and usage slots, as its metadata names them.
     pub symbol_names: FxHashMap<u64, String>,
+    /// `[start, end)` of every function that `.symtab` gives a size, in its order. Unlike those of
+    /// `.dynsym` they need not be true (see [`crate::symtab`]).
+    pub claimed_functions: Vec<(u64, u64)>,
     /// `[start, end)` of every function the image describes: a frame description entry in
     /// `.eh_frame`, a PE `RUNTIME_FUNCTION`, a Mach-O function start up to the next one, or an
     /// entry of ARM's `.ARM.exidx` up to the next one.
@@ -234,6 +237,7 @@ impl Image {
             import_slots: FxHashMap::default(),
             exports: Vec::new(),
             symbol_names: FxHashMap::default(),
+            claimed_functions: Vec::new(),
             frames: Vec::new(),
             relative_targets: Vec::new(),
             relocations_stripped: false,
@@ -373,6 +377,7 @@ impl Image {
             format: if is_pe { Format::Pe } else { Format::Elf },
             base: if is_pe { file.relative_address_base() } else { 0 },
             symbol_names,
+            claimed_functions: Vec::new(),
             machine,
             branch_targets_marked,
             name,

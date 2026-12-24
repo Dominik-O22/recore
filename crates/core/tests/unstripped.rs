@@ -1,9 +1,10 @@
 //! A program that keeps its symbol table, `fixtures/named.c`: its functions and data have the
-//! names `nm` prints, and the functions found are the ones found without them.
+//! names `nm` prints, and those that nothing calls are found by their symbols.
 
 use std::path::Path;
 
 use recore::Image;
+use recore::image::{Format, Machine, Section};
 use recore::program::Program;
 
 fn load() -> Image {
@@ -16,7 +17,7 @@ fn an_unstripped_program_has_the_names_of_its_symbol_table() {
     assert_eq!(image.symbol_names[&0x403038], "counter");
     let analysis = recore::analyze(&image);
     let named: Vec<(u64, &str)> = analysis.functions.iter().map(|function| (function.addr, function.name.as_deref().unwrap_or_default())).collect();
-    assert_eq!(named, [(0x401000, "helper"), (0x401015, "visible"), (0x40101b, "_start"), (0x401048, "helper"), (0x401058, "second")]);
+    assert_eq!(named, [(0x401000, "helper"), (0x401015, "visible"), (0x40101b, "_start"), (0x401048, "helper"), (0x401058, "second"), (0x401077, "tally_reads"), (0x401087, "tally_writes")]);
 
     let program = Program::new(image, analysis);
     assert_eq!(program.function_named("second").unwrap(), 0x401058);
@@ -24,14 +25,50 @@ fn an_unstripped_program_has_the_names_of_its_symbol_table() {
     assert!(error.starts_with("`helper` names 2 functions: 0x401000(helper) 0x401048(helper);"), "{error}");
 }
 
-/// A symbol inside a function, or at data, starts none.
+type Starts = Vec<(u64, Vec<(u64, u64)>)>;
+
+fn starts(image: &Image) -> Starts {
+    recore::analyze(image).functions.iter().map(|function| (function.addr, function.ranges.clone())).collect()
+}
+
+/// A symbol without a size starts nothing, and one that lies about where a function starts, put
+/// at every byte inside each function in turn, splits none.
 #[test]
-fn names_start_no_function() {
-    let starts = |image: &Image| recore::analyze(image).functions.iter().map(|function| (function.addr, function.ranges.clone())).collect::<Vec<_>>();
+fn a_symbol_table_that_lies_splits_no_function() {
     let mut image = load();
-    let named = starts(&image);
+    let honest = starts(&image);
     image.symbol_names.insert(0x401003, "inside".into());
-    assert_eq!(starts(&image), named);
-    image.symbol_names.clear();
-    assert_eq!(starts(&image), named);
+    assert_eq!(starts(&image), honest);
+    let claims = image.claimed_functions.clone();
+    for (start, end) in honest.iter().flat_map(|(_, ranges)| ranges) {
+        for lie in start + 1..*end {
+            image.claimed_functions = [&claims[..], &[(lie, *end)]].concat();
+            assert_eq!(starts(&image), honest, "{lie:#x}");
+        }
+    }
+}
+
+/// The functions found in `code`, whose first byte is the entry, with `claim` in the symbol table.
+fn found(code: &[u8], claim: (u64, u64)) -> Vec<u64> {
+    const BASE: u64 = 0x401000;
+    let text = Section { name: ".text".into(), addr: BASE, data: code.to_vec(), file_offset: None, executable: true, writable: false };
+    let mut image = Image::bare("claims".into(), Format::Elf, Machine::X86_64, BASE, vec![text]);
+    image.claimed_functions = vec![(BASE + claim.0, BASE + claim.1)];
+    recore::analyze(&image).functions.iter().map(|function| function.addr - BASE).collect()
+}
+
+#[test]
+fn what_leads_to_the_code_tells_a_function_from_a_block() {
+    // Nothing leads to the code after the return.
+    let apart = [0x31, 0xc0, 0xc3, 0xb8, 1, 0, 0, 0, 0xc3];
+    assert_eq!(found(&apart, (3, 9)), [0, 3]);
+    // test edi, edi; je 7; xor eax, eax; ret; mov eax, 1; ret
+    let block = [0x85, 0xff, 0x74, 3, 0x31, 0xc0, 0xc3, 0xb8, 1, 0, 0, 0, 0xc3];
+    assert_eq!(found(&block, (7, 13)), [0]);
+    // xor eax, eax; jmp 8, past padding: a tail call. No compiler jumps to its own next block.
+    let tail_call = [0x31, 0xc0, 0xeb, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xb8, 1, 0, 0, 0, 0xc3];
+    assert_eq!(found(&tail_call, (8, 14)), [0, 8]);
+    // Go marks where its code ends with a function symbol at padding.
+    let mark = [0x31, 0xc0, 0xc3, 0xcc, 0xcc, 0xcc];
+    assert_eq!(found(&mark, (4, 5)), [0]);
 }

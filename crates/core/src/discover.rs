@@ -268,7 +268,8 @@ impl<A: Arch> Pending<A> {
 /// that weighs entry points against the code around them reads it from [`Explorer::evidence`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Evidence {
-    /// How the code is laid out: unreached code after padding, or where a jump lands.
+    /// How the code is laid out: unreached code after padding, or where a jump lands. Or a symbol
+    /// table, which may lie.
     Layout,
     /// An address the code takes, or a word in data, where either may just be a number: see
     /// [`Arch::TAKEN_IS_WEAK`].
@@ -628,9 +629,10 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     // A function that is nothing but a jump forwards to another function.
                     // Not to padding: a jump the linker puts in to step over an area it keeps
                     // for patches lands on the filler after it. Nor inside a sized symbol,
-                    // where it goes on in that function.
+                    // where it goes on in that function. A symbol alone does not show that this
+                    // is a function and not a block of one.
                     Flow::Jump(target)
-                        if decoded.addr == start && self.starts.contains_key(&start) && !self.is_padding_at(target) && !self.in_symbol(target) =>
+                        if decoded.addr == start && self.starts.get(&start).is_some_and(|&origin| origin != Origin::Symbol) && !self.is_padding_at(target) && !self.in_symbol(target) =>
                     {
                         self.add_start(target, Origin::Thunk, None);
                         true
@@ -692,7 +694,8 @@ impl<'a, A: Arch> Explorer<'a, A> {
     /// How strongly `origin` says that a function starts at `addr`.
     fn evidence(&self, addr: u64, origin: Origin) -> Evidence {
         match origin {
-            Origin::TailCall | Origin::GapAligned | Origin::GapEndbr => Evidence::Layout,
+            Origin::Symbol if self.is_referenced(addr) => Evidence::Pointer,
+            Origin::TailCall | Origin::GapAligned | Origin::GapEndbr | Origin::Symbol => Evidence::Layout,
             Origin::AddressTaken | Origin::DataPointer if self.taken_is_weak() => Evidence::MaybeNumber,
             // Where the format puts labels among the code, any pointer may be one. Elsewhere
             // only one off the alignment functions have.
@@ -1008,6 +1011,53 @@ impl<'a, A: Arch> Explorer<'a, A> {
             }
         }
         self.starts.len() != before
+    }
+
+    /// Starts the functions the symbol table claims that nothing led to, where they hold code and
+    /// no code found before runs on into them. Not those inside another. In order of address, so that
+    /// a function is decoded before what lies inside it is asked about.
+    fn seed_claimed(&mut self, decoders: &mut Decoders<'a, A>) {
+        let mut claimed = self.image.claimed_functions.clone();
+        // The largest of those at one address comes first.
+        claimed.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+        let mut reached = 0;
+        for (start, end) in claimed {
+            if start < reached {
+                continue;
+            }
+            reached = end;
+            let Some(index) = self.region_index(start).filter(|_| !self.starts.contains_key(&start)) else { continue };
+            let section = self.regions[index].section;
+            let bytes = &section.data[(start - section.addr) as usize..(end.min(section.end()) - section.addr) as usize];
+            let holds_code = A::decode(self.image, bytes, start).map_while(|decoded| decoded.insn).any(|insn| !A::is_padding(&insn));
+            if holds_code && !self.falls_into(start) {
+                self.add_start(start, Origin::Symbol, None);
+                self.drain(decoders);
+            }
+        }
+    }
+
+    /// Removes the entry points that only a symbol speaks for where the function before turns out to
+    /// go on there: its code runs on into the address or jumps to it. Not where the jump only steps
+    /// over padding. No compiler jumps from one block to the next, so that is a tail call. Returns
+    /// whether it removed any, which may show another to be such a block.
+    fn demote_claimed_blocks(&mut self) -> bool {
+        let claims: Vec<u64> = self.starts.iter().filter(|&(&addr, &origin)| origin == Origin::Symbol && !self.is_referenced(addr)).map(|(&addr, _)| addr).collect();
+        if claims.is_empty() {
+            return false;
+        }
+        let is_claim = AddrSet::new(claims.iter().copied());
+        let mut blocks: BTreeSet<u64> = claims.into_iter().filter(|&addr| self.falls_into(addr)).collect();
+        let into = self.jumps.iter().filter(|&&(from, to)| from < to && is_claim.contains(to) && self.starts.range(from + 1..to).next().is_none());
+        blocks.extend(into.filter(|&&(from, to)| !self.only_padding_between(from, to)).map(|&(_, to)| to));
+        self.starts.retain(|addr, _| !blocks.contains(addr));
+        !blocks.is_empty()
+    }
+
+    /// Whether only padding lies between the instruction at `from` and `to`.
+    fn only_padding_between(&self, from: u64, to: u64) -> bool {
+        let Some(bytes) = self.image.bytes_from(from).and_then(|bytes| bytes.get(..(to - from) as usize)) else { return false };
+        A::decode(self.image, bytes, from).skip(1).all(|decoded| decoded.insn.is_none_or(|insn| A::is_padding(&insn)))
     }
 
     /// Whether the instruction before `addr` was decoded and runs on into it.
@@ -1923,11 +1973,18 @@ fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a
         }
     }
 
+    // Last, so that all that is found without the symbol table is there to hold it against.
+    {
+        let _phase = phase::scope("discover/claimed");
+        explorer.seed_claimed(&mut decoders);
+    }
+
     // The entry points of a pass that only learns lengths are not read.
     if !explorer.recording {
         return explorer;
     }
     let _phase = phase::scope("discover/demote");
+    while explorer.demote_claimed_blocks() {}
     explorer.demote_table_addresses();
     explorer.demote_case_targets();
     while explorer.demote_crossed_starts() {}
