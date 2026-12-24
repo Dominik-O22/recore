@@ -941,6 +941,20 @@ impl<'a, A: Arch> Explorer<'a, A> {
         true
     }
 
+    /// Whether `insn`, at `offset` of region `index`, is a jump right after a function that is
+    /// nothing but a jump: the next entry of a jump table of Clang's CFI, `b f; b g`, where a
+    /// pointer to a function points at its entry. An entry nothing in the file points at still
+    /// says that a function starts where it jumps.
+    fn continues_jump_table(&self, index: usize, offset: usize, insn: &A::Insn) -> bool {
+        let region = &self.regions[index];
+        let jumps = |insn: &A::Insn| matches!(A::flow(insn, &A::State::default(), self.image), Some(Flow::Jump(_)));
+        jumps(insn)
+            && region.insn_ending_at(offset).is_some_and(|before| {
+                let addr = region.section.addr + before as u64;
+                self.starts.contains_key(&addr) && A::decode(self.image, &region.section.data[before..offset], addr).next().and_then(|decoded| decoded.insn).is_some_and(|insn| jumps(&insn))
+            })
+    }
+
     /// Whether execution cannot fall into `addr`: it sits right after a terminator, a jump
     /// table or a literal pool, or after one of those followed only by padding.
     fn starts_after_break(&self, addr: u64) -> bool {
@@ -1650,7 +1664,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     // An entry marker right after other code may open a landing pad at the end of a
                     // function.
                     let landing_pad = marked && !skipped_padding && next.as_ref().is_some_and(A::opens_landing_pad);
-                    let mut is_start = aligned && (skipped_padding || marked || self.hash_before(index, addr)) && !landing_pad && !self.inside_frame(addr);
+                    let mut is_start = aligned && (skipped_padding || marked || self.hash_before(index, addr) || self.continues_jump_table(index, at, &insn)) && !landing_pad && !self.inside_frame(addr);
                     if self.image.data_in_code {
                         // Where data sits among the code, unreached bytes are only trusted to be
                         // instructions when they look like a function: aligned behind padding, or
