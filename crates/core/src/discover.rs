@@ -19,8 +19,8 @@ struct Region<'a> {
     /// Per byte, the length of the decoded instruction that begins there, or zero.
     insn_len: Vec<u8>,
     /// Per byte, what is known about the address: [`FOLLOWS_BREAK`], [`ASKED_AS_START`],
-    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`] and [`IN_SYMBOL`]. One array, so that
-    /// looking up a call's target touches one place in memory.
+    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`], [`IN_SYMBOL`] and [`PATCHED`]. One array, so
+    /// that looking up a call's target touches one place in memory.
     flags: Vec<u8>,
     /// Per page, the time `insn_len` or a [`FOLLOWS_BREAK`] flag last changed in it, on the
     /// explorer's clock.
@@ -48,6 +48,8 @@ const MARKED_DATA: u8 = 16;
 /// The address lies strictly inside a function an ELF symbol gives a size, where only what the
 /// file says starts another: a symbol or an unwind frame, or a call from outside the symbol.
 const IN_SYMBOL: u8 = 32;
+/// The kernel overwrites the byte with other code, so a `nop` there is code and not padding.
+const PATCHED: u8 = 64;
 
 /// The gap scan works through a section in pages of this many bytes.
 const PAGE: usize = 4096;
@@ -546,7 +548,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     self.regions[index].flags[offset] |= FOLLOWS_BREAK;
                     break;
                 }
-                let Some(insn) = decoded.insn.filter(|insn| !(after_call && A::ends_code(insn))) else {
+                let Some(insn) = decoded.insn.filter(|insn| !(after_call && A::ends_code(insn) && self.regions[index].flags[offset] & PATCHED == 0)) else {
                     self.regions[index].insn_len[offset] = 0;
                     break;
                 };
@@ -600,6 +602,11 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     }
                     A::step(&mut state, insn);
                     continue;
+                };
+                // As [`crate::arch::flow_at`] says.
+                let flow = match flow {
+                    Flow::Jump(target) if self.regions[index].flags[offset] & PATCHED != 0 => Flow::Branch(target),
+                    flow => flow,
                 };
                 // A call or jump through a variable reads it, as an instruction that loads it
                 // does. An import's slot is reported with the call instead.
@@ -1591,7 +1598,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                             !A::LITERAL_POOLS && self.regions[index].flags.get((scanned_to - section.addr) as usize).is_some_and(|flags| flags & (IN_TABLE | MARKED_DATA) == IN_TABLE)
                         };
                         let opens_after_hash = || padding_opens_after_hash && self.hash_before(index, decoded.addr);
-                        if (A::is_padding(insn) && !opens_after_hash()) || before_table() {
+                        if (A::is_padding(insn) && self.regions[index].flags[at] & PATCHED == 0 && !opens_after_hash()) || before_table() {
                             skipped_padding = true;
                             continue;
                         }
@@ -1796,15 +1803,18 @@ impl Pointers {
 }
 
 /// The flags of `section` before anything is decoded: on what the file marks as data, in
-/// `marked`, sorted, and on the inside of each sized symbol of `symbols`. Ranges that overlap, as
-/// those of sections a damaged file lays over each other, are each cut to the section.
-fn initial_flags(marked: &[(u64, u64)], symbols: &[(u64, u64)], section: &Section) -> Vec<u8> {
+/// `marked`, on what the kernel overwrites, in `patched`, and on the inside of each sized symbol of
+/// `symbols`, each sorted. Ranges that overlap, as those of sections a damaged file lays over each
+/// other, are each cut to the section.
+fn initial_flags(marked: &[(u64, u64)], patched: &[(u64, u64)], symbols: &[(u64, u64)], section: &Section) -> Vec<u8> {
     let mut flags = vec![0; section.data.len()];
-    let first = marked.partition_point(|&(_, end)| end <= section.addr);
-    for &(start, end) in marked[first..].iter().take_while(|&&(start, _)| start < section.end()) {
-        let (from, to) = (start.max(section.addr), end.min(section.end()));
-        if from < to {
-            flags[(from - section.addr) as usize..(to - section.addr) as usize].fill(IN_TABLE | MARKED_DATA);
+    for (ranges, flag) in [(marked, IN_TABLE | MARKED_DATA), (patched, PATCHED)] {
+        let first = ranges.partition_point(|&(_, end)| end <= section.addr);
+        for &(start, end) in ranges[first..].iter().take_while(|&&(start, _)| start < section.end()) {
+            let (from, to) = (start.max(section.addr), end.min(section.end()));
+            if from < to {
+                flags[(from - section.addr) as usize..(to - section.addr) as usize].iter_mut().for_each(|flags| *flags |= flag);
+            }
         }
     }
     // Each lies in the section it starts in.
@@ -1833,7 +1843,7 @@ fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a
         .map(|section| Region {
             section,
             insn_len: vec![0; section.data.len()],
-            flags: initial_flags(&marked, symbols, section),
+            flags: initial_flags(&marked, &image.patched_code, symbols, section),
             changed: vec![0; section.data.len() / PAGE + 1],
             scans: vec![None; section.data.len() / PAGE + 1],
             covered: vec![0; section.data.len() / 64 + 2],
@@ -1958,7 +1968,7 @@ mod tests {
         let section = Section { name: ".text".into(), addr: 0x1300, data: vec![0; 0x100], file_offset: None, executable: true, writable: false };
         // The second range reaches into the section. The third starts inside the second and ends
         // below the section, which ranges of one well-formed file never do.
-        let flags = initial_flags(&[(0x1000, 0x1004), (0x1110, 0x1380), (0x1200, 0x1204)], &[], &section);
+        let flags = initial_flags(&[(0x1000, 0x1004), (0x1110, 0x1380), (0x1200, 0x1204)], &[], &[], &section);
         let marked: Vec<usize> = (0..flags.len()).filter(|&at| flags[at] & MARKED_DATA != 0).collect();
         assert_eq!(marked, (0..0x80).collect::<Vec<_>>());
     }

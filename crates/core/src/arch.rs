@@ -23,6 +23,15 @@ pub enum Flow {
     Halt,
 }
 
+/// [`Arch::flow`] of the instruction at `addr`, where a jump that a kernel's alternative overwrites,
+/// as with a `nop` on a CPU that has some feature, may go either way.
+pub fn flow_at<A: Arch>(addr: u64, insn: &A::Insn, state: &A::State, image: &Image) -> Option<Flow> {
+    match A::flow(insn, state, image) {
+        Some(Flow::Jump(target)) if image.is_patched(addr) => Some(Flow::Branch(target)),
+        flow => flow,
+    }
+}
+
 /// What an instruction does with memory it reaches at an offset from a register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FieldUse {

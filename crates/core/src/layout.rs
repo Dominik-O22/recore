@@ -466,6 +466,7 @@ impl Layout {
             kernel_image: false,
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
+            patched_code: Vec::new(),
             replacement_code: Vec::new(),
             bug_traps: Vec::new(),
             il2cpp: None,
