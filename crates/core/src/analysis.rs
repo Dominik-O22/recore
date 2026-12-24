@@ -683,11 +683,22 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         }
 
         _phase = phase::scope("noreturn");
-        let mut controls: Vec<Control> = Vec::with_capacity(functions.iter().chain(&chunks).map(|f| f.controls.len()).sum());
-        controls.extend(functions.iter().chain(&chunks).flat_map(|f| f.controls.iter().copied()));
-        controls.par_sort_by_key(|c| c.addr);
-        let mut extents: Vec<(u64, u64)> = functions.iter().chain(&chunks).map(|f| (f.start, f.end)).collect();
-        extents.sort_unstable();
+        let mut pieces: Vec<&Function> = functions.iter().chain(&chunks).collect();
+        pieces.sort_by_key(|f| (f.start, f.end));
+        let extents: Vec<(u64, u64)> = pieces.iter().map(|f| (f.start, f.end)).collect();
+        // Each piece's are in order. Few pieces overlap, and only the control transfers of those
+        // that do are sorted: sorting all takes as much room again, at the peak of the analysis.
+        let mut controls: Vec<Control> = Vec::with_capacity(pieces.iter().map(|f| f.controls.len()).sum());
+        let (mut overlapping, mut end) = (0, 0);
+        for piece in pieces {
+            if piece.start >= end {
+                controls[overlapping..].sort_by_key(|c| c.addr);
+                overlapping = controls.len();
+            }
+            end = end.max(piece.end);
+            controls.extend_from_slice(&piece.controls);
+        }
+        controls[overlapping..].sort_by_key(|c| c.addr);
         let program = Program { controls: Sorted::new(controls), starts: &starts, extents: Sorted::new(extents), imports: &imports, tables: &tables, pointer_slots: &pointer_slots, runs_on: A::RUNS_ON, frame_ends: &frame_ends };
 
         // A compiler emits nothing after a call it knows will not return: the call is followed
