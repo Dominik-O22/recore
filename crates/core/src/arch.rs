@@ -29,8 +29,8 @@ pub enum Flow {
 /// through a register.
 pub fn flow_at<A: Arch>(addr: u64, insn: &A::Insn, state: &A::State, image: &Image) -> Option<Flow> {
     let flow = A::flow(insn, state, image);
-    let may_be_label = matches!(flow, Some(Flow::Jump(_))) || flow.is_none() && A::is_padding(insn);
-    if may_be_label && let Some(target) = image.jump_label(addr) {
+    let may_be_label = || matches!(flow, Some(Flow::Jump(_))) || flow.is_none() && A::is_padding(insn);
+    if !image.jump_labels.is_empty() && may_be_label() && let Some(target) = image.jump_label(addr) {
         return Some(Flow::Branch(target));
     }
     match flow {

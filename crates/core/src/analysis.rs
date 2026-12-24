@@ -612,10 +612,11 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         // not a cold block of one of them, and so is one that opens like a function. Not inside a
         // sized symbol. Only jumps to the top of a chunk matter, and most images have no chunks.
         let mut jumped_to: FxHashMap<u64, FxHashSet<u64>> = chunks.iter().map(|chunk| (chunk.start, FxHashSet::default())).collect();
-        if !chunks.is_empty() {
+        if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
             for function in &functions {
                 for control in &function.controls {
                     if let Flow::Jump(target) | Flow::Branch(target) = control.flow
+                        && (first.start..=last.start).contains(&target)
                         && let Some(sources) = jumped_to.get_mut(&target)
                     {
                         sources.insert(function.start);
@@ -835,8 +836,22 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         FxHashMap::default()
     } else {
         let program = Program { controls, starts: &starts, extents, imports: &imports, tables: &tables, pointer_slots: &pointer_slots, runs_on: A::RUNS_ON, frame_ends: &frame_ends };
+        let in_chunk = |target: u64| {
+            let index = chunk_ranges.partition_point(|&(start, _)| start <= target);
+            index > 0 && target < chunk_ranges[index - 1].1
+        };
+        // Where an extent reaches as far as the next entry, only a jump leads into a chunk.
+        let reaches_chunk = |f: &&Function| {
+            image.data_in_code
+                || f.controls.iter().any(|control| match control.flow {
+                    Flow::Jump(target) | Flow::Branch(target) => (target < f.start || target >= f.end) && in_chunk(target),
+                    Flow::JumpIndirect(_) => tables.get(&control.addr).is_some_and(|targets| targets.iter().any(|&target| in_chunk(target))),
+                    _ => false,
+                })
+        };
         functions
             .par_iter()
+            .filter(reaches_chunk)
             .filter_map(|f| {
                 let mut outside: Vec<(u64, u64)> = Vec::new();
                 walk(f, &noreturn, &program, |start, end| {
