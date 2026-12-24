@@ -15,6 +15,7 @@ use crate::noreturn::is_noreturn_import;
 use crate::phase;
 use crate::report::{AnalyzedFunction, Analysis, CallSite, CallTarget, DataRef, Import, Origin, StringLiteral};
 use crate::signature::Signatures;
+use crate::sorted::{Addressed, Sorted};
 use crate::strings::string_at;
 use crate::x86::X86;
 
@@ -23,6 +24,12 @@ struct Control {
     addr: u64,
     next: u64,
     flow: Flow,
+}
+
+impl Addressed for Control {
+    fn addr(&self) -> u64 {
+        self.addr
+    }
 }
 
 /// What follows a call instruction.
@@ -176,12 +183,12 @@ struct Open<'a> {
 /// The whole program's control-flow instructions and function entries, for following a
 /// function's paths wherever they lead.
 struct Program<'a> {
-    /// Every function's control-flow instructions, sorted by address.
-    controls: Vec<Control>,
-    /// Function entry addresses, sorted.
-    starts: &'a [u64],
+    /// Every function's control-flow instructions.
+    controls: Sorted<Control>,
+    /// Function entry addresses.
+    starts: &'a Sorted<u64>,
     /// Each function's `[start, end)`, in the same order as `starts`.
-    extents: Vec<(u64, u64)>,
+    extents: Sorted<(u64, u64)>,
     imports: &'a Imports<'a>,
     tables: &'a FxHashMap<u64, &'a [u64]>,
     /// Slot address to target for pointers the loader relocates. A call through such a slot
@@ -195,26 +202,24 @@ struct Program<'a> {
 
 impl Program<'_> {
     fn is_start(&self, addr: u64) -> bool {
-        self.starts.binary_search(&addr).is_ok()
+        self.starts.at(addr).is_some()
     }
 
     /// Whether `addr` lies inside some function's extent.
     fn is_covered(&self, addr: u64) -> bool {
-        let index = self.extents.partition_point(|&(start, _)| start <= addr);
-        index > 0 && addr < self.extents[index - 1].1
+        self.extents.last_upto(addr).is_some_and(|&(_, end)| addr < end)
     }
 
     /// The first function entry after `addr`.
     fn next_start(&self, addr: u64) -> u64 {
-        self.starts.get(self.starts.partition_point(|&start| start <= addr)).copied().unwrap_or(u64::MAX)
+        self.starts.get(self.starts.first_after(addr)).copied().unwrap_or(u64::MAX)
     }
 
     /// Whether the function at `entry` has a return in its extent. One that its compiler knew
     /// never returns has none.
     fn has_return(&self, entry: u64) -> bool {
-        let Ok(index) = self.extents.binary_search_by_key(&entry, |&(start, _)| start) else { return false };
-        let end = self.extents[index].1;
-        self.controls[self.controls.partition_point(|c| c.addr < entry)..].iter().take_while(|c| c.addr < end).any(|c| c.flow == Flow::Return)
+        let Some(&(_, end)) = self.extents.last_upto(entry).filter(|&&(start, _)| start == entry) else { return false };
+        self.controls[self.controls.first_from(entry)..].iter().take_while(|c| c.addr < end).any(|c| c.flow == Flow::Return)
     }
 }
 
@@ -229,18 +234,7 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut r
     let controls = &program.controls;
     let imports = program.imports;
     let in_extent = |addr: u64| addr >= function.start && addr < function.end;
-    // Nearly every path stays inside the extent, so what a path asks at each step is answered
-    // from the function's own few controls where it can be: a search of the whole program's
-    // misses the cache at every probe.
-    let own = controls.partition_point(|c| c.addr < function.start)..controls.partition_point(|c| c.addr < function.end);
-    let first_control_from = |addr: u64| match in_extent(addr) {
-        true => own.start + controls[own.clone()].partition_point(|c| c.addr < addr),
-        false => controls.partition_point(|c| c.addr < addr),
-    };
-    // The entry after the function's own is also the next one after any address in the extent
-    // that it lies beyond.
-    let following = program.next_start(function.start);
-    let next_start = |addr: u64| if in_extent(addr) && following > addr { following } else { program.next_start(addr) };
+    let own = controls.first_from(function.start)..controls.first_from(function.end);
     let mut seen = vec![false; own.len()];
     let mut seen_outside: FxHashSet<usize> = FxHashSet::default();
     let mut first_visit = |index: usize| match own.contains(&index) {
@@ -265,8 +259,8 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut r
     while let Some(addr) = pending.pop() {
         // Everything up to the next control instruction falls through, unless another
         // function's entry comes first.
-        let mut index = first_control_from(addr);
-        let boundary = next_start(addr);
+        let mut index = controls.first_from(addr);
+        let boundary = program.next_start(addr);
         let mut run_start = addr;
         // The last control passed.
         let mut before: Option<Flow> = None;
@@ -563,7 +557,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
     let mut decoded: FxHashMap<(u64, u64), Function> = FxHashMap::default();
     let (starts, functions, chunks, noreturn, controls, extents) = loop {
         _phase = phase::scope("decode functions");
-        let starts: Vec<u64> = discovery.starts.keys().copied().collect();
+        let starts = Sorted::new(discovery.starts.keys().copied().collect());
         // A frame gives a function's end; otherwise the next entry point bounds it.
         let spans: Vec<(u64, u64)> = starts
             .iter()
@@ -648,7 +642,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         controls.par_sort_unstable_by_key(|c| c.addr);
         let mut extents: Vec<(u64, u64)> = functions.iter().chain(&chunks).map(|f| (f.start, f.end)).collect();
         extents.sort_unstable();
-        let program = Program { controls, starts: &starts, extents, imports: &imports, tables: &tables, pointer_slots: &pointer_slots, runs_on: A::RUNS_ON, frame_ends: &frame_ends };
+        let program = Program { controls: Sorted::new(controls), starts: &starts, extents: Sorted::new(extents), imports: &imports, tables: &tables, pointer_slots: &pointer_slots, runs_on: A::RUNS_ON, frame_ends: &frame_ends };
 
         // A compiler emits nothing after a call it knows will not return: the call is followed
         // by a trap, or ends the function. Padding after a call proves nothing, since an
@@ -738,7 +732,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         // round only the functions that can pass a call or jump to one that has just joined, or
         // run on into it, are walked again: those with one in their extent, and those that
         // leave their extent, which may pass any.
-        let mut noreturn: FxHashSet<u64> = terminal_callees.into_iter().filter(|target| starts.binary_search(target).is_ok()).collect();
+        let mut noreturn: FxHashSet<u64> = terminal_callees.into_iter().filter(|&target| starts.at(target).is_some()).collect();
         // What only the call sites needed, which would otherwise last the round.
         drop((sites, contested, jumped_to, goes_on));
         let mut open: Vec<Open> = functions
@@ -844,7 +838,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
     };
 
     _phase = phase::scope("fragments");
-    let is_start = |addr: u64| starts.binary_search(&addr).is_ok();
+    let is_start = |addr: u64| starts.at(addr).is_some();
     let leaves = |function: &Function, target: u64| target < function.start || target >= function.end;
 
     // A frame nothing refers to as a function, entered only by jumps from one other function,
