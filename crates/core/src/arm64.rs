@@ -749,7 +749,14 @@ impl Arch for Arm64 {
             let pair = insn.word & 0x3A00_0000 == 0x2800_0000 && (insn.word >> 10 & 31) == 7;
             vector_to_stack && (single || pair)
         };
-        insns.iter().any(stores_q7)
+        // Code built without vector registers, as a kernel is, saves the general ones alone. One
+        // of the last two by itself can be a parameter that is spilled.
+        let stores_to_stack = |insn: &Insn, register: usize| {
+            let single = insn.word & 0xFFC0_0000 == 0xF900_0000 && insn.rd() == register;
+            let pair = insn.word & 0xFFC0_0000 == 0xA900_0000 && (insn.rd() == register || (insn.word >> 10 & 31) as usize == register);
+            insn.rn() == 31 && (single || pair)
+        };
+        insns.iter().any(stores_q7) || [6, 7].iter().all(|&register| insns.iter().any(|insn| stores_to_stack(insn, register)))
     }
 
     fn field_use(insn: &Insn) -> Option<(u64, FieldUse)> {
