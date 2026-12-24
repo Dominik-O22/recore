@@ -53,7 +53,8 @@ fn analyzes_as_loaded(fixture: &str) {
         })
         .collect();
     assert_eq!(called, BTreeSet::from(["kfree", "kmalloc", "panic", "printk"]));
-    assert!(image.symbol_names.values().any(|name| name == "jiffies"));
+    // Nothing in the module says how large a variable of the kernel's is.
+    assert!(!image.variable_sizes.contains_key(&address("jiffies")));
 
     let pointed_to: BTreeSet<u64> = image.relative_targets.iter().map(|&(_, target)| target).collect();
     assert!(pointed_to.contains(&address("probe")) && pointed_to.contains(&address("remove")));
