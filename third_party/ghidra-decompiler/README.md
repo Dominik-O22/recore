@@ -71,8 +71,9 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   Upstream has no way to take what the callers show. Marked with `recore:` comments.
 
 - `cpp/architecture.hh`, `cpp/printc.hh` and `cpp/printc.cc`, `Architecture::isLeftOut`: a
-  virtual method, which says no in the engine, that `PrintC::opPtrsub` and
-  `PrintC::pushPartialSymbol` ask of each struct or union on the way to a member. `crates/decomp`
+  virtual method, which says no in the engine, that `PrintC::skipUnnamed` and
+  `PrintC::pushPartialSymbol` ask of each struct or union on the way to a member. The three
+  places that printed a bitfield behind a pointer share `PrintC::pushBitField`, which asks too. `crates/decomp`
   leaves the unnamed ones out, as C does: `regs->user_regs.regs[5]`, not
   `(regs->anon_0).user_regs.regs[5]`. Marked with `recore:` comments.
 

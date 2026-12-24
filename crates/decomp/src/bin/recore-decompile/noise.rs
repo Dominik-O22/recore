@@ -57,6 +57,21 @@ fn is_flag(word: &str) -> bool {
     word.contains("PSW") || unexplained.is_some_and(|register| ["CY", "AC", "OV", "F0", "F1", "RS0", "RS1"].iter().any(|flag| register.split('_').next() == Some(flag)))
 }
 
+/// C without the names the decompiler prints in front of arguments, as in
+/// `/*size*/0x168`.
+fn without_argument_names(c: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut parts = c.split("/*");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        match part.split_once("*/") {
+            Some((name, rest)) if !name.is_empty() && name.chars().all(word) => out += rest,
+            _ => out.extend(["/*", part]),
+        }
+    }
+    out
+}
+
 fn words(c: &str) -> impl Iterator<Item = &str> {
     c.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|word| !word.is_empty())
 }
@@ -80,7 +95,7 @@ pub fn report(out_dir: &Path, list: Option<&str>) -> Result<()> {
         let text = std::fs::read_to_string(&path)?;
         for function in text.split("\n// 0x").filter(|function| !function.trim().is_empty()) {
             // The name of a parameter is no register or variable of the function's.
-            let function = &recore_decomp::without_argument_names(function);
+            let function = &without_argument_names(function);
             for line in function.lines().skip(1).filter(|line| !line.trim().is_empty()) {
                 lines += 1;
                 for (count, (name, found)) in spelled.iter_mut().zip(SPELLINGS) {

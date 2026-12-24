@@ -42,6 +42,46 @@ fn a_member_of_an_unnamed_struct_is_named_without_it() {
     assert!(layout.contains("\n        +0x14 int4 second (4 bytes)\n"), "{layout}");
     let (c_text, _) = decompiled("unnamed.elf", "passes", "request");
     assert!(c_text.contains("(&(request->anon_8).anon_8,request->id)"), "{c_text}");
+    // A bitfield, written and read.
+    let (c_text, _) = decompiled("unnamed.elf", "sets", "flags");
+    assert!(c_text.contains("  flags->state = 9;\n"), "{c_text}");
+    assert!(c_text.contains("->kind;\n") && !c_text.contains(").kind"), "{c_text}");
+}
+
+/// Malformed debug information can hold an unnamed union in itself, or the same one twice at each
+/// of forty levels, which is more members than there is time to list.
+#[test]
+fn unnamed_members_without_end_are_followed_so_far() {
+    let path = fixture("unnamed.elf");
+    let image = recore::Image::load(&path).unwrap();
+    let analysis = recore::analyze(&image);
+    let sums = types::load(&path, &image).unwrap().functions.into_iter().find(|function| function.name == "sums").unwrap();
+    let mut debug = types::Types::new(8);
+    let int = debug.add(Type::Base { base: Base::Int, size: 4 });
+    let field = |name: &str, offset, kind| types::Field { name: name.to_string(), offset, kind, bits: None };
+    let (mut inner, _) = debug.named(types::Named::Union, "anon_union_self", 16);
+    debug.set_fields(inner, vec![field("anon_0", 0, inner), field("z", 12, int)]);
+    let holds = |name: &str, kind| (name.to_string(), vec![field("id", 0, int), field("anon_8", 8, kind)]);
+    let endless = holds("endless", inner);
+    for level in 0..40 {
+        let (outer, _) = debug.named(types::Named::Union, &format!("anon_union_{level}"), 16);
+        debug.set_fields(outer, vec![field("anon_0", 0, inner), field("anon_0", 0, inner)]);
+        inner = outer;
+    }
+    for (name, fields) in [endless, holds("doubled", inner)] {
+        let (holder, _) = debug.named(types::Named::Struct, &name, 24);
+        debug.set_fields(holder, fields);
+        let pointer = debug.add(Type::Pointer(holder));
+        let prototype = types::Prototype { returns: int, params: vec![("held".to_string(), pointer)], variadic: false, convention: None };
+        let prototype = debug.add(Type::Function(prototype));
+        debug.functions = vec![types::Function { prototype, ..sums.clone() }];
+        let mut session = Session::from_image(&image, &analysis).unwrap();
+        let mut importer = Importer::new(&debug, Default::default());
+        importer.functions(&mut session, [sums.addr]);
+        assert!(session.decompile(sums.addr).unwrap().c_text.contains("held->id"));
+        let layout = session.type_layout(&name).unwrap();
+        assert!(layout.starts_with(&format!("struct {name}, 24 bytes")) && layout.lines().count() < 3000, "{}", &layout[..200]);
+    }
 }
 
 #[test]

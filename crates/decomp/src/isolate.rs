@@ -154,7 +154,9 @@ enum Event {
 /// One line of a worker's stdin.
 #[derive(Serialize, Deserialize, Clone)]
 enum Request {
-    Decompile(u64),
+    /// Decompile the function for its C, with or without the names of the parameters in front of
+    /// a call's arguments.
+    Decompile { addr: u64, name_arguments: bool },
     /// Decompile the function for its parameters only, which the session keeps for its callers.
     Parameters(u64),
     /// List the function's callees not decompiled yet.
@@ -191,7 +193,7 @@ impl Request {
     /// The function the request decompiles, if it decompiles one.
     fn function(&self) -> Option<u64> {
         match self {
-            Request::Decompile(addr) | Request::Parameters(addr) | Request::Flow(addr) | Request::Locals(addr) | Request::Addressed(addr) | Request::Structs(addr) => Some(*addr),
+            Request::Decompile { addr, .. } | Request::Parameters(addr) | Request::Flow(addr) | Request::Locals(addr) | Request::Addressed(addr) | Request::Structs(addr) => Some(*addr),
             Request::Recovered(name) => auto_function(name),
             _ => None,
         }
@@ -670,9 +672,11 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                 given.insert(function, calls);
                 continue;
             }
-            Request::Decompile(addr) | Request::Parameters(addr) => addr,
+            Request::Decompile { addr, .. } | Request::Parameters(addr) => addr,
         };
-        if let (Request::Decompile(_), Some((event, with_callers))) = (&request, ready.remove(&addr)) {
+        let named = !matches!(request, Request::Decompile { name_arguments: false, .. });
+        // What is kept for later has the names.
+        if named && let (Request::Decompile { .. }, Some((event, with_callers))) = (&request, ready.remove(&addr)) {
             // One that came out void before its callers were given returns a value if they read it.
             let void = matches!(&event, Event::Done { record, .. } if !record.returns_value);
             if with_callers || !void || !given.get(&addr).is_some_and(|calls| session.callers_read(addr, calls)) {
@@ -705,7 +709,9 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         // A function decompiled only for the parameters it takes, whose result no one sees, is
         // not given its callers here: reading them costs more than what it changes. Where the
         // session was given them before, it still takes what they read.
-        let result = if matches!(request, Request::Decompile(_)) || keep { decompile(&mut session, &given, addr) } else { session.decompile(addr) };
+        session.name_arguments(named);
+        let result = if matches!(request, Request::Decompile { .. }) || keep { decompile(&mut session, &given, addr) } else { session.decompile(addr) };
+        session.name_arguments(true);
         known.insert(addr);
         let ms = start.elapsed().as_secs_f64() * 1e3;
         let event = match result {
@@ -729,7 +735,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                     without: Vec::new(),
                     crashed: Vec::new(),
                 }),
-                c_text: (options.emit_c && (keep || matches!(request, Request::Decompile(_)))).then_some(function.c_text),
+                c_text: (options.emit_c && (keep || matches!(request, Request::Decompile { .. }))).then_some(function.c_text),
             },
             Err(error) => Event::Done { record: Box::new(FunctionRecord::failed(addr, Status::Error, error.to_string(), ms)), c_text: None },
         };
@@ -1060,19 +1066,29 @@ impl Worker {
     /// With [`Options::callees_first`] the function's callees are decompiled before it, each
     /// within `timeout` of its own.
     pub fn decompile(&mut self, addr: u64, timeout: Duration) -> (FunctionRecord, Option<String>) {
+        self.decompile_with(addr, true, timeout)
+    }
+
+    /// As [`Worker::decompile`], without the names of parameters in the C, which one build of a
+    /// program can have where another does not and which move the ends of lines.
+    pub fn decompile_unnamed(&mut self, addr: u64, timeout: Duration) -> (FunctionRecord, Option<String>) {
+        self.decompile_with(addr, false, timeout)
+    }
+
+    fn decompile_with(&mut self, addr: u64, name_arguments: bool, timeout: Duration) -> (FunctionRecord, Option<String>) {
         let ahead = self.callees_first(addr, timeout);
         // A function's own failure is its own; one before it, as of a callee just now, is not.
         let lost_before = self.lost;
         let mut without: Vec<u64> = self.avoid.iter().copied().collect();
         without.sort_unstable();
         let start = Instant::now();
-        let mut result = self.ask(Request::Decompile(addr), timeout);
+        let mut result = self.ask(Request::Decompile { addr, name_arguments }, timeout);
         if result.is_err() {
             self.avoid.insert(addr);
             if ahead > 0 {
                 // Known parameters at its calls can send a function astray that decompiles well
                 // without them. The new child knows none.
-                result = self.ask(Request::Decompile(addr), timeout);
+                result = self.ask(Request::Decompile { addr, name_arguments }, timeout);
             }
         }
         let (record, c_text) = match result {

@@ -368,21 +368,6 @@ pub struct Decompiled {
     pub locals: Vec<Local>,
 }
 
-/// C without the names [`Session::decompile`] prints in front of arguments, as in
-/// `/*size*/0x168`.
-pub fn without_argument_names(c: &str) -> String {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut parts = c.split("/*");
-    let mut out = parts.next().unwrap_or_default().to_string();
-    for part in parts {
-        match part.split_once("*/") {
-            Some((name, rest)) if !name.is_empty() && name.chars().all(word) => out += rest,
-            _ => out.extend(["/*", part]),
-        }
-    }
-    out
-}
-
 /// One disassembled instruction.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Instruction {
@@ -816,6 +801,12 @@ impl Session {
     /// the instruction the line came from, in a column, where it came from one.
     pub fn keep_addresses(&mut self, keep: bool) {
         unsafe { ffi::rd_set_addresses(self.raw.as_ptr(), keep.into()) }
+    }
+
+    /// Whether every later [`Session::decompile`] prints the name of a parameter in front of its
+    /// argument, as in `/*size*/0x168`, which it does until told otherwise.
+    pub fn name_arguments(&mut self, name: bool) {
+        unsafe { ffi::rd_name_arguments(self.raw.as_ptr(), name.into()) }
     }
 
     /// With `keep`, every later [`Session::decompile`] also returns the function's data flow.

@@ -974,6 +974,30 @@ void PrintC::skipUnnamed(const Varnode *&vn,const PcodeOp *&op) const
   }
 }
 
+/// recore: Push a bitfield that is read or written through a pointer to the struct that holds it
+/// \param expr describes the bitfield
+/// \param structPtr is the pointer to the struct
+/// \param access is the LOAD or STORE
+/// \param op is the operation the tokens belong to
+/// \param valueMod is the modification that prints what a pointer points to
+void PrintC::pushBitField(const BitFieldExpression &expr,const Varnode *structPtr,const PcodeOp *access,
+			  const PcodeOp *op,uint4 valueMod)
+{
+  const Varnode *ptr = structPtr;
+  const PcodeOp *reader = (ptr == access->getIn(1)) ? access : access->getIn(1)->getDef();
+  skipUnnamed(ptr,reader);
+  bool member;
+  if (ptr == structPtr) {
+    reader = access;
+    member = checkBitFieldMember(access->getIn(1),expr.bitfield);
+  }
+  else
+    member = isValueFlexible(ptr);
+  pushOp(member ? &object_member : &pointer_member,op);
+  pushVn(ptr,reader,member ? (mods | valueMod) : mods);
+  pushAtom(Atom(expr.bitfield->name,bitfieldtoken,EmitMarkup::no_color,expr.theStruct,expr.bitfield->ident,op));
+}
+
 /// We need to distinguish between the following cases:
 ///  - ptr->        struct spacebase or array
 ///  - valueoption  on/off   (from below)
@@ -1349,19 +1373,13 @@ void PrintC::opZpullOp(const PcodeOp *op)
     return;
   }
   if (expr.loadOp != (const PcodeOp *)0) {
-    uint4 m = mods;
-    if (checkBitFieldMember(expr.loadOp->getIn(1),expr.bitfield)) {
-      m |= print_load_value;
-      pushOp(&object_member,op);
-    }
-    else
-      pushOp(&pointer_member,op);
-    pushVn(expr.structPtr,expr.loadOp,m);
-    pushAtom(Atom(expr.bitfield->name,bitfieldtoken,EmitMarkup::no_color,expr.theStruct,expr.bitfield->ident,op));
+    pushBitField(expr,expr.structPtr,expr.loadOp,op,print_load_value);
   }
   else {
     pushOp(&object_member,op);
+    memberOf = expr.theStruct;
     pushSymbolDetail(op->getIn(0),op,true);
+    memberOf = (const Datatype *)0;
     pushAtom(Atom(expr.bitfield->name,bitfieldtoken,EmitMarkup::no_color,expr.theStruct,expr.bitfield->ident,op));
   }
 }
@@ -1375,19 +1393,13 @@ void PrintC::opSpullOp(const PcodeOp *op)
     return;
   }
   if (expr.loadOp != (const PcodeOp *)0) {
-    uint4 m = mods;
-    if (checkBitFieldMember(expr.loadOp->getIn(1),expr.bitfield)) {
-      m |= print_load_value;
-      pushOp(&object_member,op);
-    }
-    else
-      pushOp(&pointer_member,op);
-    pushVn(expr.structPtr,expr.loadOp,m);
-    pushAtom(Atom(expr.bitfield->name,bitfieldtoken,EmitMarkup::no_color,expr.theStruct,expr.bitfield->ident,op));
+    pushBitField(expr,expr.structPtr,expr.loadOp,op,print_load_value);
   }
   else {
     pushOp(&object_member,op);
+    memberOf = expr.theStruct;
     pushSymbolDetail(op->getIn(0),op,true);
+    memberOf = (const Datatype *)0;
     pushAtom(Atom(expr.bitfield->name,bitfieldtoken,EmitMarkup::no_color,expr.theStruct,expr.bitfield->ident,op));
   }
 }
@@ -2175,11 +2187,14 @@ void PrintC::pushPartialSymbol(const Symbol *sym,int4 off,int4 sz,
     pushType(finalcast);
   }
   // recore: leave out the unnamed structs and unions on the way to a member
-  for(int4 i=stack.size()-2;i>=0;--i) {
-    const PartialSymbolEntry &member( stack[i+1] );
-    if (stack[i].field != (const TypeField *)0 && member.field != (const TypeField *)0 &&
-	glb->isLeftOut(stack[i].parent,*stack[i].field) && !glb->isLeftOut(member.parent,*member.field))
+  bool named = (memberOf != (const Datatype *)0 && finalcast == (Datatype *)0 && !stack.empty() &&
+		stack.back().field != (const TypeField *)0 && stack.back().field->type == memberOf);
+  for(int4 i=stack.size()-1;i>=0;--i) {
+    bool leftOut = (stack[i].field != (const TypeField *)0 && glb->isLeftOut(stack[i].parent,*stack[i].field));
+    if (leftOut && named)
       stack.erase(stack.begin() + i);
+    else
+      named = (stack[i].field != (const TypeField *)0 && !leftOut);
   }
   // Push these on the RPN stack in reverse order
   for(int4 i=stack.size()-1;i>=0;--i)
@@ -2248,7 +2263,10 @@ void PrintC::pushImpliedField(const Varnode *vn,const PcodeOp *op)
     return;
   }
   pushOp(&object_member,op);
+  if (defOp->code() == CPUI_SUBPIECE && !glb->isLeftOut(parent,*field))
+    memberOf = parent;
   defOp->getOpcode()->push(this,defOp,op);
+  memberOf = (const Datatype *)0;
   pushAtom(Atom(field->name,fieldtoken,EmitMarkup::no_color,parent,field->ident,op));
 }
 
@@ -2665,15 +2683,7 @@ void PrintC::emitBitFieldStore(const PcodeOp *op)
 
   // We assume the STORE is a statement
   pushOp(&assignment,op);	// This is an assignment
-  uint4 m = mods;
-  if (checkBitFieldMember(op->getIn(1),expr.bitfield)) {
-    m |= print_store_value;
-    pushOp(&object_member,expr.insertOp);
-  }
-  else
-    pushOp(&pointer_member,expr.insertOp);
-  pushVn(expr.structPtr,op,m);
-  pushAtom(Atom(expr.bitfield->name,bitfieldtoken,EmitMarkup::no_color,expr.theStruct,expr.bitfield->ident,op));
+  pushBitField(expr,expr.structPtr,op,expr.insertOp,print_store_value);
   // implied vn's pushed on in reverse order for efficiency
   // see PrintLanguage::pushVnImplied
   pushVn(expr.insertOp->getIn(1),op,mods);
@@ -2691,7 +2701,9 @@ void PrintC::emitBitFieldExpression(const PcodeOp *op)
   }
   pushOp(&assignment,op);	// This is an assignment
   pushOp(&object_member,expr.insertOp);
+  memberOf = expr.theStruct;
   pushPartialSymbol(expr.symbol, expr.offsetToBitStruct, expr.theStruct->getSize(), op->getOut(), op, -1, false);
+  memberOf = (const Datatype *)0;
   pushAtom(Atom(expr.bitfield->name,bitfieldtoken,EmitMarkup::no_color,expr.theStruct,expr.bitfield->ident,op));
   pushVn(op->getIn(1),op,mods);
   recurse();
@@ -2841,6 +2853,7 @@ void PrintC::docFunction(const Funcdata *fd)
 
 {
   uint4 modsave = mods;
+  memberOf = (const Datatype *)0;	// recore: an error in the last function may have left it
   if (!fd->isProcStarted())
     throw RecovError("Function not decompiled");
   if ((!isSet(flat))&&(fd->hasNoStructBlocks()))

@@ -311,9 +311,6 @@ fn comparable(c_text: &str, program: &Program, in_new: &dyn Fn(u64) -> Option<u6
     // loaded at zero, a line number or a size is inside some section too.
     let referred_to = |addr: u64| program.refs_to(addr).next().is_some() || program.string_at(addr).is_some();
     let line_key = |line: &str| {
-        // One build may know the names, from its debug information or its kernel's version, where
-        // the other does not.
-        let line = recore_decomp::without_argument_names(line);
         // `iVar3` and `iVar5` are both an `iVar`: which number a variable got says nothing.
         let line = numbered.replace_all(line.trim(), |found: &regex::Captures| found[0].trim_end_matches(|c: char| c.is_ascii_hexdigit() || c == '_').to_string());
         let line = recovered.replace_all(&line, |found: &regex::Captures| match u64::from_str_radix(&found[1], 16) {
@@ -362,7 +359,7 @@ fn common_lines(before: &[String], after: &[String]) -> (Vec<bool>, Vec<bool>) {
 /// The C of the two builds of a paired function as one sequence of lines: `' '` for a line
 /// both have, `'-'` for one only the earlier build has, `'+'` for one only the later has.
 fn changed_lines(old: &mut Binary, new: &mut Binary, pair: &Pair, paired: &FxHashMap<u64, u64>, timeout: Duration) -> Result<Vec<(char, String)>> {
-    let c_text = |binary: &mut Binary, entry: u64| match binary.decompile(entry, timeout) {
+    let c_text = |binary: &mut Binary, entry: u64| match binary.decompile_unnamed(entry, timeout) {
         (_, Some(text)) => Ok(text),
         (record, None) => bail!("{} was not decompiled: {}", binary.program.label(entry), record.message.unwrap_or_default()),
     };
@@ -693,7 +690,7 @@ pub(crate) fn describe(binary: &Binary, addr: u64) -> String {
 /// reader of a table looks for.
 fn pointed_function(program: &Program, entry: u64) -> String {
     match program.behind(entry) {
-        Some(function) => format!("function {} through the stub {}", program.label(function), program.label(entry)),
+        Some(function) => format!("function {} through a stub", program.label(function)),
         None => format!("function {}", program.label(entry)),
     }
 }

@@ -339,9 +339,9 @@ fn a_table_of_pointers_is_told_to_its_end() {
 #[test]
 fn a_table_of_stubs_names_the_functions_behind_them() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/unnamed.elf");
-    let table = Client::start().tool("xrefs", json!({ "path": path, "addr": "0x2202a8" })).unwrap();
-    assert!(table.contains("+0x0 -> 0x210224 function 0x210234(sums) through the stub 0x210224(sums_stub)\n"), "{table}");
-    assert!(table.contains("+0x10 -> 0x210234 function 0x210234(sums)\n"), "{table}");
+    let table = Client::start().tool("xrefs", json!({ "path": path, "addr": "0x220330" })).unwrap();
+    assert!(table.contains("+0x0 -> 0x210254 function 0x210264(sums) through a stub\n"), "{table}");
+    assert!(table.contains("+0x10 -> 0x210264 function 0x210264(sums)\n"), "{table}");
 }
 
 #[test]
@@ -357,6 +357,12 @@ fn a_call_that_passes_a_constant_says_which_parameter_it_is() {
     // A variable has its name too, in a call that passes a constant beside it.
     let text = c_text("adds");
     assert!(text.contains("/*start*/param_3,/*end*/param_4,/*gfp*/0xcc0)"), "{text}");
+    // Not where the variable already has the parameter's name.
+    let rename = json!({ "path": path, "addr": "adds", "var": "param_3", "name": "start" });
+    client.tool("rename", rename).unwrap();
+    let mut c_text = |function: &str| client.tool("decompile", json!({ "path": path, "functions": [function] })).unwrap();
+    let text = c_text("adds");
+    assert!(text.contains(",start,/*end*/param_4,/*gfp*/0xcc0)"), "{text}");
     // Kernels disagree on the parameters of `bio_alloc_bioset`: in 5.15 the flags came first.
     assert!(!c_text("reserves").contains("/*"));
     // Every number it passes is a variable.
@@ -377,6 +383,8 @@ fn a_name_only_one_build_has_for_an_argument_is_no_change() {
     let mut client = Client::start();
     let text = client.tool("decompile", json!({ "path": known_path, "functions": ["reserves"] })).unwrap();
     assert!(text.contains("/*gfp_mask*/"), "{text}");
+    // The names move the ends of the call's lines.
+    assert!(text.lines().count() > client.tool("decompile", json!({ "path": path, "functions": ["reserves"] })).unwrap().lines().count(), "{text}");
     let diff = client.tool("diff", json!({ "path": path, "to": known_path, "function": "reserves" })).unwrap();
     assert!(diff.contains("the C is the same line for line"), "{diff}");
 }

@@ -205,6 +205,13 @@ impl Binary {
         self.give_callers(addr);
         self.worker.decompile(addr, timeout)
     }
+
+    /// As [`Binary::decompile`], without the names of parameters in front of arguments, to
+    /// compare with the C of another build.
+    pub fn decompile_unnamed(&mut self, addr: u64, timeout: Duration) -> (FunctionRecord, Option<String>) {
+        self.give_callers(addr);
+        self.worker.decompile_unnamed(addr, timeout)
+    }
 }
 
 /// The binaries a session has touched, most recently used first.

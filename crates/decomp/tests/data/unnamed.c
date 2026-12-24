@@ -24,4 +24,19 @@ __asm__(".globl sums_stub\nsums_stub: hint #34\n b sums\n.globl passes_stub\npas
 
 int (*const handlers[])(struct request *request) = { sums_stub, passes_stub, sums };
 
-int start(struct request *request, unsigned which) { return handlers[which](request) + passes(request); }
+struct flags {
+    int id;
+    struct {
+        int pad;
+        struct { unsigned kind : 3, state : 5; };
+    };
+};
+struct user_or_kernel {
+    union { int *kernel; long user; };
+    int is_kernel;
+};
+
+__attribute__((noinline)) int sets(struct flags *flags) { flags->state = 9; return flags->kind; }
+__attribute__((noinline)) int reads(struct user_or_kernel from) { return from.is_kernel ? *from.kernel : (int)from.user; }
+
+int start(struct request *request, unsigned which) { return handlers[which](request) + passes(request) + sets((struct flags *)request) + reads((struct user_or_kernel){ { &request->id }, which }); }
