@@ -413,6 +413,8 @@ struct Explorer<'a, A: Arch> {
     rejected: FxHashSet<u64>,
     /// The entry points made on the strength of an address taken alone, where that is weak.
     weak_starts: Vec<u64>,
+    /// The entry points that [`Self::continues_jump_table`] made.
+    jump_table_entries: FxHashSet<u64>,
 }
 
 /// One decoder per section, made when first needed. Decoding starts in a new place for every
@@ -1012,14 +1014,16 @@ impl<'a, A: Arch> Explorer<'a, A> {
     /// Whether `insn`, at `offset` of region `index`, is a jump right after a function that is
     /// nothing but a jump: the next entry of a jump table of Clang's CFI, `b f; b g`, where a
     /// pointer to a function points at its entry. An entry nothing in the file points at still
-    /// says that a function starts where it jumps.
+    /// says that a function starts where it jumps. The first entry takes more evidence than the
+    /// layout: a function too can hold `nop; b x; b y`.
     fn continues_jump_table(&self, index: usize, offset: usize, insn: &A::Insn) -> bool {
         let region = &self.regions[index];
         let jumps = |insn: &A::Insn| matches!(A::flow(insn, &A::State::default(), self.image), Some(Flow::Jump(_)));
         jumps(insn)
             && region.insn_ending_at(offset).is_some_and(|before| {
                 let addr = region.section.addr + before as u64;
-                self.starts.contains_key(&addr) && A::decode(self.image, &region.section.data[before..offset], addr).next().and_then(|decoded| decoded.insn).is_some_and(|insn| jumps(&insn))
+                let is_entry = self.jump_table_entries.contains(&addr) || self.starts.get(&addr).is_some_and(|&origin| self.evidence(addr, origin) > Evidence::Layout);
+                is_entry && A::decode(self.image, &region.section.data[before..offset], addr).next().and_then(|decoded| decoded.insn).is_some_and(|insn| jumps(&insn))
             })
     }
 
@@ -1733,7 +1737,8 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     // An entry marker right after other code may open a landing pad at the end of a
                     // function.
                     let landing_pad = marked && !skipped_padding && next.as_ref().is_some_and(A::opens_landing_pad);
-                    let mut is_start = aligned && (skipped_padding || marked || self.hash_before(index, addr) || self.continues_jump_table(index, at, &insn)) && !landing_pad && !self.inside_frame(addr);
+                    let table_entry = aligned && !skipped_padding && !marked && self.continues_jump_table(index, at, &insn);
+                    let mut is_start = aligned && (skipped_padding || marked || table_entry || self.hash_before(index, addr)) && !landing_pad && !self.inside_frame(addr);
                     if self.image.data_in_code {
                         // Where data sits among the code, unreached bytes are only trusted to be
                         // instructions when they look like a function: aligned behind padding, or
@@ -1777,6 +1782,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
                         }
                     }
                     if is_start {
+                        if table_entry {
+                            self.jump_table_entries.insert(addr);
+                        }
                         self.add_start(addr, if marked { Origin::GapEndbr } else { Origin::GapAligned }, None);
                     } else {
                         self.queue_entry(addr);
@@ -1997,6 +2005,7 @@ fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a
         data_addresses: Vec::new(),
         rejected,
         weak_starts: Vec::new(),
+        jump_table_entries: FxHashSet::default(),
         data_sections: {
             // Zero-filled memory is data as much as what the file stores.
             let mut ranges: Vec<(u64, u64)> = image.sections.iter().filter(|s| !s.executable).map(|s| (s.addr, s.end())).chain(image.zero_filled.iter().copied()).collect();

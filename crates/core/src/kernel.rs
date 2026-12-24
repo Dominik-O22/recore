@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 
 use rustc_hash::FxHashSet;
 
+use crate::analysis::merge;
 use crate::arch::{Arch, Flow};
 use crate::arm64::{Arm64, Insn, State};
 use crate::image::{Image, Machine, Section};
@@ -122,9 +123,9 @@ fn alternatives(image: &Image) -> (Ranges, Ranges) {
             replacements.push((replacement, replacement + length));
         }
     }
-    originals.sort_unstable();
     replacements.sort_unstable();
-    (originals, replacements)
+    // One alternative can lie inside another.
+    (merge(originals), replacements)
 }
 
 /// The traps `__bug_table` lists, sorted. Of the layouts, the one where every entry finds a trap
@@ -334,20 +335,21 @@ mod tests {
         assert!(image.relative_targets.is_empty());
     }
 
-    /// One function with a label's `nop` after a call that returns, and code only the label reaches,
-    /// and one that opens with a label that jumps to a trap.
+    /// One function with a label's `nop` after a call that returns, and a cold part past the other
+    /// functions that only the label reaches, and one that opens with a label that jumps to a trap.
     #[test]
     fn code_goes_on_past_a_jump_label_and_where_it_jumps() {
-        let [calls, jumps, returns] = [12, 36, 52].map(|offset| TEXT + offset);
+        let [calls, jumps, returns, cold] = [12, 28, 44, 52].map(|offset| TEXT + offset);
         let b = |from: u64, to: u64| 0x1400_0000 | bl(from, to) & 0x03ff_ffff;
         let code = [
             &[bl(TEXT, calls), bl(TEXT + 4, jumps), RET][..],
-            &[bl(calls, returns), NOP, MOV_X0_1, RET, MOV_X0_0, RET],
+            &[bl(calls, returns), NOP, MOV_X0_1, RET],
             &[b(jumps, jumps + 12), MOV_X0_1, RET, BRK_0X800],
             &[MOV_X0_1, RET],
+            &[MOV_X0_0, RET],
         ]
         .concat();
-        let labels = [(calls + 4, calls + 16), (jumps, jumps + 12)];
+        let labels = [(calls + 4, cold), (jumps, jumps + 12)];
         // The entries of 5.10 and later: two offsets from their own fields, and the key.
         let entry = |(at, (label, target)): (u64, (u64, u64))| [(label.wrapping_sub(at) as i32).to_le_bytes(), (target.wrapping_sub(at + 4) as i32).to_le_bytes(), [0; 4], [0; 4]].concat();
         let table = (TABLE..).step_by(RELATIVE_JUMP_ENTRY).zip(labels).flat_map(entry).collect();
@@ -355,6 +357,7 @@ mod tests {
         let analysis = crate::analyze(&image);
         let functions: Vec<(u64, bool)> = analysis.functions.iter().map(|f| (f.addr, f.noreturn)).collect();
         assert_eq!(functions, [TEXT, calls, jumps, returns].map(|addr| (addr, false)));
+        assert_eq!(crate::cfg::cfg(&image, &analysis, &[(jumps, returns)]).blocks[0].successors, [jumps + 4, jumps + 12]);
         // Without the table the same words end the code before them.
         assert_eq!(starts(&module(&code, "__jump_table", Vec::new(), Vec::new())), [TEXT, calls, calls + 8, jumps, jumps + 12, returns]);
     }
@@ -385,12 +388,14 @@ mod tests {
             &[MOV_X0_1, RET],
         ]
         .concat();
-        let patched = [calls + 4, jumps, skips + 8];
-        let table: Vec<u8> = (TABLE..).step_by(ALT_INSTR).zip(patched).flat_map(|(at, original)| alternative(at, original, DATA, 4)).collect();
-        let functions = |table: Vec<u8>| -> Vec<(u64, bool)> {
-            crate::analyze(&module(&code, ".altinstructions", table, Vec::new())).functions.iter().map(|f| (f.addr, f.noreturn)).collect()
-        };
-        assert_eq!(functions(table), [TEXT, calls, jumps, skips, returns].map(|addr| (addr, false)));
+        // The third lies inside the second, before the jump.
+        let patched = [(calls + 4, 4), (jumps - 8, 12), (jumps - 4, 4), (skips + 8, 4)];
+        let table: Vec<u8> = (TABLE..).step_by(ALT_INSTR).zip(patched).flat_map(|(at, (original, length))| alternative(at, original, DATA, length)).collect();
+        let image = module(&code, ".altinstructions", table, Vec::new());
+        let analysis = crate::analyze(&image);
+        let functions: Vec<(u64, bool)> = analysis.functions.iter().map(|f| (f.addr, f.noreturn)).collect();
+        assert_eq!(functions, [TEXT, calls, jumps, skips, returns].map(|addr| (addr, false)));
+        assert_eq!(crate::cfg::cfg(&image, &analysis, &[(jumps, skips)]).blocks[0].successors, [jumps + 4, jumps + 12]);
         // Without the table the same words end the code before them.
         assert_eq!(starts(&module(&code, ".altinstructions", Vec::new(), Vec::new())), [TEXT, calls, calls + 8, jumps, jumps + 12, skips, skips + 12, returns]);
     }
