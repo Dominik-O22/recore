@@ -744,7 +744,7 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
         return format!("vtable of {}", class.name);
     }
     match binary.program.image.section_at(addr) {
-        Some(section) if section.executable => format!("code in {}", binary.program.site_label(addr)),
+        Some(section) if section.executable => pool_word(binary, addr, depth).unwrap_or_else(|| format!("code in {}", binary.program.site_label(addr))),
         Some(section) => match holding(binary, addr, depth) {
             Some(record) => format!("{} holding {record}", section.name),
             None => section.name.clone(),
@@ -754,6 +754,19 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
         None if binary.program.image.is_zero_filled(addr) => "uninitialized data".into(),
         None => "not mapped".into(),
     }
+}
+
+/// What the word of a literal pool at `addr` holds, and the code that loads it.
+fn pool_word(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
+    let program = &binary.program;
+    let loads = program.pool_loads(addr);
+    let &(first, (start, end)) = loads.first()?;
+    let value = program.image.bytes_from(start)?.get(..(end - start) as usize)?.iter().rev().fold(0, |value, &byte| value << 8 | u64::from(byte));
+    // Where the word is no address itself but an offset, the load takes none.
+    let target = program.refs_in(first, first + 1).find(|reference| !reference.access && depth > 0);
+    let target = target.map_or_else(String::new, |reference| format!(" ({})", describe_to(binary, reference.to, depth - 1)));
+    let sites: Vec<String> = loads.iter().map(|&(load, _)| format!("{load:#x} in {}", program.site_label(load))).collect();
+    Some(format!("a literal pool word, not code, holding {value:#x}{target}, loaded at {}", sites.join(", ")))
 }
 
 /// What a pointer-sized slot of data holds.
@@ -1256,6 +1269,7 @@ fn xrefs(binary: &mut Binary, args: Xrefs) -> Result<String> {
     lines.extend(program.functions().filter(|function| function.runs_on == Some(addr)).map(|function| format!("{} runs on into it", program.label(function.addr))));
     lines.extend(program.sends_to(addr).map(|send| format!("{:#x} in {} sends {}, which only it implements", send.at, program.site_label(send.at), send.label())));
     lines.extend(program.refs_to(addr).map(|reference| format!("{:#x} in {} {}", reference.from, program.site_label(reference.from), if reference.access { "reads or writes it" } else { "takes its address" })));
+    lines.extend(program.pool_loads(addr).into_iter().map(|(load, _)| format!("{load:#x} in {} loads it", program.site_label(load))));
     let count = lines.len();
     let mut out = String::new();
     writeln!(out, "{addr:#x}: {}", describe(binary, addr))?;
@@ -1298,7 +1312,7 @@ options! {
         functions: Vec<String> = json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Hex addresses (anywhere inside a function) or function names. From a shell, several separated by spaces or commas." }),
         #[serde(default)]
         addresses: bool = json!({ "type": "boolean", "description": "Print before each line of C the address of the instruction it came from, to match a line with what `xrefs`, `disassemble` and `comment` say about an address." }),
-        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given"),
+        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given. For a word of a literal pool, the lines are those that load it"),
         timeout: Option<f64> = json!({ "type": "number", "description": "Seconds each function may take (default 30)." }),
     }
 }
@@ -1376,18 +1390,34 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     ensure!(!functions.is_empty(), "`decompile` needs at least one function, or `around`");
     let args = Decompile { functions, ..args };
     let timeout = Duration::try_from_secs_f64(args.timeout.unwrap_or(30.0)).map_err(|_| anyhow!("`timeout` must be a positive number of seconds"))?;
+    // A word of a literal pool stands for the code that loads it.
+    let mut pool_words = BTreeSet::new();
+    let mut loads = |addr: u64| {
+        let loads: Vec<u64> = binary.program.pool_loads(addr).into_iter().map(|(load, _)| load).collect();
+        if !loads.is_empty() {
+            pool_words.insert(addr);
+        }
+        loads
+    };
     // A name first: `add` is a hex number too. An address in no function is decompiled as it
     // is, for code the analysis did not make a function of.
     let resolve = |text: &String| match (binary.program.function_named(text), parse_addr(text)) {
         (Ok(entry), _) => Ok(entry),
         (Err(error), _) if binary.program.names_function(text) => Err(error),
-        (Err(_), Some(addr)) if binary.program.image.is_code(addr) => Ok(binary.program.function_at(addr).unwrap_or(addr)),
+        (Err(_), Some(addr)) if binary.program.image.is_code(addr) => {
+            let code = loads(addr).first().copied().unwrap_or(addr);
+            Ok(binary.program.function_at(code).unwrap_or(code))
+        }
         (Err(_), Some(addr)) => bail!("{addr:#x} is not code"),
         (Err(error), None) => Err(error),
     };
     let entries: Vec<Result<u64>> = args.functions.iter().map(resolve).collect();
+    let near = near.map(|addr| (addr, loads(addr)));
 
     let mut out = String::new();
+    for &addr in &pool_words {
+        writeln!(out, "// {addr:#x}: {}", describe(binary, addr))?;
+    }
     let mut failed = 0;
     for (asked, entry) in args.functions.iter().zip(entries) {
         let entry = match entry {
@@ -1405,8 +1435,11 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
             Some(_) if args.addresses || near.is_some() => binary.addressed(entry, timeout).ok(),
             c_text => c_text,
         };
-        let c_text = match near {
-            Some(addr) => c_text.map(|text| around(&text, addr)),
+        let c_text = match &near {
+            Some((addr, loads)) => {
+                let at = loads.iter().find(|&&load| binary.program.owners(load).contains(&entry)).unwrap_or(addr);
+                c_text.map(|text| around(&text, *at))
+            }
             None => c_text,
         };
         let label = binary.program.label(entry);
