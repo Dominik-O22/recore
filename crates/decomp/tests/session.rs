@@ -911,3 +911,35 @@ fn a_member_of_what_turns_out_to_be_a_function_pointer_is_bytes() {
     let c_text = stepping(&words, &[(0x1100, "get"), (0x1200, "use")], &["extern int8 f(void);", "extern void get(item **out);", "extern void use(ops *with);"]);
     assert!(c_text.contains("+ 8)"), "{c_text}");
 }
+
+/// A damaged file can say that a struct holds itself, or that structs hold thousands of each other
+/// with nothing in any. The engine would follow the first without end, and the second takes
+/// 8000^3 looks to tell that it is empty.
+#[test]
+fn structs_only_a_damaged_file_has_are_given_without_what_is_wrong() {
+    use recore_decomp::types::{Base, Field, Named, Type, Types, Writer};
+    let mut types = Types::new(8);
+    let field = |name: &str, kind| Field { name: name.into(), offset: 0, kind, bits: None };
+    let int = types.add(Type::Base { base: Base::Int, size: 4 });
+    // In itself through a union, whose other member is as good as any.
+    let node = types.named(Named::Struct, "node", 8).0;
+    let either = types.named(Named::Union, "either", 8).0;
+    types.set_fields(node, vec![field("either", either)]);
+    types.set_fields(either, vec![field("number", int), field("node", node)]);
+    let mut empty = types.named(Named::Struct, "empty_0", 8).0;
+    for level in 1..4 {
+        let holder = types.named(Named::Struct, &format!("empty_{level}"), 8).0;
+        types.set_fields(holder, (0..8000).map(|index| field(&format!("m{index}"), empty)).collect());
+        empty = holder;
+    }
+    let holder = types.named(Named::Struct, "holder", 8).0;
+    types.set_fields(holder, vec![field("number", int), field("empty", empty)]);
+    let mut writer = Writer::new(&types);
+    [node, either, holder].into_iter().for_each(|id| writer.named(id));
+    let mut session = session(&[0xc3]);
+    assert_eq!(session.add_types(&writer.take().unwrap()).unwrap(), Vec::<String>::new());
+    let mut layout = |name| session.type_layout(name).unwrap();
+    assert!(layout("either").contains("number"), "{}", layout("either"));
+    assert!(layout("holder").contains("number") && !layout("holder").contains("empty"), "{}", layout("holder"));
+    assert!(layout("node").len() < 1000, "{}", layout("node"));
+}

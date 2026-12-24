@@ -121,15 +121,25 @@ pub fn add(image: &Image, types: &mut Types) -> Option<Spelling> {
     for function in &types.functions {
         *named.entry(&function.name).or_default() += 1;
     }
+    // How many of the functions of a name have the hash of a prototype.
+    let mut alike: HashMap<(&str, &str), usize> = HashMap::new();
+    for &(addr, text) in &found {
+        if let Some(function) = types.function_at(addr) {
+            *alike.entry((&function.name, text)).or_default() += 1;
+        }
+    }
     // Each function to look at, with its place among those `types` describes. What a module's own
     // BTF leaves to its kernel, the hash of a function that has such a type tells.
     let tells = !types.elsewhere.is_empty();
     let mut wanted = Vec::new();
     for (addr, text) in found {
         let described = types.functions.binary_search_by_key(&addr, |function| function.addr).ok();
-        let is_only = described.is_some_and(|index| named[types.functions[index].name.as_str()] == 1);
+        let of_name = described.map(|index| types.functions[index].name.as_str());
+        let is_only = of_name.is_some_and(|name| named[name] == 1);
+        // Whichever of the functions of the name BTF describes, the hash is of its type.
+        let is_sure = of_name.is_some_and(|name| named[name] == alike[&(name, text)]);
         if tells || !is_only {
-            wanted.push((addr, text, described, is_only));
+            wanted.push((addr, text, described, is_only, is_sure));
         }
     }
     let mut reader = Reader { types, spelled: HashMap::new() };
@@ -138,14 +148,14 @@ pub fn add(image: &Image, types: &mut Types) -> Option<Spelling> {
     let guessed = (spelling == Spelling::Normalized).then(|| reader.spelling("char *")).flatten();
     let byte = reader.types.add(Type::Base { base: Base::Unknown, size: 1 });
     let bytes = reader.types.add(Type::Pointer(byte));
-    for (addr, text, described, is_only) in wanted {
+    for (addr, text, described, is_only, is_sure) in wanted {
         let Some(prototype) = reader.prototype(text) else { continue };
         let function = Function { addr, name: String::new(), prototype };
         let types = &mut *reader.types;
         match described.map(|index| (index, types.functions[index].prototype)) {
             None => types.functions.push(function),
             Some((index, named)) if differ(types, named, prototype) || !is_only && types.is_elsewhere(named) => types.functions[index] = function,
-            Some((_, named)) if is_only => types.learn(named, prototype, &|is| if guessed == Some(is) { bytes } else { is }),
+            Some((_, named)) if is_sure => types.learn(named, prototype, &|is| if guessed == Some(is) { bytes } else { is }),
             Some(_) => {}
         }
     }

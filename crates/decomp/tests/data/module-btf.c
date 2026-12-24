@@ -9,10 +9,19 @@ struct platform_device {
     int id;
 };
 typedef unsigned int u32;
+// The module is of a kernel of another configuration, so it holds a `device` of its own, whose
+// name and first member the kernel has too.
+struct device {
+    void *parent;
+#ifndef KERNEL
+    u32 own_mode;
+#endif
+};
 
 #ifdef KERNEL
 int platform_get_irq(struct platform_device *pdev, u32 index) { return pdev->id + index; }
 int request(struct platform_device **pdevs, unsigned long flags) { return pdevs[flags]->id; }
+void *parent(struct device *dev) { return dev->parent; }
 #else
 static const char license[] __attribute__((section(".modinfo"), used)) = "license=GPL";
 
@@ -35,5 +44,11 @@ __attribute__((noinline)) int widget_set(struct widget *widget, struct platform_
 // is that `widget_set` takes second.
 int widget_probe(struct platform_device *pdev) { return widget_set(found(), pdev, 3); }
 
+int widget_mode(struct device *dev) { return dev->own_mode; }
+
+// It leaves `x0` as it came. No hash in the table is of a function that takes a `widget`.
+unsigned long widget_level(unsigned long level, struct widget *widget) { return level; }
+
 int (*const probes[])(struct platform_device *) __attribute__((used)) = {widget_probe};
+int (*const modes[])(struct device *) __attribute__((used)) = {widget_mode};
 #endif

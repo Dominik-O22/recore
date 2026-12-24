@@ -47,13 +47,15 @@ pub fn coverage(bin_dir: &Path, list: usize) -> Result<()> {
 
 /// Prints, over the arm64 kernels and modules in `bin_dir`, how many functions have a kCFI hash
 /// before them and how many take a prototype from it, how many take one from the file itself, its
-/// hashes and its BTF, with how many of their parameters by what it says of them, and how many
+/// hashes and its BTF, with how many of their parameters by what it says of them, how many
+/// parameters whose hash names a struct are not of that struct in the prototype, and how many
 /// binaries hash in each spelling.
 pub fn kcfi(bin_dir: &Path) -> Result<()> {
     let mut binaries: Vec<std::path::PathBuf> = std::fs::read_dir(bin_dir)?.map(|entry| Ok(entry?.path())).collect::<Result<_>>()?;
     binaries.sort();
     let (mut functions, mut hashed, mut typed) = (0, 0, 0);
     let (mut described_at_all, mut params, mut named, mut untyped) = (0, 0, 0, 0);
+    let (mut structs, mut renamed) = (0, 0);
     let mut spellings: BTreeMap<&str, usize> = BTreeMap::new();
     for binary in binaries {
         let Ok(image) = recore::Image::load(&binary) else { continue };
@@ -77,6 +79,11 @@ pub fn kcfi(bin_dir: &Path) -> Result<()> {
                 params += prototype.params.len();
                 named += prototype.params.iter().filter(|param| !param.0.is_empty()).count();
                 untyped += prototype.params.iter().filter(|param| types.is_elsewhere(param.1)).count();
+                let Some((hashes, Type::Function(hashed))) = read.as_ref().and_then(|(_, hashes)| Some((hashes, hashes.get(hashes.function_at(function.addr)?.prototype)))) else { continue };
+                for (index, name) in hashed.params.iter().enumerate().filter_map(|(index, param)| Some((index, hashes.pointed_to(param.1)?))) {
+                    structs += 1;
+                    renamed += usize::from(prototype.params.get(index).and_then(|param| types.pointed_to(param.1)) != Some(name));
+                }
             }
         }
         let spelling = match read {
@@ -88,6 +95,7 @@ pub fn kcfi(bin_dir: &Path) -> Result<()> {
     }
     println!("{functions} functions, {hashed} with a kCFI hash, {typed} with a prototype from it");
     println!("{described_at_all} with a prototype from the file: {params} parameters, {named} with a name, {untyped} of a type the file does not have");
+    println!("{structs} parameters whose hash names a struct, {renamed} of them of another in the prototype");
     for (spelling, binaries) in spellings {
         println!("{spelling:10} {binaries} binaries");
     }

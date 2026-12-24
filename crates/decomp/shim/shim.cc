@@ -622,6 +622,8 @@ struct RdSession {
   map<uint64_t, vector<pair<string, string>>> local_names;
   // Where and as what each function decompiled so far returns its value, if it returns one.
   map<uint64_t, ParameterPieces> outputs;
+  // Functions the debug information says return a value and not of what size.
+  set<uint64_t> returns_value;
   // Functions whose result rd_returns_like settled, until they are next decompiled.
   set<uint64_t> returns_like;
   // The function rd_callers named and the calls to it it gave, for its next decompilation.
@@ -2418,7 +2420,7 @@ static bool leaves_as_found(Funcdata &fd, ParamActive &active, int4 index) {
 // Called where the engine found no value returned in the code of `fd`. If a caller reads the
 // result register after a call to it, makes that register the output: as wide as the widest read,
 // or the whole register where it also passes an argument, and no wider than the part of it the
-// function's code holds. It marks the register's trial in `active` and says it did. Where no
+// function's code holds. So it does where only the debug information says that there is a value. It marks the register's trial in `active` and says it did. Where no
 // return could pass the value, it sets the output of the prototype instead.
 static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamActive &active) {
   Architecture *arch = session->arch;
@@ -2438,8 +2440,11 @@ static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamAct
   // does with it after the call: a compiler that sees the callee knows that, and keeps using its
   // own value. Where the register also passes an argument, this takes a function that returns
   // that argument unchanged, as memcpy does, for one that returns nothing.
-  if (returns && leaves_as_found(fd, active, index)) return false;
-  int4 bytes = bytes_callers_read(session, session->offset(fd.getAddress()), result, whole ? 1 : (int4)result.size);
+  uint64_t entry = session->offset(fd.getAddress());
+  bool declared = session->returns_value.count(entry) != 0;
+  if (returns && !declared && leaves_as_found(fd, active, index)) return false;
+  int4 bytes = bytes_callers_read(session, entry, result, whole ? 1 : (int4)result.size);
+  if (bytes == 0 && declared) bytes = result.size;
   if (bytes == 0) return false;
   if (whole) bytes = result.size;
   Address low(result.space, big ? result.offset + result.size - bytes : result.offset);
@@ -2766,7 +2771,8 @@ static void decode_prototype(Architecture *arch, const Element *element, Prototy
 //   <type>, <def>          a data type in the engine's own format, with exact field offsets
 //   <functype name id>     a named function type, for pointers to it; children as below
 //   <function addr returns> the prototype of the function at `addr` (hex), from <p> children;
-//                          with `returns` "unknown", what it returns is left to find
+//                          with `returns` "unknown", what it returns is left to find, and is
+//                          something
 //   <global addr name>     a global variable; its one child is its type
 // A child the engine rejects costs only itself: the answer lists those, one line each.
 static string add_types(RdSession *session, const char *xml) {
@@ -2799,7 +2805,10 @@ static string add_types(RdSession *session, const char *xml) {
         Funcdata *fd = session->function(stoull(attribute(element, "addr"), nullptr, 16));
         pieces.name = fd->getName();
         fd->getFuncProto().setPieces(pieces);
-        if (attribute(element, "returns") == "unknown") fd->getFuncProto().setOutputLock(false);
+        if (attribute(element, "returns") == "unknown") {
+          fd->getFuncProto().setOutputLock(false);
+          session->returns_value.insert(session->offset(fd->getAddress()));
+        }
       } else if (tag == "global") {
         Address where = session->address(stoull(attribute(element, "addr"), nullptr, 16));
         Datatype *type = decode_type(arch, element->getChildren().at(0));

@@ -57,10 +57,11 @@ pub enum Compiled {
     Unknown,
 }
 
-/// Gives each type of the kernel's that the BTF of the arm64 module `image` leaves open and that
-/// may have eight bytes the four its functions read, where some take a parameter of it, read it,
-/// and none reads more: a compiler reads all of a pointer or a 64-bit number, and the upper half
-/// of the register of a smaller one is anything.
+/// Has the parameters of a type of the kernel's that the BTF of the arm64 module `image` leaves
+/// open take four bytes, where the type may have eight and of all the functions that take one, some
+/// read it and none reads more than four. That is most often what the type has, since the upper
+/// half of the register is then anything, but code that tests one bit of a 64-bit number reads no
+/// more either. So the type itself stays as large as it may be, for the structs that hold one.
 pub fn size_parameters(types: &mut Types, image: &Image, analysis: &Analysis) {
     if types.elsewhere.is_empty() || image.machine != Machine::Aarch64 {
         return;
@@ -86,8 +87,13 @@ pub fn size_parameters(types: &mut Types, image: &Image, analysis: &Analysis) {
             register += passed.registers;
         }
     }
-    for (kind, _) in reads.into_iter().filter(|(_, reads)| *reads == (true, false)) {
-        types.types[kind as usize] = Type::Base { base: Base::Unknown, size: 4 };
+    reads.retain(|_, reads| *reads == (true, false));
+    let narrow: HashSet<TypeId> = (0..types.types.len() as TypeId).filter(|&kind| reads.contains_key(&types.untypedef(kind))).collect();
+    let four = types.add(Type::Base { base: Base::Unknown, size: 4 });
+    for kind in &mut types.types {
+        if let Type::Function(prototype) = kind {
+            prototype.params.iter_mut().filter(|param| narrow.contains(&param.1)).for_each(|param| param.1 = four);
+        }
     }
 }
 
@@ -210,6 +216,10 @@ impl<'a> Compiler<'a> {
         /// One function in this many is reached by a pointer in any kernel.
         const REACHED: usize = 10;
         let marks = || {
+            // Of a module's functions it may be one, whose stub says all the same how it was built.
+            if image.kernel_module && image.symbol_names.values().any(|name| name.ends_with(".cfi_jt")) {
+                return true;
+            }
             let named = types.functions.iter().filter(|function| !function.name.is_empty());
             let (functions, marked) = named.fold((0, 0), |(functions, marked), function| (functions + 1, marked + usize::from(function.name.ends_with(".cfi_jt") || crate::kcfi::is_hashed(image, function.addr))));
             marked > 0 && marked * REACHED >= functions
@@ -474,6 +484,34 @@ mod tests {
         assert!(matches!(compiled(&[POINTERS[0], POINTERS[1], 0xf940_002a], THREE, false), Compiled::Unknown));
         // `str w1, [x2]` may be of either number.
         assert_eq!(names(compiled(&[POINTERS[0], POINTERS[1], 0xb900_0041], THREE, false)), ["filp", "", "thread"]);
+    }
+
+    #[test]
+    fn a_module_with_few_functions_a_pointer_reaches_has_dropped_arguments_too() {
+        let (mut image, types) = kernel(&[POINTERS[0], POINTERS[1], 0xf900_0041], THREE, false);
+        (image.kernel_image, image.kernel_module) = (false, true);
+        image.marked_data.clear();
+        let analysis = recore::analyze(&image);
+        assert!(Compiler::new(&image, &analysis, &types).is_none());
+        image.symbol_names.insert(BASE + 16, "module_exit.cfi_jt".into());
+        assert_eq!(names(Compiler::new(&image, &analysis, &types).unwrap().prototype(&types, types.function_at(ENTRY).unwrap())), ["filp", "arg", "thread"]);
+    }
+
+    #[test]
+    fn a_function_that_reads_one_bit_shrinks_its_parameter_and_no_member() {
+        // `tbz w0, #3` past the next instruction.
+        let (image, mut types) = kernel(&[0x3618_0040, 0xd503_201f], &[], false);
+        let open = types.add(Type::Base { base: Base::Unknown, size: 8 });
+        types.elsewhere.insert(open);
+        let (zram, _) = types.named(Named::Struct, "zram", 8);
+        types.set_fields(zram, vec![crate::types::Field { name: "disksize".into(), offset: 0, kind: open, bits: None }]);
+        let prototype = types.add(Type::Function(Prototype { returns: crate::types::VOID, params: vec![("size".into(), open)], variadic: false, convention: None }));
+        types.functions.iter_mut().filter(|function| function.addr == ENTRY).for_each(|function| function.prototype = prototype);
+        size_parameters(&mut types, &image, &recore::analyze(&image));
+        let Type::Function(sized) = types.get(prototype) else { unreachable!() };
+        assert_eq!(types.size(sized.params[0].1), 4);
+        let Type::Composite { fields, .. } = types.get(zram) else { unreachable!() };
+        assert_eq!(types.size(fields[0].kind), 8);
     }
 
     #[test]

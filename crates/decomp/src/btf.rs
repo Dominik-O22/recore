@@ -11,7 +11,7 @@
 //! of a kind this reader does not know stops it, and chains of pointers, arrays and qualifiers
 //! are followed a bounded number of steps, so that a loop of them in a crafted file ends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use recore::Image;
@@ -146,6 +146,12 @@ impl<'a> Blob<'a> {
         id != 0 && id < self.split.types
     }
 
+    /// Whether the name at `offset` is one the kernel of the blob, a module's, has too, so that the
+    /// blob does not hold it.
+    fn is_base_name(&self, offset: u32) -> bool {
+        offset != 0 && offset < self.split.strings
+    }
+
     /// The `index`th word after the header of `entry`.
     fn trailer(&self, entry: &Entry, index: usize) -> u32 {
         word(self.data, entry.trailer.start + 4 * index).filter(|_| entry.trailer.start + 4 * index < entry.trailer.end).unwrap_or(0)
@@ -227,8 +233,15 @@ fn describe(blob: &Blob, pointer: u64, functions: impl IntoIterator<Item = (u64,
                 types.add(Type::Base { base, size })
             }
             FLOAT => types.add(Type::Base { base: Base::Float, size: u64::from(entry.size_or_type) }),
-            STRUCT | UNION => types.named(if entry.kind == UNION { Named::Union } else { Named::Struct }, name, u64::from(entry.size_or_type)).0,
-            FWD => types.named(if entry.kind_flag { Named::Union } else { Named::Struct }, name, 0).0,
+            STRUCT | UNION | FWD => {
+                let is_union = entry.kind == UNION || entry.kind == FWD && entry.kind_flag;
+                let size = if entry.kind == FWD { 0 } else { u64::from(entry.size_or_type) };
+                let id = types.named(if is_union { Named::Union } else { Named::Struct }, name, size).0;
+                if blob.is_base_name(entry.name) {
+                    types.nameless.insert(id);
+                }
+                id
+            }
             ENUM | ENUM64 => {
                 let (id, fresh) = types.named(Named::Enum, name, u64::from(entry.size_or_type));
                 if fresh {
@@ -242,12 +255,15 @@ fn describe(blob: &Blob, pointer: u64, functions: impl IntoIterator<Item = (u64,
                         let stride = if entry.kind == ENUM { 2 } else { 3 };
                         (blob.string(blob.trailer(entry, stride * index)).to_string(), value)
                     });
-                    types.set_values(id, values.filter(|value| !value.0.is_empty()).collect());
+                    // The engine prints one name for a value, and a warning where it was given two.
+                    let mut seen = HashSet::new();
+                    types.set_values(id, values.filter(|value| !value.0.is_empty() && seen.insert(value.1)).collect());
                 }
                 id
             }
-            // The engine has a `bool` of its own, which a kernel's typedef of `_Bool` is.
-            TYPEDEF if types.is_taken(name) => types.add(Type::Alias(VOID)),
+            // The engine has a `bool` of its own, which a kernel's typedef of `_Bool` is. One whose
+            // name only the kernel has is what it stands for.
+            TYPEDEF if types.is_taken(name) || name.is_empty() => types.add(Type::Alias(VOID)),
             TYPEDEF => types.named(Named::Typedef, name, 0).0,
             PTR => types.add(Type::Pointer(VOID)),
             ARRAY => types.add(Type::Array { element: VOID, count: u64::from(blob.trailer(entry, 2)) }),
@@ -280,7 +296,14 @@ fn describe(blob: &Blob, pointer: u64, functions: impl IntoIterator<Item = (u64,
                 }
             }
             VOLATILE | CONST | RESTRICT | TYPE_TAG => types.types[own as usize] = Type::Alias(id(entry.size_or_type)),
-            TYPEDEF if matches!(types.types[own as usize], Type::Alias(_)) => types.types[own as usize] = Type::Alias(id(entry.size_or_type)),
+            TYPEDEF if matches!(types.types[own as usize], Type::Alias(_)) => {
+                let target = id(entry.size_or_type);
+                types.types[own as usize] = Type::Alias(target);
+                // A struct without a name of its own goes by its typedef's.
+                if blob.is_base_name(entry.name) && blob.entry(entry.size_or_type).is_some_and(|held| matches!(held.kind, STRUCT | UNION) && held.name == 0) {
+                    types.nameless.insert(target);
+                }
+            }
             TYPEDEF => types.set_target(own, id(entry.size_or_type)),
             ARRAY => {
                 let holds = blob.trailer(entry, 0);
@@ -351,7 +374,7 @@ fn member(blob: &Blob, entry: &Entry, index: usize, id: &impl Fn(u32) -> TypeId)
     }
     let name = match blob.string(name) {
         // Its name is one the kernel has too.
-        "" if name != 0 && name < blob.split.strings => format!("field_0x{:x}", first / 8),
+        "" if blob.is_base_name(name) => format!("field_0x{:x}", first / 8),
         // An unnamed struct or union inside this one, named as DWARF's reader names it.
         "" => format!("anon_{:x}", first / 8),
         name => name.to_string(),
