@@ -765,15 +765,19 @@ fn pool_word(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
     let loads = program.pool_loads(addr);
     let &(first, (start, end)) = loads.first()?;
     let value = program.image.bytes_from(start)?.get(..(end - start) as usize)?.iter().rev().fold(0, |value, &byte| value << 8 | u64::from(byte));
-    // Position-independent code adds the PC or a base to such a word, so the load takes no address.
-    let meaning = match program.refs_in(first, first + 1).find(|reference| !reference.access) {
-        Some(reference) if depth > 0 => format!(" ({})", describe_to(binary, reference.to, depth - 1)),
-        None if !program.image.relative_targets.is_empty() => " (an offset or a number, not an address)".into(),
+    // The loader relocates a word that is an address in a file with relative relocations. Any
+    // other is an offset, which the code adds the PC or a base to, or a plain number.
+    let relocated = &program.image.relative_targets;
+    let target = relocated.iter().find(|&&(slot, _)| slot == start).map(|&(_, target)| target);
+    let target = target.or_else(|| program.refs_in(first, first + 1).find(|reference| !reference.access).map(|reference| reference.to));
+    let meaning = match target {
+        Some(target) if depth > 0 => format!(" ({})", describe_to(binary, target, depth - 1)),
+        None if !relocated.is_empty() => " (an offset or a number, not an address in this file)".into(),
         _ => String::new(),
     };
     let mut sites: Vec<String> = loads.iter().take(POOL_LOADS_SHOWN).map(|&(load, _)| format!("{load:#x} in {}", program.site_label(load))).collect();
     if let Some(more) = loads.len().checked_sub(POOL_LOADS_SHOWN).filter(|&more| more > 0) {
-        sites.push(format!("and {more} more that `xrefs` lists"));
+        sites.push(format!("and {more} more"));
     }
     Some(format!("a literal pool word, not code, holding {value:#x}{meaning}, loaded at {}", sites.join(", ")))
 }
