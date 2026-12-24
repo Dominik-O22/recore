@@ -9,9 +9,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
 
 use crate::arch::Decoded;
-use crate::arm::{self, A32};
+use crate::arm::{self, A32, Operand};
 use crate::image::{Format, Image, InstructionSet, Machine, Section};
-use crate::thumb::{self, Transfer};
+use crate::thumb::{self, Transfer, sign_extend};
 
 /// Functions shorter than this are too alike to tell apart: many are a move and a return.
 const MIN_INSTRUCTIONS: usize = 10;
@@ -63,7 +63,7 @@ pub fn fingerprint(image: &Image, pointer_slots: &FxHashMap<u64, u64>, start: u6
     match image.machine {
         Machine::X86 => x86(32, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), true, None),
         Machine::X86_64 => x86(64, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), true, None),
-        Machine::Aarch64 => aarch64(bytes, start, end, Some(MIN_WORDS), true),
+        Machine::Aarch64 => aarch64(bytes, start, end, Some(MIN_WORDS), true, None),
         Machine::I8051 | Machine::Thumb | Machine::Arm => None,
     }
 }
@@ -85,10 +85,16 @@ pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, 
     let range: &RangeHash = match image.machine {
         Machine::X86 => &x86_range(32),
         Machine::X86_64 => &x86_range(64),
-        Machine::Aarch64 => &|bytes, start, end, numbers| aarch64(bytes, start, end, None, numbers),
+        Machine::Aarch64 => &|bytes, start, end, numbers| aarch64(bytes, start, end, None, numbers, None),
         // As one, since a `MOVW` and its `MOVT` may lie on either side of a jump table that
-        // splits the body.
-        Machine::Arm | Machine::Thumb => return arm(image, pointer_slots, body),
+        // splits the body. The numbers and the shape are all the body holds, so two that share a
+        // shape and not a body differ in a number that [`numbers`] gives.
+        Machine::Arm | Machine::Thumb => {
+            let mut hash = 0;
+            let shape = arm(image, pointer_slots, body, &mut |number| feed(&mut hash, number.map_or(1 << 63, |number| number as u64)))?;
+            feed(&mut hash, shape);
+            return Some((hash, shape));
+        }
         // Not hashed yet: nothing says which of its bytes are addresses.
         Machine::I8051 => return None,
     };
@@ -98,19 +104,37 @@ pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, 
     })
 }
 
-/// The numbers in the code of `[start, end)` that the shape of [`hashes`] leaves out and the
-/// body keeps, in the order of the instructions: where two builds share a shape and not a body,
-/// these say what differs. Empty for code other than x86.
-pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64) -> Vec<u64> {
+/// The numbers in the code of a function's `body` that the shape of [`hashes`] leaves out and
+/// the body keeps, in the order of the instructions: where two builds share a shape and not a
+/// body, these say what differs. One an instruction takes away, as in a load below the frame
+/// pointer, is negative. `None` stands for an address where another build may have a number: a
+/// word of a literal pool, or a `MOVW` and `MOVT` pair. Empty for the 8051.
+pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)]) -> Vec<Option<i128>> {
     let mut found = Vec::new();
-    if let Some(bytes) = image.bytes_from(start).and_then(|bytes| bytes.get(..end.checked_sub(start)? as usize)) {
-        match image.machine {
-            Machine::X86 => drop(x86(32, bytes, pointer_slots, start, end, None, true, Some(&mut found))),
-            Machine::X86_64 => drop(x86(64, bytes, pointer_slots, start, end, None, true, Some(&mut found))),
-            Machine::Aarch64 | Machine::I8051 | Machine::Thumb | Machine::Arm => {}
+    let mut keep = |number| found.push(Some(number));
+    let range = |&(start, end): &(u64, u64)| Some((image.bytes_from(start)?.get(..end.checked_sub(start)? as usize)?, start, end));
+    match image.machine {
+        Machine::X86 | Machine::X86_64 => {
+            let bits = if image.machine == Machine::X86 { 32 } else { 64 };
+            for (bytes, start, end) in body.iter().filter_map(range) {
+                x86(bits, bytes, pointer_slots, start, end, None, true, Some(&mut keep));
+            }
         }
+        Machine::Aarch64 => {
+            for (bytes, start, end) in body.iter().filter_map(range) {
+                aarch64(bytes, start, end, None, true, Some(&mut keep));
+            }
+        }
+        Machine::Arm | Machine::Thumb => drop(arm(image, pointer_slots, body, &mut |number| found.push(number))),
+        Machine::I8051 => {}
     }
     found
+}
+
+/// Takes one more value into a hash: one multiplication, and a rotation that carries high bits
+/// back into the low ones.
+fn feed(hash: &mut u64, value: u64) {
+    *hash = (hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
 }
 
 /// An x86 function: displacements and immediates are blanked where they are relative to the
@@ -119,7 +143,7 @@ pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, start: u64, e
 /// counts, as the tables of library functions were built; without one, padding is left out.
 /// The numbers kept that `numbers` false would blank go to `found`.
 #[allow(clippy::too_many_arguments)]
-fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64, min_instructions: Option<usize>, numbers: bool, mut found: Option<&mut Vec<u64>>) -> Option<u64> {
+fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64, min_instructions: Option<usize>, numbers: bool, mut found: Option<&mut dyn FnMut(i128)>) -> Option<u64> {
     let mut decoder = Decoder::with_ip(bits, bytes, start, DecoderOptions::NONE);
 
     let mut hash = Hash::new();
@@ -150,7 +174,7 @@ fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64,
         let leaves = |target: u64| target < start || target >= end;
         let mut keep = |at: usize, size: usize| {
             if let Some(found) = found.as_deref_mut() {
-                found.push(raw[at..at + size].iter().rev().fold(0, |value, &byte| value << 8 | u64::from(byte)));
+                found(raw[at..at + size].iter().rev().fold(0, |value, &byte| value << 8 | i128::from(byte)));
             }
         };
 
@@ -195,7 +219,8 @@ fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64,
 /// literal loads that leave the function, the address `adr` or `adrp` forms, and the low twelve
 /// bits an `add`, load or store then adds to a page. Which registers hold a page is followed
 /// along the instructions in address order, which is all the pairing compilers emit needs.
-fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, numbers: bool) -> Option<u64> {
+/// The numbers kept that `numbers` false would blank go to `found`.
+fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, numbers: bool, mut found: Option<&mut dyn FnMut(i128)>) -> Option<u64> {
     const OFFSET_26: u32 = 0x03FF_FFFF;
     const OFFSET_19: u32 = 0x00FF_FFE0;
     const OFFSET_14: u32 = 0x0007_FFE0;
@@ -290,23 +315,89 @@ fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, numbers
             // Everything else that is not floating-point or vector arithmetic writes `rd`.
             pages &= !(1 << rd);
         }
-        // One multiplication a word; the rotation carries high bits back into the low ones.
-        // The number in an `add` or `sub` of an immediate, in a load or store at an offset,
-        // and in one of a pair.
-        if !numbers {
-            if word & 0x1F00_0000 == 0x1100_0000 || word & 0x3B00_0000 == 0x3900_0000 {
-                blank |= LOW_12;
-            } else if word & 0x3A00_0000 == 0x2800_0000 {
-                blank |= 0x003F_8000;
+        if !numbers || found.is_some() {
+            let number = aarch64_number(word);
+            if !numbers {
+                blank |= number.map_or(0, |(field, _)| field);
+            } else if let (Some((field, value)), Some(found)) = (number, found.as_deref_mut())
+                && field & blank == 0
+            {
+                found(value);
             }
         }
         let word = match inside {
-            Some((field, ordinal)) => u64::from(word & !field) ^ u64::from(ordinal) << 32,
+            Some((field, ordinal)) => u64::from(word & !(field | blank)) ^ u64::from(ordinal) << 32,
             None => u64::from(word & !blank),
         };
-        hash = (hash.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        feed(&mut hash, word);
     }
     Some(hash)
+}
+
+/// The number an AArch64 instruction holds: the bits it takes, and the number as the instruction
+/// uses it. A test of one bit and a field of a register give the bits they pick as a mask, as C
+/// would write the flag.
+fn aarch64_number(word: u32) -> Option<(u32, i128)> {
+    let bits = |low: u32, count: u32| word >> low & ((1 << count) - 1);
+    let signed = |low: u32, count: u32| i128::from(sign_extend(bits(low, count), count));
+    // Of a 64-bit register rather than its low half.
+    let wide = word >> 31 == 1;
+    let vector = word >> 26 & 1 == 1;
+    Some(if word & 0x1F00_0000 == 0x1100_0000 {
+        // `add` and `sub` of an immediate, `cmp` among them.
+        (0x007F_FC00, i128::from(bits(10, 12)) << (12 * bits(22, 1)))
+    } else if word & 0x3B00_0000 == 0x3900_0000 {
+        // A load or store at an unsigned offset, counted in what it moves.
+        let scale = if vector && bits(23, 1) == 1 { 4 } else { word >> 30 };
+        (0x003F_FC00, i128::from(bits(10, 12)) << scale)
+    } else if word & 0x3B20_0000 == 0x3800_0000 {
+        // At a signed offset in bytes, or one that moves the base.
+        (0x001F_F000, signed(12, 9))
+    } else if word & 0x3A00_0000 == 0x2800_0000 {
+        // Of a pair.
+        let scale = if vector { 2 + (word >> 30) } else { 2 + (word >> 31) };
+        (0x003F_8000, signed(15, 7) << scale)
+    } else if word & 0x1F80_0000 == 0x1280_0000 {
+        // `movz`, `movn`, which moves the complement, and `movk`.
+        let value = u64::from(bits(5, 16)) << (16 * bits(21, 2));
+        let value = if bits(29, 2) == 0 { !value } else { value };
+        (0x007F_FFE0, i128::from(if wide { value } else { value & 0xFFFF_FFFF }))
+    } else if word & 0x1F80_0000 == 0x1200_0000 {
+        // `and`, `orr`, `eor` and `tst` of a mask: a run of ones, rotated within an element that
+        // repeats over the register.
+        let size = 1 << (bits(22, 1) << 6 | !bits(10, 6) & 0x3F).checked_ilog2()?;
+        let (ones, rotation) = (bits(10, 6) & (size - 1), bits(16, 6) & (size - 1));
+        let run = u64::MAX >> (63 - ones);
+        let element = if rotation == 0 { run } else { run >> rotation | run << (size - rotation) };
+        let element = element & u64::MAX >> (64 - size);
+        let value = (0..64 / size).fold(0, |value, index| value | element << (index * size));
+        (0x007F_FC00, i128::from(if wide { value } else { value & 0xFFFF_FFFF }))
+    } else if word & 0x1F80_0000 == 0x1300_0000 {
+        // Bitfields: a shift by a constant, or a field taken from or put into a register. One
+        // that extends a byte, a halfword or a word is a conversion and holds no number.
+        let (size, rotation, last) = (if wide { 64 } else { 32 }, bits(16, 6), bits(10, 6));
+        if rotation == 0 && matches!(last, 7 | 15 | 31) || rotation.max(last) >= size {
+            return None;
+        }
+        let value = if last == size - 1 {
+            i128::from(rotation)
+        } else if last + 1 == rotation {
+            i128::from(size - rotation)
+        } else if last >= rotation {
+            mask(rotation, last - rotation + 1)
+        } else {
+            mask(size - rotation, last + 1)
+        };
+        (0x003F_FC00, value)
+    } else if word & 0x7E00_0000 == 0x3600_0000 {
+        // `tbz` and `tbnz`.
+        (0x80F8_0000, 1 << (bits(31, 1) << 5 | bits(19, 5)))
+    } else if word & 0x3FE0_0800 == 0x3A40_0800 {
+        // `ccmp` and `ccmn` of an immediate.
+        (0x001F_0000, i128::from(bits(16, 5)))
+    } else {
+        return None;
+    })
 }
 
 /// The instructions of an ARM function's `body` in order, each A32 or Thumb as the image says,
@@ -364,12 +455,13 @@ fn arm_instructions(image: &Image, body: &[(u64, u64)]) -> Option<Vec<Decoded<ar
     Some(decoded)
 }
 
-/// The body and shape hashes of a 32-bit ARM function, see [`hashes`]. Blanked are the offsets
-/// of calls, and of branches, `ADR` and literal loads that reach outside the range of the body
-/// they are in, and the halves of a `MOVW` and `MOVT` pair that form an address. A literal
-/// load is hashed with what it loads, blanked where that is an address, and the shape without
-/// it.
-fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)]) -> Option<(u64, u64)> {
+/// The shape hash of a 32-bit ARM function, see [`hashes`], whose numbers go to `found`, with
+/// `None` for an address as [`numbers`] has it. Blanked are the offsets of calls, and of
+/// branches and `ADR` that reach outside the range of the body they are in. Inside it, the
+/// instruction they reach is told by how many come before it, since the encoding of a number
+/// moves everything after it. A literal load is told by what it loads and not by where the
+/// pool has it.
+fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], found: &mut dyn FnMut(Option<i128>)) -> Option<u64> {
     let decoded = arm_instructions(image, body)?;
     // The ranges of a body may move apart: a tail the analysis took for part of the function.
     let leaves = |at: u64, target: u64| !body.iter().any(|&(start, end)| (start..end).contains(&at) && (start..end).contains(&target));
@@ -418,82 +510,119 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)]) 
         };
         if top { (0..index).rev().find_map(step)? } else { (index + 1..moves.len()).find_map(step)? }
     };
-    let mut halves = vec![false; decoded.len()];
-    for (index, half) in moves.iter().enumerate() {
-        let Some((register, value, top)) = *half else { continue };
-        let Some((partner, other)) = partner(index, register, top) else { continue };
-        let (high, low, top_index) = if top { (value, other, index) } else { (other, value, partner) };
-        if is_address(high << 16 | low, top_index, register) {
-            (halves[index], halves[partner]) = (true, true);
+    // What the half at an index stands for: the number or address of its pair, or its own bits.
+    // Nothing for a `MOVW` whose `MOVT` stands for them both.
+    let half = |index: usize, register: usize, value: u32, top: bool| {
+        let Some((other, paired)) = partner(index, register, top) else { return Some(Some(i128::from(if top { value << 16 } else { value }))) };
+        if !top && partner(other, register, true).is_some_and(|(low, _)| low == index) {
+            return None;
         }
-    }
+        let whole = if top { value << 16 | paired } else { paired << 16 | value };
+        Some((!is_address(whole, index.max(other), register)).then_some(i128::from(whole)))
+    };
 
-    let (mut body_hash, mut shape_hash) = (0u64, 0u64);
-    let feed = |hash: &mut u64, value: u64| *hash = (hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mut shape = 0u64;
     for (index, one) in decoded.iter().enumerate() {
-        let leaves = |target| leaves(one.addr, target);
-        let (bits, (address, number)) = match one.insn {
-            Some(arm::Insn::A32(insn)) => (insn.word, a32_blank(insn, &leaves, halves[index])),
-            Some(arm::Insn::Thumb(insn)) => (u32::from(insn.hw1) | u32::from(insn.hw2) << 16, thumb_blank(insn, &leaves, halves[index])),
-            None => (image.bytes_from(one.addr)?.iter().take(usize::from(one.len)).fold(0, |word, &byte| word << 8 | u32::from(byte)), (0, 0)),
+        let (bits, held) = match one.insn {
+            Some(arm::Insn::A32(insn)) => (insn.word, a32_held(insn)),
+            Some(arm::Insn::Thumb(insn)) => (u32::from(insn.hw1) | u32::from(insn.hw2) << 16, thumb_held(insn)),
+            None => (image.bytes_from(one.addr)?.iter().take(usize::from(one.len)).fold(0, |word, &byte| word << 8 | u32::from(byte)), Held::Nothing),
         };
-        let length = u64::from(one.len) << 32;
-        feed(&mut body_hash, u64::from(bits & !address) | length);
-        feed(&mut shape_hash, u64::from(bits & !(address | number)) | length);
-        // What a literal load reads: a number, or an address.
-        if let Some(((at, to), word)) = one.insn.and_then(arm::Insn::literal) {
-            let Some(loaded) = image.bytes_from(at).and_then(|data| data.get(..(to - at) as usize)) else { continue };
-            let value = loaded.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte));
-            let address = word.is_some_and(|register| pointer_slots.contains_key(&at) || is_address(value as u32, index, register));
-            feed(&mut body_hash, if address { 1 << 63 } else { value });
-        }
+        let field = match held {
+            Held::Nothing => 0,
+            Held::Place { field, target, call } => {
+                if !call && !leaves(one.addr, target) {
+                    feed(&mut shape, decoded.partition_point(|one| one.addr < target) as u64);
+                }
+                field
+            }
+            // What a literal load reads: a number, or an address.
+            Held::Literal { field, at: (at, to), register } => {
+                let loaded = image.bytes_from(at).and_then(|data| data.get(..to.checked_sub(at)? as usize));
+                let value = loaded.map(|loaded| loaded.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte)));
+                let address = |value: u64| register.is_some_and(|register| pointer_slots.contains_key(&at) || is_address(value as u32, index, register));
+                found(value.filter(|&value| !address(value)).map(i128::from));
+                field
+            }
+            Held::Number { field, value } => {
+                match moves[index] {
+                    Some((register, value, top)) => half(index, register, value, top).into_iter().for_each(&mut *found),
+                    None => found(Some(value)),
+                }
+                field
+            }
+        };
+        feed(&mut shape, u64::from(bits & !field) | u64::from(one.len) << 32);
     }
-    Some((body_hash, shape_hash))
+    Some(shape)
 }
 
-/// The bits of an A32 instruction that hold an address, which [`arm`] leaves out, and those
-/// that hold a number, which the shape leaves out too. `half` says the instruction is half of
-/// a pair that forms an address.
-fn a32_blank(insn: A32, leaves: &dyn Fn(u64) -> bool, half: bool) -> (u32, u32) {
+/// What a 32-bit ARM instruction holds beside the operation and its registers, and the bits
+/// that hold it.
+enum Held {
+    Nothing,
+    /// The offset of what a branch, a call or an `ADR` reaches.
+    Place { field: u32, target: u64, call: bool },
+    /// The offset of the data a PC-relative load reads, and the register that gets it when it
+    /// is a word.
+    Literal { field: u32, at: (u64, u64), register: Option<usize> },
+    /// A constant or the offset of a load or store, as the instruction uses it.
+    Number { field: u32, value: i128 },
+}
+
+/// The bits a field of a register covers.
+fn mask(low: u32, width: u32) -> i128 {
+    ((1 << width) - 1) << low
+}
+
+fn a32_held(insn: A32) -> Held {
     let word = insn.word;
-    let address = |leaves: bool, field: u32| (if leaves { field } else { 0 }, 0);
+    let bits = |low: u32, count: u32| word >> low & ((1 << count) - 1);
     if let Some((target, transfer)) = insn.direct() {
         // `BLX` to a label keeps a bit of its offset where the condition would be.
-        return address(transfer == Transfer::Call || leaves(target), if word >> 28 == 15 { 0x01FF_FFFF } else { 0x00FF_FFFF });
+        return Held::Place { field: if word >> 28 == 15 { 0x01FF_FFFF } else { 0x00FF_FFFF }, target, call: transfer == Transfer::Call };
     }
-    if let Some((at, _)) = insn.literal_range() {
+    if let Some((at, register)) = arm::Insn::A32(insn).literal() {
         // The offset and which way it goes: twelve bits, eight of a halfword or `VLDR`.
-        let field = match word >> 25 & 7 {
+        let field = match bits(25, 3) {
             0b010 => 0x0080_0FFF,
             0b000 => 0x0080_0F0F,
             _ => 0x0080_00FF,
         };
-        return address(leaves(at), field);
+        return Held::Literal { field, at, register };
     }
     if let Some((_, target)) = insn.adr() {
         // The offset and whether it is added or taken away.
-        return address(leaves(target), 0x01E0_0FFF);
+        return Held::Place { field: 0x01E0_0FFF, target, call: false };
     }
-    if insn.move_half().is_some() {
-        return if half { (0x000F_0FFF, 0) } else { (0, 0x000F_0FFF) };
+    if let Some((_, value, _)) = insn.move_half() {
+        return Held::Number { field: 0x000F_0FFF, value: value.into() };
     }
-    // The constant of a data-processing instruction, and the offset of a load or store.
-    let number = if word >> 25 & 1 == 1 && insn.data_processing().is_some() || word >> 25 & 7 == 0b010 && insn.transfer().is_some() {
-        0xFFF
-    } else if word >> 25 & 7 == 0 && word >> 22 & 1 == 1 && insn.transfer().is_some() {
-        0xF0F
-    } else {
-        0
+    if word >> 28 == 15 {
+        return Held::Nothing;
+    }
+    let below = |offset: u32| if bits(23, 1) == 1 { i128::from(offset) } else { -i128::from(offset) };
+    let (field, value) = match (insn.data_processing(), bits(25, 3)) {
+        (Some((.., Operand::Immediate(value))), _) => (0xFFF, value.into()),
+        // `LSL`, `LSR`, `ASR` and `ROR` of a constant.
+        (Some((13, ..)), _) if bits(4, 1) == 0 && bits(7, 5) != 0 => (0xF80, bits(7, 5).into()),
+        // Loads and stores at an offset, and of a floating-point register.
+        (None, 0b010) => (0x0080_0FFF, below(bits(0, 12))),
+        (None, 0b000) if bits(22, 1) == 1 && insn.transfer().is_some() => (0x0080_0F0F, below(bits(8, 4) << 4 | bits(0, 4))),
+        (None, 0b110) if bits(24, 1) == 1 && bits(21, 1) == 0 && bits(9, 3) == 0b101 => (0x0080_00FF, below(bits(0, 8) * 4)),
+        // `SBFX` and `UBFX`; `BFI` and `BFC`.
+        (None, 0b011) if word & 0x0FA0_0070 == 0x07A0_0050 => (0x001F_0F80, mask(bits(7, 5), bits(16, 5) + 1)),
+        (None, 0b011) if word & 0x0FE0_0070 == 0x07C0_0010 => (0x001F_0F80, mask(bits(7, 5), (bits(16, 5) + 1).saturating_sub(bits(7, 5)))),
+        _ => return Held::Nothing,
     };
-    (0, number)
+    Held::Number { field, value }
 }
 
-/// The same as [`a32_blank`] for a Thumb instruction, its first halfword low and its second
-/// high.
-fn thumb_blank(insn: thumb::Insn, leaves: &dyn Fn(u64) -> bool, half: bool) -> (u32, u32) {
+/// The same as [`a32_held`] for a Thumb instruction, its first halfword low in the bits and its
+/// second high.
+fn thumb_held(insn: thumb::Insn) -> Held {
     let (hw1, hw2) = (u32::from(insn.hw1), u32::from(insn.hw2));
     let both = |first: u32, second: u32| first | second << 16;
-    let address = |leaves: bool, field: u32| (if leaves { field } else { 0 }, 0);
     if let Some((target, transfer)) = insn.direct() {
         let field = match (insn.wide(), hw1 >> 11) {
             (false, 0b11100) => 0x07FF,
@@ -504,49 +633,71 @@ fn thumb_blank(insn: thumb::Insn, leaves: &dyn Fn(u64) -> bool, half: bool) -> (
             (true, _) if hw2 & 0x5000 == 0 => both(0x043F, 0x2FFF),
             (true, _) => both(0x07FF, 0x2FFF),
         };
-        return address(transfer == Transfer::Call || leaves(target), field);
+        return Held::Place { field, target, call: transfer == Transfer::Call };
     }
-    if let Some((at, _)) = insn.literal_range() {
+    if let Some((at, register)) = arm::Insn::Thumb(insn).literal() {
         let field = match insn.wide() {
             false => 0x00FF,
             // LDRD and VLDR count in words, eight bits of them.
             true if matches!(hw1 & 0xFF7F, 0xE95F | 0xED1F | 0xED5F) => both(0x0080, 0x00FF),
             true => both(0x0080, 0x0FFF),
         };
-        return address(leaves(at), field);
+        return Held::Literal { field, at, register };
     }
     if let Some((_, target)) = insn.adr() {
-        return address(leaves(target), if insn.wide() { both(0x04A0, 0x70FF) } else { 0x00FF });
+        return Held::Place { field: if insn.wide() { both(0x04A0, 0x70FF) } else { 0x00FF }, target, call: false };
     }
-    if insn.move_half().is_some() {
-        let field = both(0x040F, 0x70FF);
-        return if half { (field, 0) } else { (0, field) };
+    if let Some((_, value, _)) = insn.move_half() {
+        return Held::Number { field: both(0x040F, 0x70FF), value: value.into() };
     }
-    // The constants of data-processing instructions and the offsets of loads and stores.
-    let number = if !insn.wide() {
+    let below = |up: bool, offset: u32| if up { i128::from(offset) } else { -i128::from(offset) };
+    // The shift, or the lowest bit of a field, of the 32-bit forms.
+    let low = hw2 >> 10 & 0x1C | hw2 >> 6 & 3;
+    let (field, value) = if !insn.wide() {
+        let (five, eight) = (hw1 >> 6 & 0x1F, hw1 & 0xFF);
         match hw1 >> 11 {
-            // MOV, CMP, ADD and SUB of eight bits; loads and stores at SP; ADD Rd, SP.
-            0b00100..=0b00111 | 0b10010 | 0b10011 | 0b10101 => 0x00FF,
-            // Loads and stores at five bits of offset.
-            0b01100..=0b10001 => 0x07C0,
+            // LSL, LSR and ASR; LSL of nothing is MOVS of a register.
+            0b00000..=0b00010 if five != 0 => (0x07C0, five.into()),
             // ADD and SUB of three bits.
-            0b00011 if hw1 & 0x0400 != 0 => 0x01C0,
+            0b00011 if hw1 & 0x0400 != 0 => (0x01C0, (five & 7).into()),
+            // MOV, CMP, ADD and SUB of eight bits.
+            0b00100..=0b00111 => (0x00FF, eight.into()),
+            // Loads and stores at five bits of offset: of a word, a byte, a halfword.
+            0b01100 | 0b01101 => (0x07C0, (five * 4).into()),
+            0b01110 | 0b01111 => (0x07C0, five.into()),
+            0b10000 | 0b10001 => (0x07C0, (five * 2).into()),
+            // Loads and stores at SP; ADD Rd, SP.
+            0b10010 | 0b10011 | 0b10101 => (0x00FF, (eight * 4).into()),
             // ADD SP and SUB SP.
-            0b10110 if hw1 & 0x0F00 == 0 => 0x007F,
-            _ => 0,
+            0b10110 if hw1 & 0x0F00 == 0 => (0x007F, ((hw1 & 0x7F) * 4).into()),
+            _ => return Held::Nothing,
         }
     } else if hw1 >> 11 == 0b11110 && hw2 & 0x8000 == 0 {
-        both(0x0400, 0x70FF)
+        let value = match hw1 >> 4 & 0x1F {
+            // A constant that is spread over the word, or ADDW and SUBW of twelve bits.
+            operation if hw1 & 0x0200 == 0 || matches!(operation, 0b00000 | 0b01010) => insn.immediate().into(),
+            // SBFX and UBFX; BFI and BFC.
+            0b10100 | 0b11100 => mask(low, (hw2 & 0x1F) + 1),
+            0b10110 => mask(low, ((hw2 & 0x1F) + 1).saturating_sub(low)),
+            _ => return Held::Nothing,
+        };
+        (both(0x0400, 0x70FF), value)
+    } else if hw1 & 0xFFEF == 0xEA4F && low != 0 {
+        // Shifts by a constant.
+        (both(0, 0x70C0), low.into())
     } else if hw1 & 0xFE80 == 0xF880 {
         // Loads and stores of twelve bits of offset, signed loads too.
-        both(0, 0x0FFF)
-    } else if hw1 & 0xFE00 == 0xF800 && hw2 & 0x0800 != 0 || hw1 & 0xFE40 == 0xE840 && hw1 & 0x0120 != 0 {
-        // Of eight bits, and LDRD and STRD.
-        both(0, 0x00FF)
+        (both(0, 0x0FFF), (hw2 & 0x0FFF).into())
+    } else if hw1 & 0xFE00 == 0xF800 && hw2 & 0x0800 != 0 {
+        // Of eight bits.
+        (both(0, 0x00FF), below(hw2 & 0x0200 != 0, hw2 & 0xFF))
+    } else if hw1 & 0xFE40 == 0xE840 && hw1 & 0x0120 != 0 || hw1 & 0xFF20 == 0xED00 && hw2 & 0x0E00 == 0x0A00 {
+        // LDRD and STRD, VLDR and VSTR.
+        (both(0x0080, 0x00FF), below(hw1 & 0x0080 != 0, (hw2 & 0xFF) * 4))
     } else {
-        0
+        return Held::Nothing;
     };
-    (0, number)
+    Held::Number { field, value }
 }
 
 /// Known fingerprints and the library function each belongs to: a table that is searched where
@@ -667,7 +818,7 @@ mod tests {
     fn fingerprint_of(words: &[u32], start: u64) -> Option<u64> {
         let padding = (0..MIN_WORDS as u32).map(|n| 0xD280_0000 | n << 5);
         let bytes: Vec<u8> = words.iter().copied().chain(padding).flat_map(u32::to_le_bytes).collect();
-        aarch64(&bytes, start, start + bytes.len() as u64, Some(MIN_WORDS), true)
+        aarch64(&bytes, start, start + bytes.len() as u64, Some(MIN_WORDS), true, None)
     }
 
     #[test]
@@ -894,6 +1045,76 @@ mod tests {
         assert_ne!(hashes(0x1234), hashes(0x1238));
         // Numbers that would be addresses in code linked to one address.
         assert_ne!(hashes(0x1_0004), hashes(0x1_0008));
+    }
+
+    /// The numbers of `code` alone in an image, at an address where they are none of its own.
+    fn numbers_of(machine: Machine, code: Vec<u8>) -> Vec<Option<i128>> {
+        let end = 0x40_0000 + code.len() as u64;
+        let text = Section { name: ".text".into(), addr: 0x40_0000, data: code, file_offset: None, executable: true, writable: false };
+        numbers(&Image::bare(String::new(), Format::Elf, machine, 0x40_0000, vec![text]), &FxHashMap::default(), &[(0x40_0000, end)])
+    }
+
+    #[test]
+    fn numbers_come_out_as_the_instructions_use_them() {
+        let words = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+        let halfwords = |halfwords: &[u16]| halfwords.iter().flat_map(|half| half.to_le_bytes()).collect::<Vec<u8>>();
+        let some = |numbers: &[i128]| numbers.iter().copied().map(Some).collect::<Vec<_>>();
+
+        let aarch64 = words(&[
+            0x5280_4701, // mov w1, #568
+            0x9280_0021, // mov x1, #-2
+            0x72A0_0241, // movk w1, #18, lsl #16
+            0x9140_0420, // add x0, x1, #1, lsl #12
+            0xF940_2020, // ldr x0, [x1, #64]
+            0xB85F_C020, // ldur w0, [x1, #-4]
+            0xA9BF_07E0, // stp x0, x1, [sp, #-16]!
+            0x1218_1C20, // and w0, w1, #0xff00
+            0x3208_9FE1, // mov w1, #0xff00ff00
+            0x3648_0041, // tbz w1, #9, 8 bytes on
+            0x5303_1020, // ubfx w0, w1, #3, #2
+            0xD37D_F020, // lsl x0, x1, #3
+            0x5300_1C20, // uxtb w0, w1
+            0x7A47_0800, // ccmp w0, #7, #0, eq
+        ]);
+        assert_eq!(numbers_of(Machine::Aarch64, aarch64), some(&[568, 0xFFFF_FFFF_FFFF_FFFE, 0x12_0000, 0x1000, 64, -4, -16, 0xFF00, 0xFF00_FF00, 1 << 9, 0b11000, 3, 7]));
+
+        let a32 = words(&[
+            0xE300_1239, // movw r1, #569
+            0xE3A0_2F8E, // mov r2, #568
+            0xE511_0004, // ldr r0, [r1, #-4]
+            0xE350_0801, // cmp r0, #0x10000
+            0xE7E1_01D1, // ubfx r0, r1, #3, #2
+            0xE1A0_0E01, // lsl r0, r1, #28
+            0xED91_0B04, // vldr d0, [r1, #16]
+            0xE1D1_01B2, // ldrh r0, [r1, #18]
+        ]);
+        assert_eq!(numbers_of(Machine::Arm, a32), some(&[569, 568, -4, 0x1_0000, 0b11000, 28, 16, 18]));
+
+        let thumb = halfwords(&[
+            0x2139, // movs r1, #57
+            0xF44F, 0x710E, // mov.w r1, #568
+            0xF240, 0x2139, // movw r1, #569
+            0x6848, // ldr r0, [r1, #4]
+            0xF8D1, 0x0080, // ldr.w r0, [r1, #128]
+            0xF851, 0x0C04, // ldr r0, [r1, #-4]
+            0xE96D, 0x0104, // strd r0, r1, [sp, #-16]!
+            0x071B, // lsls r3, r3, #28
+            0xB004, // add sp, #16
+            0xF3C1, 0x00C1, // ubfx r0, r1, #3, #2
+            0xF001, 0x10FF, // and r0, r1, #0xff00ff
+        ]);
+        assert_eq!(numbers_of(Machine::Thumb, thumb), some(&[57, 568, 569, 4, 128, -4, -16, 28, 16, 0b11000, 0xFF_00FF]));
+    }
+
+    #[test]
+    fn numbers_of_two_halves_and_of_pools_are_whole_and_addresses_are_none() {
+        // ldr r0, [pc, #8]; movw r1; movt r1; bx lr; and the pool word.
+        let code = |pair: u32, pooled: u32| {
+            let words = [0xE59F_0008, a32_half(1, pair, false), a32_half(1, pair >> 16, true), 0xE12F_FF1E, pooled];
+            words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<u8>>()
+        };
+        assert_eq!(numbers_of(Machine::Arm, code(0x1234_5678, 0x1_0001)), [Some(0x1_0001), Some(0x1234_5678)]);
+        assert_eq!(numbers_of(Machine::Arm, code(0x40_0004, 0x40_0008)), [None, None]);
     }
 
     #[test]

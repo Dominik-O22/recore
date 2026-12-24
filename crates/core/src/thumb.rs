@@ -192,6 +192,13 @@ impl Insn {
         (self.hw1 & 0xFF7F == 0xF85F).then(|| self.rt())
     }
 
+    /// The constant of a 32-bit data-processing instruction: a modified immediate, or the twelve
+    /// bits of `ADDW` and `SUBW`.
+    pub(crate) fn immediate(self) -> u32 {
+        let imm12 = u32::from(self.hw1 >> 10 & 1) << 11 | u32::from(self.hw2 >> 12 & 7) << 8 | u32::from(self.hw2 & 0xFF);
+        if self.hw1 & 0x0200 == 0 { expand_immediate(imm12) } else { imm12 }
+    }
+
     /// `ADR` and `ADR.W`: the register and the address it gets.
     pub(crate) fn adr(self) -> Option<(usize, u64)> {
         let pc = aligned_pc(self.addr);
@@ -263,8 +270,7 @@ impl Insn {
                 _ => None,
             };
         }
-        let imm12 = u32::from(self.hw1 >> 10 & 1) << 11 | u32::from(self.hw2 >> 12 & 7) << 8 | u32::from(self.hw2 & 0xFF);
-        (self.hw1 & 0xFBF0 == 0xF1B0 && self.hw2 & 0x8F00 == 0x0F00).then(|| (self.rn(), expand_immediate(imm12)))
+        (self.hw1 & 0xFBF0 == 0xF1B0 && self.hw2 & 0x8F00 == 0x0F00).then(|| (self.rn(), self.immediate()))
     }
 
     /// Whether the instruction may set the condition flags. Those that cannot are loads and
@@ -539,8 +545,7 @@ impl State {
                 if modified && flags && insn.rd() == PC && matches!(operation, 0b0000 | 0b0100 | 0b1000 | 0b1101) {
                     return;
                 }
-                let imm12 = u32::from(hw1 >> 10 & 1) << 11 | u32::from(hw2 >> 12 & 7) << 8 | u32::from(hw2 & 0xFF);
-                let value = if modified && operation == 0b0010 && rn == PC { Value::Const(expand_immediate(imm12)) } else { Value::Unknown };
+                let value = if modified && operation == 0b0010 && rn == PC { Value::Const(insn.immediate()) } else { Value::Unknown };
                 self.set(insn.rd(), value);
             }
             // Branches and other control: of these only MRS writes a register.

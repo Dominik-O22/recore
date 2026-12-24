@@ -516,13 +516,14 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         writeln!(out, "\nchanged in numbers only, {}{}: the same instructions with other constants or offsets, as when a structure gained a field or an assertion moved to another line of the source; after each, the numbers that differ, before -> after", renumbered.len(), shown(renumbered.len(), limit))?;
         let slots = |program: &Program| -> FxHashMap<u64, u64> { program.image.relative_targets.iter().copied().collect() };
         let (old_slots, new_slots) = (slots(old), slots(new));
-        // The numbers of a function's code, in order over all of its body.
-        let numbers = |program: &Program, slots: &FxHashMap<u64, u64>, entry: u64| -> Vec<u64> {
-            program.body(entry).into_iter().flat_map(|(start, end)| recore::signature::numbers(&program.image, slots, start, end)).collect()
+        let numbers = |program: &Program, slots: &FxHashMap<u64, u64>, entry: u64| recore::signature::numbers(&program.image, slots, &program.body(entry));
+        let number = |number: &Option<i128>| match number {
+            Some(number) => format!("{}{:#x}", if *number < 0 { "-" } else { "" }, number.unsigned_abs()),
+            None => "an address".to_string(),
         };
         for pair in renumbered.iter().take(limit) {
             let (before, after) = (numbers(old, &old_slots, pair.old), numbers(new, &new_slots, pair.new));
-            let differ: Vec<String> = if before.len() == after.len() { before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, b)| format!("{a:#x} -> {b:#x}")).collect() } else { Vec::new() };
+            let differ: Vec<String> = if before.len() == after.len() { before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, b)| format!("{} -> {}", number(a), number(b))).collect() } else { Vec::new() };
             let listed = differ.iter().take(NUMBERS).cloned().collect::<Vec<_>>().join(", ");
             writeln!(out, "{} -> {}  {listed}{}", old.label(pair.old), new.label(pair.new), cut(NUMBERS, differ.len(), "", &format!("`diff` with `function` {:#x} shows the C", pair.old)))?;
         }
