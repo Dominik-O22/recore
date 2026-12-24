@@ -403,7 +403,7 @@ fn completed_address(insn: &Insn, state: &State, image: &Image) -> Option<u32> {
     match insn {
         Insn::Thumb(insn) => match pc_sum_thumb(insn) {
             Some(rd) => constant(rd).map(|offset| offset.wrapping_add(insn.addr as u32 + 4)),
-            None if insn.adr().is_some() || !absolute && (insn.literal_word_register().is_some() || insn.move_half().is_some()) => None,
+            None if !absolute || insn.adr().is_some() => None,
             None => Thumb::completed_address(insn, state),
         },
         Insn::A32(insn) => {
@@ -762,6 +762,9 @@ impl Arch for Arm {
             Insn::A32(insn) => return flow_a32(*insn, state),
             Insn::Thumb(insn) => insn,
         };
+        if !insn.may_transfer() {
+            return None;
+        }
         // BX and BLX of an address that has no Thumb bit go to A32 code, which a Cortex-M has
         // not.
         if let Some((3, _, rm)) = insn.high()
