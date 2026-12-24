@@ -955,7 +955,9 @@ mod tests {
             // 0x4018: b 0x4018.
             0x1400_0000,
         ];
-        assert_eq!(analyze_from(0x4004, &words, &[0x400c]).noreturn_calls, [0x4000]);
+        let analysis = analyze_from(0x4004, &words, &[0x400c]);
+        assert_eq!(analysis.noreturn_calls, [0x4000]);
+        assert_eq!(analysis.functions[0].ranges, [(0x4004, 0x400c), (0x4000, 0x4004)]);
     }
 
     #[test]

@@ -626,14 +626,6 @@ impl<'a, A: Arch> Explorer<'a, A> {
                 };
                 after_call = false;
                 self.regions[index].cover(offset, usize::from(decoded.len.max(1)));
-                if is_rewritten(flags) && let Some(target) = self.image.jump_label(decoded.addr) {
-                    self.regions[index].flags[offset] |= STEERS;
-                    if !speculative {
-                        self.jumps.push((decoded.addr, target));
-                    }
-                    self.queue(Pending { addr: target, state, trusted, speculative });
-                    continue;
-                }
                 if let Some((start, end)) = A::literal(insn, &state).filter(|_| !speculative) {
                     self.mark_literal(start, end);
                 }
@@ -646,6 +638,14 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     }
                     if A::is_padding(insn) {
                         self.regions[index].flags[offset] |= PADS;
+                        if is_rewritten(flags) && let Some(target) = self.image.jump_label(decoded.addr) {
+                            self.regions[index].flags[offset] |= STEERS;
+                            if !speculative {
+                                self.jumps.push((decoded.addr, target));
+                            }
+                            self.queue(Pending { addr: target, state, trusted, speculative });
+                            continue;
+                        }
                     }
                     if let Some((base, data)) = A::based_data_address(insn, &state) {
                         let from_image_base = self.image.base != 0 && base == self.image.base;
@@ -692,7 +692,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                 self.regions[index].flags[offset] |= STEERS;
                 // As [`crate::arch::flow_at`] says.
                 let flow = match flow {
-                    Flow::Jump(target) if is_rewritten(flags) => Flow::Branch(target),
+                    Flow::Jump(target) if is_rewritten(flags) => Flow::Branch(self.image.jump_label(decoded.addr).unwrap_or(target)),
                     flow => flow,
                 };
                 // A call or jump through a variable reads it, as an instruction that loads it
