@@ -63,13 +63,13 @@ pub fn fingerprint(image: &Image, pointer_slots: &FxHashMap<u64, u64>, start: u6
     match image.machine {
         Machine::X86 => x86(32, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), true, None),
         Machine::X86_64 => x86(64, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), true, None),
-        Machine::Aarch64 => aarch64(bytes, start, end, Some(MIN_WORDS), true, None),
+        Machine::Aarch64 => aarch64(bytes, start, end, Some(MIN_WORDS), None).map(|(body, _)| body),
         Machine::I8051 | Machine::Thumb | Machine::Arm => None,
     }
 }
 
-/// Hashes the code `bytes` holds from `start` to `end`, with its numbers or without them.
-type RangeHash<'a> = dyn Fn(&[u8], u64, u64, bool) -> Option<u64> + 'a;
+/// Hashes the code `bytes` holds from `start` to `end`, with its numbers and without them.
+type RangeHash<'a> = dyn Fn(&[u8], u64, u64) -> Option<(u64, u64)> + 'a;
 
 /// Two fingerprints of the code of a function's `body`, its ranges in order, however short it
 /// is. The first, of its body, is equal for two builds of one function that differ only in
@@ -81,11 +81,16 @@ type RangeHash<'a> = dyn Fn(&[u8], u64, u64, bool) -> Option<u64> + 'a;
 /// by itself. `None` where the code cannot be read or its machine is not hashed, which is the
 /// 8051's.
 pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)]) -> Option<(u64, u64)> {
-    let x86_range = |bits| move |bytes: &[u8], start, end, numbers| x86(bits, bytes, pointer_slots, start, end, None, numbers, None);
+    let x86_range = |bits| {
+        move |bytes: &[u8], start, end| {
+            let hash = |numbers| x86(bits, bytes, pointer_slots, start, end, None, numbers, None);
+            Some((hash(true)?, hash(false)?))
+        }
+    };
     let range: &RangeHash = match image.machine {
         Machine::X86 => &x86_range(32),
         Machine::X86_64 => &x86_range(64),
-        Machine::Aarch64 => &|bytes, start, end, numbers| aarch64(bytes, start, end, None, numbers, None),
+        Machine::Aarch64 => &|bytes, start, end| aarch64(bytes, start, end, None, None),
         // As one, since a `MOVW` and its `MOVT` may lie on either side of a jump table that
         // splits the body. The numbers and the shape are all the body holds, so two that share a
         // shape and not a body differ in a number that [`numbers`] gives.
@@ -100,7 +105,8 @@ pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, 
     };
     body.iter().try_fold((0, 0), |(body, shape): (u64, u64), &(start, end)| {
         let bytes = image.bytes_from(start)?.get(..end.checked_sub(start)? as usize)?;
-        Some((body.rotate_left(17) ^ range(bytes, start, end, true)?, shape.rotate_left(17) ^ range(bytes, start, end, false)?))
+        let (range_body, range_shape) = range(bytes, start, end)?;
+        Some((body.rotate_left(17) ^ range_body, shape.rotate_left(17) ^ range_shape))
     })
 }
 
@@ -122,7 +128,7 @@ pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64,
         }
         Machine::Aarch64 => {
             for (bytes, start, end) in body.iter().filter_map(range) {
-                aarch64(bytes, start, end, None, true, Some(&mut keep));
+                aarch64(bytes, start, end, None, Some(&mut keep));
             }
         }
         Machine::Arm | Machine::Thumb => drop(arm(image, pointer_slots, body, &mut |number| found.push(number))),
@@ -219,8 +225,9 @@ fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64,
 /// literal loads that leave the function, the address `adr` or `adrp` forms, and the low twelve
 /// bits an `add`, load or store then adds to a page. Which registers hold a page is followed
 /// along the instructions in address order, which is all the pairing compilers emit needs.
-/// The numbers kept that `numbers` false would blank go to `found`.
-fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, numbers: bool, mut found: Option<&mut dyn FnMut(i128)>) -> Option<u64> {
+/// Gives the hash with the numbers and the one without them, which go to `found`. With a least
+/// number of words, as the tables of library functions were built, only the first is made.
+fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, mut found: Option<&mut dyn FnMut(i128)>) -> Option<(u64, u64)> {
     const OFFSET_26: u32 = 0x03FF_FFFF;
     const OFFSET_19: u32 = 0x00FF_FFE0;
     const OFFSET_14: u32 = 0x0007_FFE0;
@@ -241,7 +248,7 @@ fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, numbers
         Some(_) => Vec::new(),
         None => words().scan(0, |count, word| Some(std::mem::replace(count, *count + u32::from(word != NOP)))).collect(),
     };
-    let mut hash: u64 = 0;
+    let (mut body, mut shape) = (0, 0);
     // Bit `n` is set while register `n` holds a page address.
     let mut pages: u32 = 0;
     for (index, word) in words().enumerate() {
@@ -315,25 +322,23 @@ fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, numbers
             // Everything else that is not floating-point or vector arithmetic writes `rd`.
             pages &= !(1 << rd);
         }
-        if !numbers || found.is_some() {
-            let number = aarch64_number(word);
-            if !numbers {
-                blank |= number.map_or(0, |(field, _)| field);
-            } else if let (Some((field, value)), Some(found)) = (number, found.as_deref_mut())
-                && field & blank == 0
-            {
-                found(value);
-            }
-        }
-        // A shape does not say which instruction moves a constant, since the constant decides it.
-        let word = if !numbers && moves_constant(word) { word & 0x8000_001F | MOVZ } else { word };
-        let word = match inside {
+        let hashed = |word: u32, blank: u32| match inside {
             Some((field, ordinal)) => u64::from(word & !(field | blank)) ^ u64::from(ordinal) << 32,
             None => u64::from(word & !blank),
         };
-        feed(&mut hash, word);
+        feed(&mut body, hashed(word, blank));
+        if min_words.is_some() {
+            continue;
+        }
+        let (field, value) = aarch64_number(word).unzip();
+        if let (Some(value), Some(found)) = (value.filter(|_| field.is_some_and(|field| field & blank == 0)), found.as_deref_mut()) {
+            found(value);
+        }
+        // The shape does not say which instruction moves a constant, since the constant decides it.
+        let word = if moves_constant(word) { word & 0x8000_001F | MOVZ } else { word };
+        feed(&mut shape, hashed(word, blank | field.unwrap_or(0)));
     }
-    Some(hash)
+    Some((body, shape))
 }
 
 /// `movz` of nothing into `w0`.
@@ -517,14 +522,21 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
     // can hold, and each such move with the nearest `MOVT` after it, in either direction up to
     // one of its own kind that sets the register whatever the condition. A pair under each of
     // two conditions is then two pairs.
-    let moves: Vec<Option<(usize, u32, bool)>> = decoded.iter().map(|one| one.insn.and_then(|insn| insn.move_half().or_else(|| insn.constant().map(|(register, value)| (register, value, false))))).collect();
+    let held: Vec<Held> = decoded
+        .iter()
+        .map(|one| match one.insn {
+            Some(arm::Insn::A32(insn)) => a32_held(insn),
+            Some(arm::Insn::Thumb(insn)) => thumb_held(insn),
+            None => Held::Nothing,
+        })
+        .collect();
     let partner = |index: usize, register: usize, top: bool| {
-        let step = |other: usize| match moves[other] {
-            Some((with, value, other_top)) if with == register && other_top != top => Some(Some((other, value))),
-            Some((with, ..)) if with == register && decoded[other].insn.is_some_and(|insn| !insn.conditional()) => Some(None),
+        let step = |other: usize| match held[other] {
+            Held::Move { register: with, value, top: other_top, .. } if with == register && other_top != top => Some(Some((other, value))),
+            Held::Move { register: with, .. } if with == register && decoded[other].insn.is_some_and(|insn| !insn.conditional()) => Some(None),
             _ => None,
         };
-        if top { (0..index).rev().find_map(step)? } else { (index + 1..moves.len()).find_map(step)? }
+        if top { (0..index).rev().find_map(step)? } else { (index + 1..held.len()).find_map(step)? }
     };
     // What the half at an index stands for: the number or address of its pair, or its own bits.
     // Nothing for a `MOVW` whose `MOVT` stands for them both.
@@ -543,14 +555,14 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
     };
 
     let mut shape = 0u64;
-    for (index, one) in decoded.iter().enumerate() {
-        let (bits, held) = match one.insn {
-            Some(arm::Insn::A32(insn)) => (insn.word, a32_held(insn)),
-            Some(arm::Insn::Thumb(insn)) => (u32::from(insn.hw1) | u32::from(insn.hw2) << 16, thumb_held(insn)),
-            None => (image.bytes_from(one.addr)?.iter().take(usize::from(one.len)).fold(0, |word, &byte| word << 8 | u32::from(byte)), Held::Nothing),
+    for (index, (one, held)) in decoded.iter().zip(&held).enumerate() {
+        let bits = match one.insn {
+            Some(arm::Insn::A32(insn)) => insn.word,
+            Some(arm::Insn::Thumb(insn)) => u32::from(insn.hw1) | u32::from(insn.hw2) << 16,
+            None => image.bytes_from(one.addr)?.iter().take(usize::from(one.len)).fold(0, |word, &byte| word << 8 | u32::from(byte)),
         };
         let kept = |field: u32| u64::from(bits & !field) | u64::from(one.len) << 32;
-        let kept = match held {
+        let kept = match *held {
             Held::Nothing => kept(0),
             Held::Place { field, target, call } => {
                 if !call && !leaves(one.addr, target) {
@@ -856,7 +868,7 @@ mod tests {
     fn fingerprint_of(words: &[u32], start: u64) -> Option<u64> {
         let padding = (0..MIN_WORDS as u32).map(|n| 0xD280_0000 | n << 5);
         let bytes: Vec<u8> = words.iter().copied().chain(padding).flat_map(u32::to_le_bytes).collect();
-        aarch64(&bytes, start, start + bytes.len() as u64, Some(MIN_WORDS), true, None)
+        aarch64(&bytes, start, start + bytes.len() as u64, Some(MIN_WORDS), None).map(|(body, _)| body)
     }
 
     #[test]

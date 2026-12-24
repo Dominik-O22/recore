@@ -314,22 +314,6 @@ impl Insn {
         }
     }
 
-    /// `MOVW` and `MOVT`: the register, the 16 bits, and whether they are the top half.
-    pub(crate) fn move_half(self) -> Option<(usize, u32, bool)> {
-        match self {
-            Insn::A32(insn) => insn.move_half(),
-            Insn::Thumb(insn) => insn.move_half(),
-        }
-    }
-
-    /// `MOV`, `MVN` and `MOVW` of a constant: the register and the constant it gets.
-    pub(crate) fn constant(self) -> Option<(usize, u32)> {
-        match self {
-            Insn::A32(insn) => insn.constant(),
-            Insn::Thumb(insn) => insn.constant(),
-        }
-    }
-
     /// How the instruction reaches an address from the offset that `register` holds, if it does.
     pub(crate) fn reaches(self, register: usize) -> Option<Reach> {
         // The two registers a sum adds, and whether a load of a word reads what is there.
