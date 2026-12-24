@@ -48,6 +48,17 @@ pub struct Binary {
     /// The objects of a kernel image that hold functions, and the struct each is, read from its
     /// BTF when first asked for.
     objects: std::cell::OnceCell<recore_decomp::btf::Objects>,
+    /// The C of the function decompiled last, for the next part of one too long for an answer.
+    /// It holds until an edit.
+    last: Option<Decompiled>,
+}
+
+struct Decompiled {
+    addr: u64,
+    record: FunctionRecord,
+    c_text: String,
+    /// The same with addresses, once asked for.
+    addressed: Option<String>,
 }
 
 /// The decompiler process for the binary at `path`, started now or by its first request.
@@ -86,7 +97,7 @@ impl Binary {
         let program = Program::new(image, analysis);
         // What loading freed would otherwise be held while queries are answered.
         recore_decomp::give_back_freed_memory();
-        Ok(Binary { key, stamp, program, edits, edits_file, edits_stamp, found_names, analysis_ms, worker, objects: std::cell::OnceCell::new() })
+        Ok(Binary { key, stamp, program, edits, edits_file, edits_stamp, found_names, analysis_ms, worker, objects: std::cell::OnceCell::new(), last: None })
     }
 
     /// Changes the binary's edits as saved now, which may hold edits another process saved since
@@ -118,6 +129,7 @@ impl Binary {
             return;
         }
         self.edits = edits;
+        self.last = None;
         for (function, found) in self.program.analysis.functions.iter_mut().zip(&self.found_names) {
             function.name.clone_from(found);
         }
@@ -185,8 +197,15 @@ impl Binary {
 
     /// The C of the function at `addr` with the address of its instruction before each line.
     pub fn addressed(&mut self, addr: u64, timeout: Duration) -> Result<String> {
+        if let Some(Decompiled { addressed: Some(c_text), .. }) = self.last.as_ref().filter(|last| last.addr == addr) {
+            return Ok(c_text.clone());
+        }
         self.give_callers(addr);
-        self.worker.addressed(addr, timeout).map_err(anyhow::Error::msg)
+        let c_text = self.worker.addressed(addr, timeout).map_err(anyhow::Error::msg)?;
+        if let Some(last) = self.last.as_mut().filter(|last| last.addr == addr) {
+            last.addressed = Some(c_text.clone());
+        }
+        Ok(c_text)
     }
 
     /// The variables of the function at `addr`, which costs one decompilation.
@@ -224,8 +243,15 @@ impl Binary {
     /// Decompiles the function at `addr` in the child process. A crash or a function that runs
     /// past `timeout` costs that child and is reported in the record.
     pub fn decompile(&mut self, addr: u64, timeout: Duration) -> (FunctionRecord, Option<String>) {
+        if let Some(last) = self.last.as_ref().filter(|last| last.addr == addr) {
+            return (last.record.clone(), Some(last.c_text.clone()));
+        }
         self.give_callers(addr);
-        self.worker.decompile(addr, timeout)
+        let (record, c_text) = self.worker.decompile(addr, timeout);
+        // Asked for again, one whose callees were left out comes out better.
+        let whole = c_text.as_ref().filter(|_| self.worker.callees_left() == 0);
+        self.last = whole.map(|c_text| Decompiled { addr, record: record.clone(), c_text: c_text.clone(), addressed: None });
+        (record, c_text)
     }
 }
 

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::binary::{Binary, QUICK};
-use crate::tools::{self, ANSWER, DEFAULT_LIMIT, addr_arg, cut, describe, options, resolve_function, schema, shown};
+use crate::tools::{self, ANSWER, DEFAULT_LIMIT, Page, addr_arg, cut, describe, options, resolve_function, schema};
 
 #[derive(Deserialize)]
 struct Naming {
@@ -341,6 +341,7 @@ fn holders<'a>(edits: &'a Edits, name: &'a str) -> impl Iterator<Item = (u64, &'
 options! {
     pub struct Symbols {
         pattern: Option<String> = schema::pattern("name"),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = schema::limit(),
     }
 }
@@ -369,6 +370,6 @@ pub fn symbols(binary: &mut Binary, args: Symbols) -> Result<String> {
     rows.extend(program.image.symbol_names.iter().filter(|(addr, _)| program.function(**addr).is_none() && !binary.edits.names.contains_key(addr)).map(|(&addr, name)| (addr, kind(addr), name.clone())));
     rows.retain(|(_, _, name)| matches(name, pattern.as_ref()));
     rows.sort();
-    let (listed, count) = tools::rows(&rows, args.limit, ANSWER, |out, (addr, kind, name)| Ok(writeln!(out, "{addr:#x} {kind}: {name}")?))?;
-    Ok(format!("{} names{}\n{listed}", rows.len(), shown(rows.len(), count)))
+    let (listed, cut) = tools::rows(&rows, Page::new(args.from, args.limit)?, ANSWER, |out, (addr, kind, name)| Ok(writeln!(out, "{addr:#x} {kind}: {name}")?))?;
+    Ok(format!("{} names{cut}\n{listed}", rows.len()))
 }

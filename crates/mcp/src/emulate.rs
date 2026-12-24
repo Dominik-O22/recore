@@ -30,7 +30,7 @@ use serde_json::json;
 use recore_lift::pcode::{CONST, Op, REGISTER, Semantics, Space, Spaces, UNIQUE, Userop, Varnode, parse_op};
 
 use crate::binary::Binary;
-use crate::tools::{addr_arg, inside, options, resolve_code, schema, seconds_arg, time_limits};
+use crate::tools::{addr_arg, inside, options, resolve_code, resolve_place, schema, seconds_arg, time_limits};
 
 mod snapshot;
 mod windows;
@@ -1332,7 +1332,7 @@ fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<String> {
     let mut functions: BTreeSet<u64> = BTreeSet::new();
     let ranges: Vec<(u64, u64)> = match function {
         Some(function) => {
-            let addr = resolve_code(binary, function)?;
+            let addr = resolve_place(binary, function)?;
             let mut queue = program.owners(addr);
             if queue.is_empty() {
                 queue.push(addr);
@@ -1453,6 +1453,7 @@ fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<String> {
 /// The `run` tool.
 pub fn run(binary: &mut Binary, args: Run) -> Result<String> {
     if args.coverage {
+        ensure!(args.addr.is_none(), "`coverage` reads whole functions: give it `function`, or neither for the whole binary, and not `addr`");
         time_limits(binary, args.timeout, None)?;
         return coverage(binary, args.function.as_deref());
     }
@@ -1477,11 +1478,11 @@ pub fn run(binary: &mut Binary, args: Run) -> Result<String> {
         dump.push((space, parse_addr(addr).with_context(|| format!("`{addr}` is not an address"))?, size(len)?));
     }
     let snapshot = args.snapshot.as_deref().map(|dir| Snapshot::open(dir.as_ref())).transpose()?;
-    let before = args.before.iter().map(|function| resolve_code(binary, function)).collect::<Result<_>>()?;
+    let before = args.before.iter().map(|function| resolve_place(binary, function)).collect::<Result<_>>()?;
     let mut skip = FxHashMap::default();
     for skipped in &args.skip {
         let (function, pops) = skipped.rsplit_once(':').with_context(|| format!("`{skipped}` is not FUNCTION:BYTES, the bytes of arguments it takes off the stack as it returns"))?;
-        skip.insert(resolve_code(binary, function)?, number(pops)? as u64);
+        skip.insert(resolve_place(binary, function)?, number(pops)? as u64);
     }
     let timeout = match args.timeout {
         Some(seconds) => seconds_arg("timeout", seconds)?,

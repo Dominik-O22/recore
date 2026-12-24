@@ -103,6 +103,9 @@ pub(crate) mod schema {
     pub fn timeout() -> Value {
         json!({ "type": "number", "exclusiveMinimum": 0, "description": "Seconds each decompilation may take (default 30)." })
     }
+    pub fn from() -> Value {
+        json!({ "type": "integer", "minimum": 1, "description": "The row to start at, where an earlier answer stopped (default 1)." })
+    }
     pub fn limit() -> Value {
         json!({ "type": "integer", "minimum": 1, "description": format!("Most rows to return (default {}).", super::DEFAULT_LIMIT) })
     }
@@ -295,6 +298,7 @@ options! {
     struct Diff {
         to: PathBuf = json!({ "type": "string", "description": "Path of the later build." }),
         function: Option<String> = json!({ "type": "string", "description": "A function, by its name or address in either build. Shows the lines of its C that the later build dropped and added." }),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = schema::limit(),
         timeout: Option<f64> = schema::timeout(),
     }
@@ -390,7 +394,7 @@ fn changed_lines(old: &mut Binary, new: &mut Binary, pair: &Pair, paired: &FxHas
 }
 
 /// The C of one function before and after, as the lines that went and the lines that came.
-fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, limit: Option<usize>, timeout: Duration) -> Result<String> {
+fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, page: Page, timeout: Duration) -> Result<String> {
     /// Unchanged lines shown around a change.
     const CONTEXT: usize = 2;
     let found = recore::diff::diff(&old.program, &new.program);
@@ -430,13 +434,10 @@ fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, limit: Opti
             skipping = true;
         }
     }
-    let kept = match limit {
-        Some(limit) => lines.len().min(limit),
-        None => fitting(lines.iter().map(String::as_str), ANSWER).count(),
-    };
-    writeln!(out, "{}", lines[..kept].join("\n"))?;
-    if kept < lines.len() {
-        writeln!(out, "  ...{}", cut(kept, lines.len(), "lines ", format_args!("`limit` {} shows all", lines.len())))?;
+    let (listed, cut) = rows(&lines, page.usual(usize::MAX), ANSWER, |out, line| Ok(writeln!(out, "{line}")?))?;
+    out += &listed;
+    if !cut.is_empty() {
+        writeln!(out, "  ...{cut}")?;
     }
     Ok(out)
 }
@@ -445,14 +446,14 @@ fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, limit: Opti
 fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     let (old, new) = cache.pair(&path, &args.to)?;
     ensure!(old.program.image.machine == new.program.image.machine, "the two are built for different processors, which leaves no code in common");
+    let page = Page::new(args.from, args.limit)?;
     if let Some(function) = &args.function {
         let timeout = time_limits(old, args.timeout, None)?;
         time_limits(new, args.timeout, None)?;
-        return diff_function(old, new, function, args.limit, timeout);
+        return diff_function(old, new, function, page, timeout);
     }
     let found = recore::diff::diff(&old.program, &new.program);
     let paired: FxHashMap<u64, u64> = found.pairs.iter().map(|pair| (pair.old, pair.new)).collect();
-    let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
     // What the C of each changed function lost and gained, for the first of them: the lines
     // of its body, without its header, whose types the decompiler guesses anew in each build.
     /// Changed functions whose C is compared, and lines shown of each.
@@ -462,7 +463,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     time_limits(new, args.timeout, None)?;
     let mut in_c: FxHashMap<u64, Vec<String>> = FxHashMap::default();
     let mut no_time = 0;
-    for pair in found.pairs.iter().filter(|pair| pair.change == Change::Code).take(limit.min(COMPARED)) {
+    for pair in found.pairs.iter().filter(|pair| pair.change == Change::Code).skip(page.from - 1).take(page.most().min(COMPARED)) {
         if new.out_of_time() {
             no_time += 1;
             continue;
@@ -496,7 +497,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         let strings = body.iter().flat_map(|&(start, end)| program.refs_in(start, end)).filter_map(|reference| Some(quoted(&program.string_at(reference.to)?.text))).map(|text| (text.clone(), text));
         (calls.collect(), strings.collect())
     };
-    let (listed, count) = rows(&changed, args.limit, ANSWER / 2, |out, pair| {
+    let (listed, cut_off) = rows(&changed, page, ANSWER / 2, |out, pair| {
         let how = match pair.evidence {
             Evidence::Name => "same name",
             Evidence::Body => "same code",
@@ -530,7 +531,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         }
         Ok(())
     })?;
-    writeln!(out, "\nchanged, as before -> after with bytes of code{}; under each, lines of C only the earlier (-) or the later (+) build has, which `function` shows in full", shown(changed.len(), count))?;
+    writeln!(out, "\nchanged, as before -> after with bytes of code{cut_off}; under each, lines of C only the earlier (-) or the later (+) build has, which `function` shows in full")?;
     out += &listed;
     if no_time > 0 {
         writeln!(out, "the request ran out of time before the C of {no_time} of these was compared; `function` compares one")?;
@@ -544,18 +545,18 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         let numbers = |program: &Program, slots: &FxHashMap<u64, u64>, entry: u64| -> Vec<u64> {
             program.body(entry).into_iter().flat_map(|(start, end)| recore::signature::numbers(&program.image, slots, start, end)).collect()
         };
-        let (rows, count) = rows(&renumbered, args.limit, ANSWER / 6, |out, pair| {
+        let (listed, cut_off) = rows(&renumbered, page, ANSWER / 6, |out, pair| {
             let (before, after) = (numbers(old, &old_slots, pair.old), numbers(new, &new_slots, pair.new));
             let differ: Vec<String> = if before.len() == after.len() { before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, b)| format!("{a:#x} -> {b:#x}")).collect() } else { Vec::new() };
             let listed = differ.iter().take(NUMBERS).cloned().collect::<Vec<_>>().join(", ");
             Ok(writeln!(out, "{} -> {}  {listed}{}", old.label(pair.old), new.label(pair.new), cut(NUMBERS, differ.len(), "", format_args!("`diff` with `function` {:#x} shows the C", pair.old)))?)
         })?;
-        writeln!(out, "\nchanged in numbers only, {}{}: the same instructions with other constants or offsets, as when a structure gained a field or an assertion moved to another line of the source; after each, the numbers that differ, before -> after", renumbered.len(), shown(renumbered.len(), count))?;
-        out += &rows;
+        writeln!(out, "\nchanged in numbers only, {}{cut_off}: the same instructions with other constants or offsets, as when a structure gained a field or an assertion moved to another line of the source; after each, the numbers that differ, before -> after", renumbered.len())?;
+        out += &listed;
     }
     for (title, entries, program, sizes) in [("removed", &found.removed, old, &old_sizes), ("added", &found.added, new, &new_sizes)] {
-        let (listed, count) = rows(entries, args.limit, ANSWER / 6, |out, entry| Ok(writeln!(out, "{} {}", program.label(*entry), size(sizes, entry))?))?;
-        writeln!(out, "\n{title}{}{}", shown(entries.len(), count), if entries.is_empty() { ": none" } else { "" })?;
+        let (listed, cut_off) = rows(entries, page, ANSWER / 6, |out, entry| Ok(writeln!(out, "{} {}", program.label(*entry), size(sizes, entry))?))?;
+        writeln!(out, "\n{title}{cut_off}{}", if entries.is_empty() { ": none" } else { "" })?;
         out += &listed;
     }
     Ok(out)
@@ -563,7 +564,9 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
 
 /// A number of seconds given as the option `name`.
 pub(crate) fn seconds_arg(name: &str, seconds: f64) -> Result<Duration> {
-    Duration::try_from_secs_f64(seconds).ok().filter(|time| !time.is_zero()).with_context(|| format!("`{name}` is a number of seconds above 0, not {seconds}"))
+    /// As good as no limit, and within what a clock counts to.
+    const LONGEST: f64 = 1e9;
+    Duration::try_from_secs_f64(seconds.min(LONGEST)).ok().filter(|time| !time.is_zero()).with_context(|| format!("`{name}` is a number of seconds above 0, not {seconds:?}"))
 }
 
 /// How long each decompilation of a request on `binary` may take, from its `timeout`. The request
@@ -607,6 +610,16 @@ pub(crate) fn resolve_code(binary: &Binary, text: &str) -> Result<u64> {
             Ok(addr)
         }
         (resolved, _) => resolved,
+    }
+}
+
+/// The function `text` names, or the address it gives, which stands for exactly that place in the
+/// code: where a run is to step over a call, or which code is to be read whoever shares it.
+pub(crate) fn resolve_place(binary: &Binary, text: &str) -> Result<u64> {
+    match binary.program.function_named(text) {
+        Ok(entry) => Ok(entry),
+        Err(error) if binary.program.names_function(text) => Err(error),
+        Err(_) => parse_addr(text).filter(|&addr| binary.program.image.is_code(addr)).with_context(|| format!("`{text}` is neither a function of the binary nor an address in its code")),
     }
 }
 
@@ -666,9 +679,44 @@ pub(crate) fn asserted_names(program: &Program, entry: u64) -> BTreeSet<String> 
     asserts.flat_map(|call| program.refs_in(call.at.saturating_sub(REACH), call.at)).filter_map(|reference| Some(program.string_at(reference.to)?.text.clone())).filter(|text| identifier(text)).collect()
 }
 
-/// The end of a listing's first line when it has more rows than it shows.
-pub(crate) fn shown(found: usize, limit: usize) -> String {
-    cut(limit, found, "", format_args!("`limit` {found} shows all"))
+/// Which rows of a list an answer shows, from the options `from` and `limit`. Every list that can
+/// be long is cut and gone on with this way.
+#[derive(Clone, Copy)]
+pub(crate) struct Page {
+    /// The first row, from 1.
+    pub from: usize,
+    /// The most rows, however long they are, if the call says so.
+    pub limit: Option<usize>,
+    /// The most rows if it does not, of those that fit.
+    usual: usize,
+}
+
+impl Page {
+    pub fn new(from: Option<usize>, limit: Option<usize>) -> Result<Page> {
+        ensure!(from != Some(0), "`from` counts from 1");
+        ensure!(limit != Some(0), "`limit` is at least 1");
+        Ok(Page { from: from.unwrap_or(1), limit, usual: DEFAULT_LIMIT })
+    }
+
+    pub fn usual(self, usual: usize) -> Page {
+        Page { usual, ..self }
+    }
+
+    pub fn most(&self) -> usize {
+        self.limit.unwrap_or(self.usual)
+    }
+
+    /// What to say of a list of `total` rows of which `count` are shown: nothing if that is all.
+    pub fn cut(&self, count: usize, total: usize) -> String {
+        let last = self.from - 1 + count;
+        let which = match (self.from, count) {
+            _ if count == total => return String::new(),
+            (1, _) => format!("{count} of {total}"),
+            (from, 0) => return format!(" (none from {from} on, of {total})"),
+            (from, _) => format!("{from} to {last} of {total}"),
+        };
+        if last < total { format!(" ({which} shown; `from` {} goes on)", last + 1) } else { format!(" ({which} shown)") }
+    }
 }
 
 /// What an answer says wherever it leaves something out, so that a part is never taken for
@@ -678,38 +726,36 @@ pub(crate) fn cut(shown: usize, total: usize, what: &str, rest: impl std::fmt::D
     if total > shown { format!(" ({shown} of {total} {what}shown; {rest})") } else { String::new() }
 }
 
-/// The rows of a listing and how many they are: `limit` of `items`, or without one as many as
-/// `room` characters hold, `DEFAULT_LIMIT` at most. A first row too long for that by itself, as a
-/// class with a thousand methods is, ends at one of its lines.
-pub(crate) fn rows<T>(items: impl IntoIterator<Item = T>, limit: Option<usize>, room: usize, mut row: impl FnMut(&mut String, T) -> Result<()>) -> Result<(String, usize)> {
+/// The rows of a list that `page` asks for, and what to say of the others: without a limit as many
+/// as `room` characters hold. A first row too long for that by itself, as a class with a thousand
+/// methods is, ends at one of its lines.
+pub(crate) fn rows<'a, T>(items: &'a [T], page: Page, room: usize, mut row: impl FnMut(&mut String, &'a T) -> Result<()>) -> Result<(String, String)> {
     let mut out = String::new();
     let mut count = 0;
-    for item in items.into_iter().take(limit.unwrap_or(DEFAULT_LIMIT)) {
+    for item in items.iter().skip(page.from - 1).take(page.most()) {
         let before = out.len();
         row(&mut out, item)?;
-        if limit.is_none() && out.len() > room {
+        if page.limit.is_none() && out.len() > room {
             if count > 0 {
                 out.truncate(before);
             } else {
                 count = 1;
                 let total = out.lines().count();
-                let kept: Vec<&str> = fitting(out.lines(), room).collect();
-                out = format!("{}\n  ...{}\n", kept.join("\n"), cut(kept.len(), total, "lines ", "`limit` 1 shows all of it"));
+                let mut taken = 0;
+                let kept: Vec<&str> = out.lines().take_while(|line| {
+                    taken += line.len() + 1;
+                    taken <= room
+                }).collect();
+                // One line is not cut.
+                if !kept.is_empty() {
+                    out = format!("{}\n  ...{}\n", kept.join("\n"), cut(kept.len(), total, "lines ", format_args!("`from` {} with `limit` 1 shows all of it", page.from)));
+                }
             }
             break;
         }
         count += 1;
     }
-    Ok((out, count))
-}
-
-/// The first of `lines` that `room` characters hold, one at least.
-fn fitting<'a>(lines: impl Iterator<Item = &'a str>, room: usize) -> impl Iterator<Item = &'a str> {
-    let mut taken = 0;
-    lines.enumerate().take_while(move |(index, line)| {
-        taken += line.len() + 1;
-        *index == 0 || taken <= room
-    }).map(|(_, line)| line)
+    Ok((out, page.cut(count, items.len())))
 }
 
 /// The first `limit` of `items` on one line, and a count of the rest. `rest` says what lists all.
@@ -1002,6 +1048,7 @@ impl<'a> Table<'a> {
 options! {
     struct Unnamed {
         space: Option<String> = json!({ "type": "string", "description": "Only the addresses in this memory of an 8051: `sfr`, `xdata` or `idata`." }),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = schema::limit(),
     }
 }
@@ -1022,12 +1069,12 @@ fn unnamed(binary: &mut Binary, args: Unnamed) -> Result<String> {
         None if spaces.is_empty() => String::new(),
         None => format!(": {}", spaces.iter().map(|(space, count)| format!("{count} in {space}")).collect::<Vec<_>>().join(", ")),
     };
-    let (listed, count) = rows(&found, args.limit, ANSWER, |out, accessed| {
+    let (listed, cut) = rows(&found, Page::new(args.from, args.limit)?, ANSWER, |out, accessed| {
         let place = recore::hardware::place(&program.image, accessed.addr);
         writeln!(out, "{:#x} {place}: {} reads, {} writes, in {} functions: {}", accessed.addr, accessed.reads, accessed.writes, accessed.functions.len(), labels(binary, &accessed.functions, format_args!("xrefs {:#x}", accessed.addr)))?;
         Ok(())
     })?;
-    Ok(format!("{} data addresses without a name{within}{}\n{listed}", found.len(), shown(found.len(), count)))
+    Ok(format!("{} data addresses without a name{within}{cut}\n{listed}", found.len()))
 }
 
 options! {
@@ -1098,6 +1145,7 @@ fn summary(binary: &mut Binary, _: Summary) -> Result<String> {
 options! {
     struct Strings {
         pattern: Option<String> = schema::pattern("text"),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = schema::limit(),
         #[serde(default)]
         full: bool = json!({ "type": "boolean", "description": "Print long strings whole. They are cut to 200 characters otherwise." }),
@@ -1107,19 +1155,20 @@ options! {
 fn strings(binary: &mut Binary, args: Strings) -> Result<String> {
     let pattern = args.pattern.as_deref().map(Pattern::new);
     let found: Vec<_> = binary.program.analysis.strings.iter().filter(|s| matches(&s.text, pattern.as_ref())).collect();
-    let (listed, count) = rows(&found, args.limit, ANSWER, |out, string| {
+    let (listed, cut) = rows(&found, Page::new(args.from, args.limit)?, ANSWER, |out, string| {
         let users = binary.program.users(binary.program.refs_to(string.addr).map(|r| r.from));
         // A string no instruction refers to is reached through a pointer in data, which `xrefs` shows.
         let text = if args.full { format!("{:?}", string.text) } else { quoted(&string.text) };
         writeln!(out, "{:#x} {text}{} used by: {}", string.addr, if string.wide { " (UTF-16)" } else { "" }, labels(binary, &users, format_args!("`xrefs` of {:#x} lists all", string.addr)))?;
         Ok(())
     })?;
-    Ok(format!("{} strings{}\n{listed}", found.len(), shown(found.len(), count)))
+    Ok(format!("{} strings{cut}\n{listed}", found.len()))
 }
 
 options! {
     struct Imports {
         pattern: Option<String> = schema::pattern("import name"),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = schema::limit(),
     }
 }
@@ -1127,12 +1176,12 @@ options! {
 fn imports(binary: &mut Binary, args: Imports) -> Result<String> {
     let pattern = args.pattern.as_deref().map(Pattern::new);
     let found: Vec<_> = binary.program.analysis.imports.iter().filter(|i| matches(&i.name, pattern.as_ref())).collect();
-    let (listed, count) = rows(&found, args.limit, ANSWER, |out, import| {
+    let (listed, cut) = rows(&found, Page::new(args.from, args.limit)?, ANSWER, |out, import| {
         let callers = binary.program.users(binary.program.calls_to(import.slot).map(|call| call.at));
         writeln!(out, "{} (slot {:#x}){} called by: {}", import.name, import.slot, if import.noreturn { ", never returns" } else { "" }, labels(binary, &callers, format_args!("`xrefs` of {:#x} lists all", import.slot)))?;
         Ok(())
     })?;
-    Ok(format!("{} imports{}\n{listed}", found.len(), shown(found.len(), count)))
+    Ok(format!("{} imports{cut}\n{listed}", found.len()))
 }
 
 #[derive(Deserialize, Default, Clone, Copy)]
@@ -1147,6 +1196,7 @@ enum Sort {
 options! {
     struct Functions {
         pattern: Option<String> = schema::pattern("function name"),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = schema::limit(),
         #[serde(default)]
         sort: Sort = json!({ "type": "string", "enum": ["address", "size", "callers"], "description": "Ascending address (default), largest first, or called by the most functions first." }),
@@ -1165,11 +1215,11 @@ fn functions(binary: &mut Binary, args: Functions) -> Result<String> {
         Sort::Size => found.sort_by_key(|f| std::cmp::Reverse(size(f.addr))),
         Sort::Callers => found.sort_by_cached_key(|f| std::cmp::Reverse(callers(f.addr))),
     }
-    let (listed, count) = rows(&found, args.limit, ANSWER, |out, function| {
+    let (listed, cut) = rows(&found, Page::new(args.from, args.limit)?, ANSWER, |out, function| {
         writeln!(out, "{:#x} {} {} {}", function.addr, size(function.addr), callers(function.addr), function.name.as_deref().unwrap_or("-"))?;
         Ok(())
     })?;
-    Ok(format!("{} functions{}\naddress size callers name\n{listed}", found.len(), shown(found.len(), count)))
+    Ok(format!("{} functions{cut}\naddress size callers name\n{listed}", found.len()))
 }
 
 options! {
@@ -1177,6 +1227,7 @@ options! {
         function: Option<String> = schema::function(),
         addr: Option<String> = schema::addr("The same as `function`, by an address inside it"),
         name: Option<String> = json!({ "type": "string", "description": "The same as `function`, by its name or a part of it that only one function has." }),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most rows of each of its lists (default {DEFAULT_LIMIT}, or as many as fit).") }),
     }
 }
@@ -1190,13 +1241,13 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
     };
     /// Characters of one of the lists, of which the calls, the strings and the globals can be long.
     const LIST: usize = ANSWER / 4;
-    let some = |items: &[String]| few(items, args.limit.unwrap_or(USERS_SHOWN), format_args!("`limit` {} shows all", items.len()));
+    let page = Page::new(args.from, args.limit)?;
     let body = binary.program.body(entry);
     let mut out = String::new();
     let extent: Vec<String> = body.iter().map(|(start, end)| format!("{start:#x}-{end:#x}")).collect();
     let noreturn = binary.program.function(entry).is_some_and(|f| f.noreturn);
     let size: u64 = body.iter().map(|(start, end)| end - start).sum();
-    writeln!(out, "function {}: {size} bytes at {}{}", binary.program.label(entry), some(&extent), if noreturn { ", never returns" } else { "" })?;
+    writeln!(out, "function {}: {size} bytes at {}{}", binary.program.label(entry), few(&extent, USERS_SHOWN, "`disassemble` goes through them"), if noreturn { ", never returns" } else { "" })?;
     if let Some(inside) = args.function.or(args.addr).and_then(|text| inside(binary, &text, entry)) {
         writeln!(out, "{inside:#x} is inside it, not a function of its own")?;
     }
@@ -1206,12 +1257,10 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
     let classes = binary.program.analysis.classes.iter().filter(|class| !class.objc);
     let slots = classes.flat_map(|class| class.methods.iter().enumerate().filter(|&(_, &method)| method == entry).map(move |(index, _)| format!("virtual function {index} of {} (vtable {:#x})", class.name, class.vtable)));
     let places: Vec<String> = tables.chain(slots).collect();
-    let most = args.limit.unwrap_or(USERS_SHOWN);
-    for place in places.iter().take(most) {
-        writeln!(out, "{place}")?;
-    }
-    if places.len() > most {
-        writeln!(out, "...{}", cut(most, places.len(), "tables ", format_args!("`limit` {} shows all", places.len())))?;
+    let (listed, cut) = rows(&places, page.usual(USERS_SHOWN), LIST, |out, place| Ok(writeln!(out, "{place}")?))?;
+    out += &listed;
+    if !cut.is_empty() {
+        writeln!(out, "...{cut}")?;
     }
     let asserted = asserted_names(&binary.program, entry);
     if !asserted.is_empty() {
@@ -1229,7 +1278,7 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
 
     let unresolved = graph.unresolved_calls.iter().map(|&site| (site, None));
     let calls: Vec<_> = unresolved.chain(body.iter().flat_map(|&(start, end)| binary.program.calls_in(start, end)).map(|call| (call.at, Some(call)))).collect();
-    let (listed, count) = rows(&calls, args.limit, LIST, |out, &(site, call)| {
+    let (listed, cut) = rows(&calls, page, LIST, |out, &(site, call)| {
         let Some(call) = call else { return Ok(writeln!(out, "  {site:#x} calls through a register or pointer the analysis could not resolve")?) };
         let target = match call.target {
             CallTarget::Function(target) => binary.program.label(target),
@@ -1242,7 +1291,7 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
         };
         Ok(writeln!(out, "  {site:#x} {} {target}", if call.tail { "tail-calls" } else { "calls" })?)
     })?;
-    writeln!(out, "calls{}:", shown(calls.len(), count))?;
+    writeln!(out, "calls{cut}:")?;
     out += &listed;
     if let Some(next) = binary.program.function(entry).and_then(|function| function.runs_on) {
         writeln!(out, "  runs on into {}, which returns for both", binary.program.label(next))?;
@@ -1253,22 +1302,22 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
     for reference in body.iter().flat_map(|&(start, end)| binary.program.refs_in(start, end)) {
         targets.entry(reference.to).or_default()[usize::from(reference.access)].push(reference.from);
     }
-    let sites = |sites: &[u64]| some(&sites.iter().map(|site| format!("{site:#x}")).collect::<Vec<_>>());
+    let sites = |addr: u64, sites: &[u64]| few(&sites.iter().map(|site| format!("{site:#x}")).collect::<Vec<_>>(), USERS_SHOWN, format_args!("`xrefs` of {addr:#x} lists all"));
     let (mut strings, globals): (Vec<_>, Vec<_>) = targets.iter().partition(|(addr, _)| binary.program.string_at(**addr).is_some());
     // In the order the code comes to them, which for the messages of a function is their order.
     strings.sort_by_key(|(_, [taken, accessed])| taken.iter().chain(accessed).min().copied());
-    let (listed, count) = rows(&strings, args.limit, LIST, |out, (addr, [taken, _])| Ok(writeln!(out, "  {addr:#x} {} at {}", quoted(&binary.program.string_at(**addr).expect("partitioned on it").text), sites(taken))?))?;
-    writeln!(out, "strings, in the order the code uses them{}:", shown(strings.len(), count))?;
+    let (listed, cut) = rows(&strings, page, LIST, |out, (addr, [taken, _])| Ok(writeln!(out, "  {addr:#x} {} at {}", quoted(&binary.program.string_at(**addr).expect("partitioned on it").text), sites(**addr, taken))?))?;
+    writeln!(out, "strings, in the order the code uses them{cut}:")?;
     out += &listed;
-    let (listed, count) = rows(&globals, args.limit, LIST, |out, (addr, [taken, accessed])| {
+    let (listed, cut) = rows(&globals, page, LIST, |out, (addr, [taken, accessed])| {
         let uses: Vec<String> = [("read or written at", accessed), ("address taken at", taken)]
             .into_iter()
             .filter(|(_, at)| !at.is_empty())
-            .map(|(how, at)| format!("{how} {}", sites(at)))
+            .map(|(how, at)| format!("{how} {}", sites(**addr, at)))
             .collect();
         Ok(writeln!(out, "  {addr:#x} {}: {}", describe(binary, **addr), uses.join("; "))?)
     })?;
-    writeln!(out, "globals{}:", shown(globals.len(), count))?;
+    writeln!(out, "globals{cut}:")?;
     out += &listed;
     Ok(out)
 }
@@ -1278,13 +1327,14 @@ options! {
         addr: Option<String> = schema::addr("The function entry or data address"),
         offset: Option<String> = schema::addr("Instead of `addr`: the offset of a field in a structure. Lists the functions that read or write memory at that offset from a register, which is how to find who sets or uses a field"),
         function: Option<String> = json!({ "type": "string", "description": "With `offset`, look in this function only. Alone, the function to list the references to: its name, or a hex address anywhere inside it." }),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = schema::limit(),
     }
 }
 
 /// The instructions that reach memory at `offset` from a register, by function: where code
 /// uses the field at that offset of some structure.
-fn field_xrefs(binary: &Binary, offset: u64, function: Option<&str>, limit: Option<usize>) -> Result<String> {
+fn field_xrefs(binary: &Binary, offset: u64, function: Option<&str>, page: Page) -> Result<String> {
     let program = &binary.program;
     let only = function.map(|function| resolve_function(binary, function)).transpose()?;
     let mut found: Vec<(u64, Vec<(u64, FieldUse)>)> = program
@@ -1296,13 +1346,13 @@ fn field_xrefs(binary: &Binary, offset: u64, function: Option<&str>, limit: Opti
     found.sort_by_key(|(entry, _)| *entry);
     // One function asked for is listed whole.
     let most = if only.is_some() { usize::MAX } else { USERS_SHOWN };
-    let (listed, count) = rows(&found, limit, ANSWER, |out, (entry, uses)| {
+    let (listed, cut) = rows(&found, page, ANSWER, |out, (entry, uses)| {
         let by = |wanted: FieldUse| few(&uses.iter().filter(|used| used.1 == wanted).map(|used| format!("{:#x}", used.0)).collect::<Vec<_>>(), most, format_args!("with `function` {entry:#x} all are listed"));
         let parts: Vec<String> = [("writes at", FieldUse::Write), ("reads at", FieldUse::Read), ("takes its address at", FieldUse::Address)].into_iter().filter(|(_, wanted)| uses.iter().any(|used| used.1 == *wanted)).map(|(how, wanted)| format!("{how} {}", by(wanted))).collect();
         Ok(writeln!(out, "{} {}", program.label(*entry), parts.join("; "))?)
     })?;
     let mut out = String::new();
-    writeln!(out, "{} functions reach memory at {offset:#x} from a register{}", found.len(), shown(found.len(), count))?;
+    writeln!(out, "{} functions reach memory at {offset:#x} from a register{cut}", found.len())?;
     writeln!(out, "these are the uses of a field at that offset of any structure; whether it is the same structure is for the code to show")?;
     Ok(out + &listed)
 }
@@ -1356,9 +1406,10 @@ fn slot_lines(binary: &Binary, table: &Table, limit: Option<usize>) -> Result<St
 }
 
 fn xrefs(binary: &mut Binary, args: Xrefs) -> Result<String> {
+    let page = Page::new(args.from, args.limit)?;
     let addr = match (&args.addr, &args.offset) {
         (Some(addr), None) => addr_arg(addr)?,
-        (None, Some(offset)) => return field_xrefs(binary, addr_arg(offset)?, args.function.as_deref(), args.limit),
+        (None, Some(offset)) => return field_xrefs(binary, addr_arg(offset)?, args.function.as_deref(), page),
         (Some(_), Some(_)) => bail!("`xrefs` takes `addr` or `offset`, not both: `addr` for what refers to an address, `offset` alone for what uses the field at that offset of a structure. For the slot at an offset in a table, give the slot's own address as `addr`"),
         (None, None) => resolve_function(binary, args.function.as_deref().context("`xrefs` needs either `addr` or `offset`, or a `function`")?)?,
     };
@@ -1380,9 +1431,13 @@ fn xrefs(binary: &mut Binary, args: Xrefs) -> Result<String> {
     let mut out = String::new();
     writeln!(out, "{addr:#x}: {}", describe(binary, addr))?;
     if count > 0 {
-        let (listed, listed_count) = rows(&lines, args.limit, ANSWER / 2, |out, line| Ok(writeln!(out, "{line}")?))?;
-        writeln!(out, "{count} references{}", shown(count, listed_count))?;
+        let (listed, cut) = rows(&lines, page, ANSWER / 2, |out, line| Ok(writeln!(out, "{line}")?))?;
+        writeln!(out, "{count} references{cut}")?;
         out += &listed;
+    }
+    // What it holds came with the first of them.
+    if page.from > 1 {
+        return Ok(out);
     }
     if let Some((_, name, layout)) = binary.objects().at(addr).filter(|object| object.0 == addr) {
         writeln!(out, "{name} is a struct {}, and its pointers hold:", layout.name)?;
@@ -1446,21 +1501,16 @@ fn around(c_text: &str, addr: u64) -> String {
     out + &format!("\n  ...{}", cut(end - start, lines.len(), "lines ", "`decompile` without `around` shows all"))
 }
 
-/// The lines of a function's C from the line `from` on, which counts from 1: `limit` of them, or
-/// without one as many as `room` characters hold, and where to go on.
-fn page(c_text: &str, from: usize, limit: Option<usize>, room: usize) -> String {
-    if from == 1 && limit.is_none() && c_text.len() <= room {
-        return c_text.to_string();
+/// The lines of a function's C that `page` asks for, as many as `room` characters hold without a
+/// limit, and where to go on.
+fn lines_of(c_text: &str, page: Page, room: usize) -> Result<String> {
+    if page.from == 1 && page.limit.is_none() && c_text.len() <= room {
+        return Ok(c_text.to_string());
     }
-    let total = c_text.lines().count();
-    let rest = c_text.lines().skip(from - 1);
-    let kept: Vec<&str> = match limit {
-        Some(limit) => rest.take(limit).collect(),
-        None => fitting(rest, room).collect(),
-    };
-    let next = from + kept.len();
-    let more = if next > total { String::new() } else { format!("\n  ...{}", cut(kept.len(), total, "lines ", format_args!("`from` {next} goes on, `limit` {total} shows all"))) };
-    kept.join("\n") + &more
+    let lines: Vec<&str> = c_text.lines().collect();
+    ensure!(page.from <= lines.len(), "it has {} lines of C, so none at `from` {}", lines.len(), page.from);
+    let (listed, cut) = rows(&lines, page.usual(usize::MAX), room, |out, line| Ok(writeln!(out, "{line}")?))?;
+    Ok(if cut.is_empty() { listed.trim_end_matches('\n').to_string() } else { format!("{listed}  ...{cut}") })
 }
 
 options! {
@@ -1520,29 +1570,34 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     ensure!(!functions.is_empty(), "`decompile` needs at least one function, or `around`");
     let timeout = time_limits(binary, args.timeout, args.deadline)?;
     let entries: Vec<Result<u64>> = functions.iter().map(|function| resolve_code(binary, function)).collect();
-    let from = args.from.unwrap_or(1);
-    ensure!(from >= 1, "`from` counts lines from 1");
-    ensure!(from == 1 || entries.len() == 1, "`from` is a line of one function, and {} are given", entries.len());
+    let page = Page::new(args.from, args.limit)?;
+    ensure!(page.from == 1 || entries.len() == 1, "`from` is a line of one function, and {} are given", entries.len());
 
     /// What is left of an answer, in characters, for a function still to be worth beginning.
     const LEAST: usize = 2_000;
-    let mut out = String::new();
+    // The smallest first, so that one that takes all the time or room there is costs no other.
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by_cached_key(|&index| entries[index].as_ref().map_or(0, |&entry| binary.program.body(entry).iter().map(|(start, end)| end - start).sum::<u64>()));
+    let mut answers = vec![String::new(); entries.len()];
     let mut failed = 0;
     let (mut left_out, mut why) = (Vec::new(), "");
-    for (index, (asked, entry)) in functions.iter().zip(entries).enumerate() {
-        let entry = match entry {
-            Ok(entry) => entry,
+    for (done, index) in order.into_iter().enumerate() {
+        let asked = &functions[index];
+        let taken: usize = answers.iter().map(String::len).sum();
+        let out = &mut answers[index];
+        let entry = match &entries[index] {
+            &Ok(entry) => entry,
             Err(error) => {
                 failed += 1;
                 writeln!(out, "// {asked}: {error:#}\n")?;
                 continue;
             }
         };
-        let room = if args.limit.is_some() { usize::MAX } else { ANSWER.saturating_sub(out.len()) };
+        let room = if args.limit.is_some() { usize::MAX } else { ANSWER.saturating_sub(taken) };
         let full = room < LEAST;
-        if full || index > 0 && binary.out_of_time() {
+        if full || done > 0 && binary.out_of_time() {
             why = if full { "the answer is full" } else { "the request ran out of time" };
-            left_out.push(asked.as_str());
+            left_out.push(index);
             continue;
         }
         let (record, c_text) = binary.decompile(entry, timeout);
@@ -1560,11 +1615,10 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
         match (record.status, c_text) {
             (Status::Ok, Some(text)) => {
                 let text = text.trim_matches('\n');
-                ensure!(from == 1 || from <= text.lines().count(), "{label} has {} lines of C, so none at `from` {from}", text.lines().count());
                 // One too long for the room left takes no more of it than its share, so that the
                 // others are shown too.
-                let share = if text.len() <= room { room } else { (room / (functions.len() - index)).max(LEAST) };
-                let text = page(text, from, args.limit, share);
+                let share = if text.len() <= room { room } else { (room / (functions.len() - done)).max(LEAST) };
+                let text = lines_of(text, page, share).with_context(|| label.clone())?;
                 writeln!(out, "// {label} ({:.0} ms)", record.ms)?;
                 let asserted = asserted_names(&binary.program, entry);
                 if !asserted.is_empty() {
@@ -1598,8 +1652,11 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
             }
         }
     }
+    let mut out = answers.concat();
     if !left_out.is_empty() {
-        writeln!(out, "// {} of the {} functions are left out, for {why}. Ask for them again: {}", left_out.len(), functions.len(), left_out.join(" "))?;
+        left_out.sort_unstable();
+        let again: Vec<&str> = left_out.iter().map(|&index| functions[index].as_str()).collect();
+        writeln!(out, "// {} of the {} functions are left out, for {why}. Ask for them again: {}", left_out.len(), functions.len(), again.join(" "))?;
     }
     // Partial results are results; only a call with nothing to show is an error.
     ensure!(failed < functions.len(), "{}", out.trim());
@@ -1681,7 +1738,7 @@ fn addr(binary: &mut Binary, args: Addr) -> Result<String> {
     let mut out = format!("address {addr:#x}, {stored}, in {}: {}\n", section.name, describe(binary, addr));
     let table = Table::at(binary, addr, LONGEST);
     // Counted from an address inside a table, its slots would read as a table of their own.
-    let whole = if matches!(table.extent, Extent::Unreferenced) && table.slots.first().is_some_and(|(_, held)| held.is_pointer()) { Table::around(binary, addr) } else { None };
+    let whole = if matches!(table.extent, Extent::Unreferenced) { Table::around(binary, addr) } else { None };
     if let Some((start, count)) = whole.and_then(|(start, table)| Some((start, table.count(binary)?))) {
         let name = binary.program.image.symbol_names.get(&start).map_or_else(String::new, |name| format!("({name})"));
         writeln!(out, "slot {} (+{:#x}) of the table at {start:#x}{name}, which has {count}; `xrefs` of {start:#x} lists them", (addr - start) / image.machine.pointer_size(), addr - start)?;
@@ -1697,6 +1754,7 @@ fn addr(binary: &mut Binary, args: Addr) -> Result<String> {
 options! {
     struct Classes {
         pattern: Option<String> = schema::pattern("class name"),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most classes to return, whole (default {DEFAULT_LIMIT}, or as many as fit).") }),
     }
 }
@@ -1711,7 +1769,7 @@ fn classes(binary: &mut Binary, args: Classes) -> Result<String> {
     let classes = program.analysis.classes.iter().filter(|class| matches(&class.name, pattern.as_ref())).map(Listed::Class);
     let types = program.analysis.types.iter().filter(|class| matches(&class.name, pattern.as_ref())).map(Listed::Swift);
     let found: Vec<Listed> = classes.chain(types).collect();
-    let (listed, count) = rows(&found, args.limit, ANSWER, |out, listed| match listed {
+    let (listed, cut) = rows(&found, Page::new(args.from, args.limit)?, ANSWER, |out, listed| match listed {
         Listed::Class(class) => {
             let bases = if class.bases.is_empty() { String::new() } else { format!(" : {}", class.bases.join(", ")) };
             writeln!(out, "{}{bases}, {} {:#x}", class.name, if class.objc { "Objective-C class at" } else { "vtable" }, class.vtable)?;
@@ -1739,7 +1797,7 @@ fn classes(binary: &mut Binary, args: Classes) -> Result<String> {
             Ok(())
         }
     })?;
-    Ok(format!("{} classes{}\n{listed}", found.len(), shown(found.len(), count)))
+    Ok(format!("{} classes{cut}\n{listed}", found.len()))
 }
 
 #[cfg(test)]
@@ -1784,9 +1842,9 @@ mod tests {
     fn an_option_a_tool_does_not_take_is_refused() {
         let mut cache = Cache::new(false);
         let error = call(&mut cache, "functions", json!({ "path": "/nonexistent/binary", "limt": 2, "patern": "zzz" })).unwrap().unwrap_err();
-        assert_eq!(error.to_string(), "`functions` has no option `limt` (did you mean `limit`?), `patern` (did you mean `pattern`?). Its options: `limit`, `path`, `pattern`, `sort`.");
+        assert_eq!(error.to_string(), "`functions` has no option `limt` (did you mean `limit`?), `patern` (did you mean `pattern`?). Its options: `from`, `limit`, `path`, `pattern`, `sort`.");
         let error = call(&mut cache, "diff", json!({ "path": "/nonexistent/binary", "to": "/nonexistent/other", "context": 3 })).unwrap().unwrap_err();
-        assert_eq!(error.to_string(), "`diff` has no option `context`. Its options: `function`, `limit`, `path`, `timeout`, `to`.");
+        assert_eq!(error.to_string(), "`diff` has no option `context`. Its options: `from`, `function`, `limit`, `path`, `timeout`, `to`.");
     }
 
     /// A recovered struct is named after the function it was recovered in. In a later build

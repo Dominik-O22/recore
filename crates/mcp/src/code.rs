@@ -13,7 +13,7 @@ use recore_decomp::flow::{Kind, Op};
 use serde_json::json;
 
 use crate::binary::Binary;
-use crate::tools::{ANSWER, addr_arg, cut, describe, options, resolve_function, schema, time_limits};
+use crate::tools::{ANSWER, Page, addr_arg, cut, describe, options, resolve_function, schema, time_limits};
 
 /// Instructions shown for a whole function unless the caller sets `count`.
 const FUNCTION_COUNT: usize = 500;
@@ -178,6 +178,7 @@ fn operation(binary: &Binary, flow: &Flow, op: &Op) -> String {
 options! {
     pub struct Pcode {
         function: String = schema::function(),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = schema::limit(),
         timeout: Option<f64> = schema::timeout(),
     }
@@ -187,7 +188,7 @@ pub fn pcode(binary: &mut Binary, args: Pcode) -> Result<String> {
     let entry = resolve_function(binary, &args.function)?;
     let timeout = time_limits(binary, args.timeout, None)?;
     let flow = binary.flow(entry, timeout)?;
-    let limit = args.limit.unwrap_or(OPERATIONS);
+    let page = Page::new(args.from, args.limit)?.usual(OPERATIONS);
     let mut parameters: Vec<(usize, &str, u32)> = flow.values.values().filter_map(|value| match &value.kind {
         Kind::Param { index, name } => Some((*index, name.as_str(), value.size)),
         _ => None,
@@ -211,13 +212,20 @@ pub fn pcode(binary: &mut Binary, args: Pcode) -> Result<String> {
     let kept = |op: &Op| matches!(op.code.as_str(), "COPY" | "MULTIEQUAL") && op.output.and_then(global).is_some_and(|to| op.inputs.iter().all(|&input| global(input) == Some(to)));
     let visible = |op: &&Op| op.code != "INDIRECT" && !kept(op);
     let total = flow.ops.iter().filter(visible).count();
-    let mut shown = 0;
+    ensure!(page.from <= total.max(1), "it has {total} operations, so none at `from` {}", page.from);
+    let (mut before, mut shown) = (0, 0);
     for (index, block) in flow.blocks.iter().enumerate() {
+        let ops: Vec<&Op> = flow.ops.iter().filter(|op| op.block == index).filter(visible).collect();
+        let skipped = ops.len().min(page.from - 1 - before);
+        before += skipped;
+        if skipped > 0 && skipped == ops.len() {
+            continue;
+        }
         let successors: Vec<String> = block.successors.iter().map(|successor| successor.to_string()).collect();
         writeln!(out, "block {index} {:#x}-{:#x} -> {}", block.start, block.stop, if successors.is_empty() { "exit".into() } else { successors.join(" ") })?;
-        for op in flow.ops.iter().filter(|op| op.block == index).filter(visible) {
-            if shown == limit || args.limit.is_none() && out.len() > ANSWER {
-                writeln!(out, "...{}", cut(shown, total, "operations ", format_args!("`limit` {total} shows all")))?;
+        for op in &ops[skipped..] {
+            if shown == page.most() || page.limit.is_none() && out.len() > ANSWER {
+                writeln!(out, "...{}", page.cut(shown, total))?;
                 return Ok(out);
             }
             shown += 1;

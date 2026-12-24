@@ -70,22 +70,43 @@ fn an_answer_stays_readable_and_tells_how_to_get_the_rest() {
     const READABLE: usize = 25_000;
     // The server's own binary: hundreds of classes, functions of tens of thousands of bytes.
     let mut client = Client::start();
+    let goes_on = |line: &str| line.split("shown; `from` ").nth(1).map(|rest| rest.split(' ').next().unwrap().parse::<usize>().unwrap());
     for tool in ["strings", "imports", "functions", "unnamed", "classes", "symbols"] {
-        let part = client.tool(tool, json!({})).unwrap();
-        assert!(part.len() < READABLE && part.lines().next().unwrap().contains(" shown; `limit` "), "{tool}: {} characters\n{part}", part.len());
-        let all = part.lines().next().unwrap().split("`limit` ").nth(1).unwrap().split(' ').next().unwrap().parse::<usize>().unwrap();
-        let whole = client.tool(tool, json!({ "limit": all })).unwrap();
-        assert!(whole.len() > part.len() && !whole.lines().next().unwrap().contains(" shown"), "{tool}");
+        // The parts, each from where the one before says it goes on, are the list as a whole has it.
+        let mut parts = String::new();
+        let mut from = 1;
+        for part in 0..3 {
+            let text = client.tool(tool, json!({ "from": from })).unwrap();
+            assert!(text.len() < READABLE, "{tool}: {} characters\n{text}", text.len());
+            let head = if tool == "functions" { 2 } else { 1 };
+            parts.extend(text.split_inclusive('\n').skip(head));
+            match goes_on(text.lines().next().unwrap()) {
+                Some(next) => from = next,
+                None => assert!(part > 0, "{tool}: {text}"),
+            }
+        }
+        let whole = client.tool(tool, json!({ "limit": from - 1 })).unwrap();
+        assert!(whole.ends_with(&parts), "{tool} to {from}");
+        let past = client.tool(tool, json!({ "from": 10_000_000 })).unwrap();
+        assert!(past.contains(" (none from 10000000 on, of ") && past.lines().count() <= 2, "{past}");
     }
+    assert!(client.tool("strings", json!({ "limit": 0 })).unwrap_err().contains("`limit` is at least 1"));
     // The function that lists every rule of the decompiler, with thousands of calls and lines of C.
     let long = "ActionDatabase::universalAction";
     let function = client.tool("function", json!({ "name": long })).unwrap();
     assert!(function.len() < READABLE && function.contains("\ncalls (100 of "), "{function}");
+    let next = client.tool("function", json!({ "name": long, "from": 101 })).unwrap();
+    assert!(next.contains("\ncalls (101 to 200 of ") && next.contains("; `from` 201 goes on):\n"), "{next}");
     for pcode in [false, true] {
         let listing = client.tool("disassemble", json!({ "function": long, "pcode": pcode })).unwrap();
         assert!(listing.len() < READABLE && listing.lines().last().unwrap().contains(" shown; continue with addr 0x"), "{listing}");
     }
-    assert!(client.tool("pcode", json!({ "function": long, "timeout": 120.0 })).unwrap().len() < READABLE);
+    let pcode = client.tool("pcode", json!({ "function": long, "timeout": 120.0 })).unwrap();
+    let next = client.tool("pcode", json!({ "function": long, "timeout": 120.0, "from": goes_on(pcode.lines().last().unwrap()).unwrap(), "limit": 1 })).unwrap();
+    let after = client.tool("pcode", json!({ "function": long, "timeout": 120.0, "limit": 1_000_000 })).unwrap();
+    let operations = |text: &str| text.lines().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>();
+    assert_eq!(operations(&next), [operations(&after)[operations(&pcode).len()].clone()]);
+    assert!(pcode.len() < READABLE);
 
     // The C in parts, the second from where the first says it goes on, is the C as a whole has it.
     let mut c_lines = |arguments: Value| -> Vec<String> {
@@ -112,7 +133,7 @@ fn several_functions_share_an_answer() {
     let long = "ActionDatabase::universalAction";
     let entry = client.entry();
     let text = client.tool("decompile", json!({ "functions": [long, entry], "timeout": 120.0 })).unwrap();
-    assert!(text.len() < 25_000 && text.contains(" goes on, `limit` "), "{text}");
+    assert!(text.len() < 25_000 && text.contains(" goes on)\n"), "{text}");
     assert!(text.rsplit("\n// ").next().unwrap().starts_with(&entry), "{text}");
     let listed = client.tool("functions", json!({ "sort": "size", "limit": 2_000 })).unwrap();
     let many: Vec<&str> = listed.lines().rev().take(60).map(|line| line.split(' ').next().unwrap()).collect();
@@ -187,14 +208,39 @@ fn a_timeout_of_nothing_is_refused_and_costs_no_decompiler() {
     let before = decompiler();
     assert!(!before.is_empty());
     for (tool, given) in [("decompile", json!({ "functions": ["0x401000"] })), ("pcode", json!({ "function": "0x401000" })), ("trace", json!({ "function": "0x401000", "returns": true })), ("structs", json!({ "function": "0x401000" })), ("run", json!({ "function": "0x401000" }))] {
-        for seconds in [0.0, -1.0] {
+        for seconds in [0.0, -1.0, -1e308] {
             let mut given = given.clone();
             given["path"] = json!(path);
             given["timeout"] = json!(seconds);
-            assert_eq!(client.tool(tool, given).unwrap_err(), format!("`timeout` is a number of seconds above 0, not {seconds}"), "{tool}");
+            assert_eq!(client.tool(tool, given).unwrap_err(), format!("`timeout` is a number of seconds above 0, not {seconds:?}"), "{tool}");
         }
     }
+    client.tool("decompile", json!({ "path": path, "functions": ["0x401000"], "timeout": 1e308 })).unwrap();
     assert_eq!(decompiler(), before);
+}
+
+/// The next part of a long function comes from the C already there, which an edit makes stale.
+#[test]
+fn the_next_part_of_a_function_costs_no_decompilation() {
+    let mut client = Client::start();
+    let part = |client: &mut Client, more: Value| {
+        let mut arguments = json!({ "path": ORACLE_ELF, "functions": ["0x1254"] });
+        arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        client.tool("decompile", arguments)
+    };
+    let server = client.child.id().to_string();
+    let decompiler = || String::from_utf8(Command::new("pgrep").args(["-P", &server]).output().unwrap().stdout).unwrap();
+    let wholes = [false, true].map(|addresses| part(&mut client, json!({ "addresses": addresses })).unwrap());
+    let first = decompiler();
+    // Without its decompiler the server would start another to decompile again.
+    assert!(Command::new("kill").arg(first.trim()).status().unwrap().success());
+    for (addresses, whole) in [false, true].into_iter().zip(&wholes) {
+        let second = part(&mut client, json!({ "addresses": addresses, "from": 2, "limit": 1 })).unwrap();
+        assert_eq!(second.lines().nth(1), whole.lines().nth(2), "{second}\n{whole}");
+    }
+    assert!(decompiler().lines().all(|child| child == first.trim()));
+    client.tool("rename", json!({ "path": ORACLE_ELF, "addr": "0x1254", "name": "turned" })).unwrap();
+    assert!(part(&mut client, json!({})).unwrap().contains(" turned("));
 }
 
 /// A request that runs out of time answers with what it has, says what is missing, and leaves
@@ -204,16 +250,21 @@ fn a_request_out_of_time_says_what_is_missing() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/chain.elf");
     let top = "0x401030";
     let decompile = |client: &mut Client, more: Value| {
-        let mut arguments = json!({ "path": path, "functions": [top, "0x401000", "0x401000"] });
+        let mut arguments = json!({ "path": path, "functions": ["0x401000", top, top] });
         arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         let text = client.tool("decompile", arguments).unwrap();
         // How long each function took differs from call to call.
         text.lines().map(|line| if line.starts_with("// 0x") { line.split(" (").next().unwrap() } else { line }).collect::<Vec<_>>().join("\n")
     };
     let mut client = Client::start();
+    let alone = decompile(&mut client, json!({ "functions": [top], "deadline": 1e-9 }));
+    assert!(alone.starts_with(&format!("// {top}\n// the request ran out of time before 1 of the functions this one calls")), "{alone}");
+    // The small one comes first, though the large one was asked for first.
     let cut = decompile(&mut client, json!({ "deadline": 1e-9 }));
-    assert!(cut.starts_with(&format!("// {top}\n// the request ran out of time before 1 of the functions this one calls")), "{cut}");
-    assert!(cut.ends_with("// 2 of the 3 functions are left out, for the request ran out of time. Ask for them again: 0x401000 0x401000"), "{cut}");
+    assert!(cut.starts_with(&format!("// {top}\n")) && cut.contains("return"), "{cut}");
+    assert!(cut.ends_with(&format!("// 2 of the 3 functions are left out, for the request ran out of time. Ask for them again: 0x401000 {top}")), "{cut}");
+    // With the time for all, they are in the order asked for.
+    assert!(decompile(&mut client, json!({})).starts_with("// 0x401000\n"));
     assert_eq!(decompile(&mut client, json!({})), decompile(&mut Client::start(), json!({})));
 }
 
@@ -467,6 +518,9 @@ fn a_table_of_pointers_is_told_to_its_end() {
     // An address inside a table is told by its slot, not as a table of the slots after it.
     let inside = client.tool("addr", json!({ "path": path, "addr": "0xffffffffc00000a8" })).unwrap();
     assert!(inside.ends_with("\nslot 12 (+0x60) of the table at 0xffffffffc0000048, which has 47 slots to the next name, reference or string, at 0xffffffffc00001c0: 2 with a function, 3 with an import; `xrefs` of 0xffffffffc0000048 lists them\n"), "{inside}");
+    // So is an empty slot, though what follows it holds pointers too.
+    let empty = client.tool("addr", json!({ "path": path, "addr": "0xffffffffc0000070" })).unwrap();
+    assert!(empty.contains("\nslot 5 (+0x28) of the table at 0xffffffffc0000048, which has 47 slots"), "{empty}");
     // Longer than the 256 bytes shown of anything else.
     assert!(client.tool("bytes", table).unwrap().starts_with("376 bytes at"));
     // A slot of the loader's table, which `say` calls `puts` through, is not a table.
@@ -667,6 +721,12 @@ fn a_function_runs_on_the_arguments_it_is_given() {
     // prefix and a float in an SSE register: 2.5 cuts to 2, and not a number to the lowest integer.
     let bumped = client.tool("run", json!({ "path": ORACLE_ELF, "addr": "0x1416", "args": ["hex:0a000000"] })).unwrap();
     assert_eq!(bumped, "0x1416 returned RAX = 0xa (10) after 3 instructions\nargument 1, a buffer at 0x7ee01000, now: 0d 00 00 00\n");
+    // An address to skip, or to run before, is that place and not the function around it.
+    let around = |option: &str, place: &str| json!({ "path": ORACLE_ELF, "function": "0x1400", "args": ["buf:8", 4], option: [place] });
+    let filled = "0x1400(fill) returned RAX = 0x7ee01000 (2128613376) after 6 instructions\nargument 1, a buffer at 0x7ee01000, now: 07 07 07 07 00 00 00 00\nran stand-ins for: memset x1\n";
+    assert_eq!(client.tool("run", around("skip", "0x1416:0")).unwrap(), filled);
+    assert_eq!(client.tool("run", around("skip", "fill:0")).unwrap().lines().last().unwrap(), "skipped: 0x1400(fill) x1");
+    assert!(client.tool("run", json!({ "path": ORACLE_ELF, "coverage": true, "addr": "0x1400" })).unwrap_err().contains("not `addr`"));
     let truncate = |client: &mut Client, bits: &str| client.tool("run", json!({ "path": ORACLE_ELF, "function": "0x1420", "set": [format!("XMM0={bits}")], "bits": 32 })).unwrap();
     assert_eq!(truncate(&mut client, "0x4004000000000000"), "0x1420(truncate) returned RAX = 0x2 (2) after 2 instructions\n");
     assert_eq!(truncate(&mut client, "0x7ff8000000000000"), "0x1420(truncate) returned RAX = 0x80000000 (2147483648, -2147483648 signed) after 2 instructions\n");

@@ -59,7 +59,10 @@ fn arguments(tool: &str, properties: &Map<String, Value>, binary: &str, rest: &[
         let Some(value) = rest.next() else { bail!("--{key} needs a value") };
         // A count in decimal or in hex with `0x`, or seconds with a fraction.
         let hex = || value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).and_then(|digits| u64::from_str_radix(digits, 16).ok()).map(Value::from);
-        let number = || hex().map(Ok).unwrap_or_else(|| value.parse::<u64>().map(Value::from).or_else(|_| value.parse::<f64>().map(Value::from)));
+        let whole = || value.parse::<u64>().ok().map(Value::from);
+        // JSON has no `inf` or `nan`, and would pass on that nothing was given.
+        let fraction = || value.parse::<f64>().ok().filter(|number| number.is_finite()).map(Value::from);
+        let number = || hex().or_else(whole).or_else(fraction);
         let value = if kind == "integer" || kind == "number" { number().with_context(|| format!("--{key} takes a number, in decimal or with 0x in hex, not `{value}`"))? } else { json!(value) };
         if kind == "array" {
             named.entry(key).or_insert_with(|| json!([])).as_array_mut().expect("a list").push(value);
@@ -169,7 +172,7 @@ mod tests {
     #[test]
     fn an_unknown_option_is_refused_from_a_shell() {
         let error = run("functions", "/nonexistent/binary", &["--limt".into(), "2".into()]).unwrap_err();
-        assert_eq!(error.to_string(), "`functions` has no option `--limt` (did you mean `--limit`?). Its options: `--limit`, `--pattern`, `--sort`.");
+        assert_eq!(error.to_string(), "`functions` has no option `--limt` (did you mean `--limit`?). Its options: `--from`, `--limit`, `--pattern`, `--sort`.");
     }
 
     #[test]
@@ -186,5 +189,9 @@ mod tests {
         let given = ["f", "1", "--steps", "0x10", "--set", "A=1", "--set", "B=2", "--coverage", "--snapshot", "12"].map(String::from);
         let read = arguments("run", run["inputSchema"]["properties"].as_object().unwrap(), "bin", &given).unwrap();
         assert_eq!(read, json!({ "path": "bin", "function": "f", "args": ["1"], "steps": 16, "set": ["A=1", "B=2"], "coverage": true, "snapshot": "12" }));
+        for given in ["inf", "nan", "1e999"] {
+            let error = arguments("run", run["inputSchema"]["properties"].as_object().unwrap(), "bin", &["f", "--timeout", given].map(String::from)).unwrap_err();
+            assert!(error.to_string().starts_with("--timeout takes a number"), "{error}");
+        }
     }
 }
