@@ -943,6 +943,37 @@ static bool isValueFlexible(const Varnode *vn)
   return false;
 }
 
+/// recore: C names a member of an unnamed struct or union as a member of the struct that holds it.
+/// Where \b vn points to an unnamed one, this steps back to the pointer to its holder.
+/// \param vn is the pointer a member is printed off of, and is changed to the one to print
+/// \param op is the operation that reads \b vn, and is changed with it
+void PrintC::skipUnnamed(const Varnode *&vn,const PcodeOp *&op) const
+
+{
+  while(vn->isImplied() && vn->isWritten() && !vn->hasImpliedField()) {
+    const PcodeOp *step = vn->getDef();
+    if (step->code() != CPUI_PTRSUB) return;
+    const Varnode *base = step->getIn(0);
+    const TypePointer *ptype = (const TypePointer *)base->getHighTypeReadFacing(step);
+    if (ptype->getMetatype() != TYPE_PTR || ptype->isFormalPointerRel()) return;
+    const Datatype *holder = ptype->getPtrTo();
+    const TypeField *field = (const TypeField *)0;
+    int8 newoff = 0;
+    if (holder->getMetatype() == TYPE_UNION) {
+      const ResolvedUnion *res = step->getParent()->getFuncdata()->getUnionField(ptype,step,-1);
+      if (res != (const ResolvedUnion *)0 && res->getFieldNum() >= 0)
+	field = ((const TypeUnion *)holder)->getField(res->getFieldNum());
+    }
+    else if (holder->getMetatype() == TYPE_STRUCT)
+      field = holder->findTruncation(AddrSpace::addressToByteInt(step->getIn(1)->getOffset(),ptype->getWordSize()),0,step,0,newoff);
+    if (field == (const TypeField *)0 || newoff != 0 || !glb->isLeftOut(holder,*field)) return;
+    const Datatype *read = vn->getHighTypeReadFacing(op);
+    if (read->getMetatype() != TYPE_PTR || ((const TypePointer *)read)->getPtrTo() != field->type) return;
+    vn = base;
+    op = step;
+  }
+}
+
 /// We need to distinguish between the following cases:
 ///  - ptr->        struct spacebase or array
 ///  - valueoption  on/off   (from below)
@@ -962,6 +993,7 @@ static bool isValueFlexible(const Varnode *vn)
 void PrintC::opPtrsub(const PcodeOp *op)
 
 {
+  const PcodeOp *reader = op;		// recore: the operation that reads the pointer printed
   TypePointer *ptype;
   TypePointerRel *ptrel;
   Datatype *ct;
@@ -1009,6 +1041,7 @@ void PrintC::opPtrsub(const PcodeOp *op)
     Datatype *fieldtype;
     int4 fieldid;
     int8 newoff;
+    bool named = false;		// recore: whether C has a name for the member
     if (ct->getMetatype() == TYPE_UNION) {
       if (suboff != 0)
 	throw LowlevelError("PTRSUB accesses union with non-zero offset");
@@ -1020,6 +1053,7 @@ void PrintC::opPtrsub(const PcodeOp *op)
       fieldid = fld->ident;
       fieldname = fld->name;
       fieldtype = fld->type;
+      named = !glb->isLeftOut(ct,*fld);
     }
     else {	// TYPE_STRUCT
       const TypeField *fld = ct->findTruncation(suboff,0,op,0,newoff);
@@ -1039,7 +1073,13 @@ void PrintC::opPtrsub(const PcodeOp *op)
 	fieldname = fld->name;
 	fieldtype = fld->type;
 	fieldid = fld->ident;
+	named = !glb->isLeftOut(ct,*fld);
       }
+    }
+    // recore: a member without a name of its own, unnamed or field_0x8, is a place in its holder
+    if (named && ptrel == (TypePointerRel *)0) {
+      skipUnnamed(in0,reader);
+      flex = isValueFlexible(in0);
     }
     arrayvalue = false;
     // The '&' is dropped if the output type is an array
@@ -1054,7 +1094,7 @@ void PrintC::opPtrsub(const PcodeOp *op)
 	pushOp(&object_member,op);
 	if (ptrel != (TypePointerRel *)0)
 	  pushTypePointerRel(op);
-	pushVn(in0,op,m | print_load_value);
+	pushVn(in0,reader,m | print_load_value);
 	pushAtom(Atom(fieldname,fieldtoken,EmitMarkup::no_color,ct,fieldid,op));
       }
       else {			// EMIT  &( )->name
@@ -1062,7 +1102,7 @@ void PrintC::opPtrsub(const PcodeOp *op)
 	pushOp(&pointer_member,op);
 	if (ptrel != (TypePointerRel *)0)
 	  pushTypePointerRel(op);
-	pushVn(in0,op,m);
+	pushVn(in0,reader,m);
 	pushAtom(Atom(fieldname,fieldtoken,EmitMarkup::no_color,ct,fieldid,op));
       }
     }
@@ -1073,14 +1113,14 @@ void PrintC::opPtrsub(const PcodeOp *op)
 	pushOp(&object_member,op);
 	if (ptrel != (TypePointerRel *)0)
 	  pushTypePointerRel(op);
-	pushVn(in0,op,m | print_load_value);
+	pushVn(in0,reader,m | print_load_value);
 	pushAtom(Atom(fieldname,fieldtoken,EmitMarkup::no_color,ct,fieldid,op));
       }
       else {			// EMIT  ( )->name
 	pushOp(&pointer_member,op);
 	if (ptrel != (TypePointerRel *)0)
 	  pushTypePointerRel(op);
-	pushVn(in0,op,m);
+	pushVn(in0,reader,m);
 	pushAtom(Atom(fieldname,fieldtoken,EmitMarkup::no_color,ct,fieldid,op));
       }
       if (arrayvalue)
@@ -2133,6 +2173,13 @@ void PrintC::pushPartialSymbol(const Symbol *sym,int4 off,int4 sz,
   if ((finalcast != (Datatype *)0)&&(!option_nocasts)) {
     pushOp(&typecast,op);
     pushType(finalcast);
+  }
+  // recore: leave out the unnamed structs and unions on the way to a member
+  for(int4 i=stack.size()-2;i>=0;--i) {
+    const PartialSymbolEntry &member( stack[i+1] );
+    if (stack[i].field != (const TypeField *)0 && member.field != (const TypeField *)0 &&
+	glb->isLeftOut(stack[i].parent,*stack[i].field) && !glb->isLeftOut(member.parent,*member.field))
+      stack.erase(stack.begin() + i);
   }
   // Push these on the RPN stack in reverse order
   for(int4 i=stack.size()-1;i>=0;--i)

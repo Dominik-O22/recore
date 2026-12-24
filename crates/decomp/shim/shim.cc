@@ -516,6 +516,35 @@ class LazyScope : public ScopeInternal {
   }
 };
 
+// The members of a struct or a union.
+static vector<const TypeField *> members_of(const Datatype *type) {
+  vector<const TypeField *> out;
+  if (type->getMetatype() == TYPE_STRUCT) {
+    const TypeStruct *whole = static_cast<const TypeStruct *>(type);
+    for (auto it = whole->beginField(); it != whole->endField(); ++it) out.push_back(&*it);
+  } else if (type->getMetatype() == TYPE_UNION) {
+    for (int4 i = 0; i < type->numDepend(); ++i) out.push_back(static_cast<const TypeUnion *>(type)->getField(i));
+  }
+  return out;
+}
+
+// Whether a member is a struct or union without a name inside another, which debug information's
+// readers call `anon_` and its offset: see `btf.rs` and `dwarf.rs`.
+static bool is_unnamed(const TypeField &field) {
+  if (field.name.compare(0, 5, "anon_") != 0) return false;
+  ostringstream name;
+  name << "anon_" << hex << field.offset;
+  const type_metatype kind = field.type->getMetatype();
+  return field.name == name.str() && (kind == TYPE_STRUCT || kind == TYPE_UNION) && field.type->getName().compare(0, 5, "anon_") == 0;
+}
+
+// Whether each name C finds in a struct or union, those in unnamed members included, is there once.
+static bool names_once(const Datatype *type, set<string> &names) {
+  for (const TypeField *field : members_of(type))
+    if (is_unnamed(*field) ? !names_once(field->type, names) : !names.insert(field->name).second) return false;
+  return true;
+}
+
 class SectionArchitecture : public SleighArchitecture {
   SectionImage *image;  // owned by Architecture::loader once buildLoader has run
 
@@ -561,6 +590,20 @@ class SectionArchitecture : public SleighArchitecture {
   std::function<bool(Funcdata &, ParamActive &)> returns_no_value;
   bool returnsNoValue(Funcdata &data, ParamActive &active) override {
     return returns_no_value && returns_no_value(data, active);
+  }
+
+  // Whether the C leaves out the member `field` of `holder` on the way to a member inside it: it
+  // is an unnamed struct or union, and no name it holds is also that of another member of `holder`.
+  // Said anew for each function, since a rename can change what is ambiguous.
+  map<const Datatype *, bool> unambiguous;
+  bool isLeftOut(const Datatype *holder, const TypeField &field) override {
+    if (!is_unnamed(field)) return false;
+    auto known = unambiguous.find(holder);
+    if (known == unambiguous.end()) {
+      set<string> names;
+      known = unambiguous.emplace(holder, names_once(holder, names)).first;
+    }
+    return known->second;
   }
 
   // The names to print in front of a call's arguments: see `argument_names`.
@@ -1276,6 +1319,24 @@ static string type_name(const Datatype *type) {
   ostringstream s;
   type->printRaw(s);
   return s.str();
+}
+
+// A member as C declares it where it points to functions, `int8 (*unlocked_ioctl)(file *, uint4)`,
+// and otherwise its type and its name. A function type that a typedef names keeps that name, and
+// one that takes itself, as Go can declare, is spelled out `depth` deep.
+static string declared(const Datatype *type, const string &name, int4 depth = 3) {
+  string stars, counts;
+  const Datatype *base = type;
+  for (; base->getMetatype() == TYPE_ARRAY; base = static_cast<const TypeArray *>(base)->getBase())
+    counts += '[' + to_string(static_cast<const TypeArray *>(base)->numElements()) + ']';
+  for (; base->getMetatype() == TYPE_PTR; base = static_cast<const TypePointer *>(base)->getPtrTo()) stars += '*';
+  const FuncProto *proto = base->getMetatype() == TYPE_CODE ? static_cast<const TypeCode *>(base)->getPrototype() : nullptr;
+  if (stars.empty() || proto == nullptr || depth == 0 || base->getName().compare(0, 6, "_func_") != 0)
+    return type_name(type) + (name.empty() ? "" : " ") + name;
+  string params;
+  for (int4 i = 0; i < proto->numParams(); ++i) params += (i == 0 ? "" : ", ") + declared(proto->getParam(i)->getType(), "", depth - 1);
+  if (proto->isDotdotdot()) params += params.empty() ? "..." : ", ...";
+  return declared(proto->getOutputType(), "", depth - 1) + " (" + stars + name + counts + ")(" + (params.empty() ? "void" : params) + ')';
 }
 
 // Which RD_KIND_* a value of a data type is. A typedef has the metatype of what it names.
@@ -2840,20 +2901,22 @@ int rd_type_layout(RdSession *session, const char *name, const char **out, char 
     auto header = [&](const char *kind) {
       s << kind << " " << type_name(type) << ", " << dec << type->getSize() << " bytes, alignment " << type->getAlignment() << "\n";
     };
-    auto field = [&](const TypeField &f) {
-      s << "  +0x" << hex << f.offset << " " << type_name(f.type) << " " << f.name << dec << " (" << f.type->getSize() << " bytes)\n";
+    // The members of an unnamed struct or union follow it, one step further in, each at its offset
+    // in the whole: the C names them as members of the whole.
+    std::function<void(const TypeField &, int4, int4)> field = [&](const TypeField &f, int4 base, int4 depth) {
+      s << string(2 * depth, ' ') << "+0x" << hex << base + f.offset << " " << declared(f.type, f.name) << dec << " (" << f.type->getSize() << " bytes)\n";
+      if (is_unnamed(f))
+        for (const TypeField *inner : members_of(f.type)) field(*inner, base + f.offset, depth + 1);
     };
     if (type->getTypedef() != nullptr) {
       header("typedef");
       s << "  of " << type_name(type->getTypedef()) << "\n";
     } else if (type->getMetatype() == TYPE_STRUCT) {
       header("struct");
-      const TypeStruct *st = static_cast<const TypeStruct *>(type);
-      for (auto it = st->beginField(); it != st->endField(); ++it) field(*it);
+      for (const TypeField *member : members_of(type)) field(*member, 0, 1);
     } else if (type->getMetatype() == TYPE_UNION) {
       header("union");
-      const TypeUnion *un = static_cast<const TypeUnion *>(type);
-      for (int4 i = 0; i < un->numDepend(); ++i) field(*un->getField(i));
+      for (const TypeField *member : members_of(type)) field(*member, 0, 1);
     } else if (type->isEnumType()) {
       header("enum");
       const TypeEnum *en = static_cast<const TypeEnum *>(type);
@@ -3318,7 +3381,7 @@ int rd_name_field(RdSession *session, const char *type_name, uint64_t offset, co
 
 int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err, size_t errlen) {
   Funcdata *fd = nullptr;
-  Architecture *arch = session->arch;
+  SectionArchitecture *arch = session->arch;
   // A prototype that was declared, not recovered, is the whole truth and stays as it is.
   bool declared = false;
   bool spills = false;
@@ -3420,6 +3483,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       fd->warningHeader("Decompiled again without recovered structs the code reaches past the end of: " + names);
     }
     session->locals = name_locals(session, addr, fd);
+    arch->unambiguous.clear();
     ostringstream text;
     if (session->print_c) {
       // The pretty printer numbers its tokens from one unsynchronized static counter

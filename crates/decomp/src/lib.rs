@@ -368,6 +368,21 @@ pub struct Decompiled {
     pub locals: Vec<Local>,
 }
 
+/// C without the names [`Session::decompile`] prints in front of arguments, as in
+/// `/*size*/0x168`.
+pub fn without_argument_names(c: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut parts = c.split("/*");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        match part.split_once("*/") {
+            Some((name, rest)) if !name.is_empty() && name.chars().all(word) => out += rest,
+            _ => out.extend(["/*", part]),
+        }
+    }
+    out
+}
+
 /// One disassembled instruction.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Instruction {

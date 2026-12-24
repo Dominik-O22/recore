@@ -201,7 +201,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
         on_binary("function", "One function: its extent, callers, the calls it makes (imports by name), and the strings and globals it refers to. Give `addr` or `name`.", function),
         on_binary(
             "xrefs",
-            "What refers to an address, or with `offset` what uses a field of a structure. For an address: call sites if it is a function or an import slot, and the instructions that read or write it or take its address, with the function each is in. If the address holds pointers, such as a vtable, a table of strings or a struct of functions, lists each slot to the end of the table with its offset and what it points to, empty slots in a row as one line. In a Linux kernel with BTF, a table of functions whose prototypes say which struct it is, such as a `file_operations`, lists each by its member: `.unlocked_ioctl -> binder_ioctl`.",
+            "What refers to an address, or with `offset` what uses a field of a structure. For an address: call sites if it is a function or an import slot, and the instructions that read or write it or take its address, with the function each is in. If the address holds pointers, such as a vtable, a table of strings or a struct of functions, lists each slot to the end of the table with its offset and what it points to, empty slots in a row as one line. In a Linux kernel with BTF, a table of functions whose prototypes say which struct it is, such as a `file_operations`, lists each by its member: `.unlocked_ioctl -> binder_ioctl`. A slot that points to a stub, as those of Clang's CFI are, names the function behind it.",
             xrefs,
         ),
         on_binary("decompile", "Decompiles functions to C with Ghidra's decompiler. Where a call passes a constant to a function that takes several numbers, each number has its parameter's name in front, as in `kmalloc_trace(cache,/*gfpflags*/0xdc0,/*size*/0x168)`. A function that crashes the decompiler or runs out of time is reported and the others still come back.", decompile),
@@ -266,7 +266,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
         ),
         on_binary(
             "type",
-            "The layout of a data type: size, alignment, and each field of a struct or union with its offset, or the values of an enum. A struct kept with `rename` also lists the functions passed a pointer to it. A struct with no layout, such as one a kernel prototype names, lists the recovered structs the C prints under its name. Without `name`, lists what `declare` and `rename` have recorded.",
+            "The layout of a data type: size, alignment, and each field of a struct or union with its offset, or the values of an enum. The fields of an unnamed struct or union inside it follow that one, further in; the C names them as fields of the whole. A struct kept with `rename` also lists the functions passed a pointer to it. A struct with no layout, such as one a kernel prototype names, lists the recovered structs the C prints under its name. Without `name`, lists what `declare` and `rename` have recorded.",
             edit::type_,
         ),
     ]
@@ -310,11 +310,10 @@ fn comparable(c_text: &str, program: &Program, in_new: &dyn Fn(u64) -> Option<u6
     // A bare number is an address only if the code refers to what is there: in an image
     // loaded at zero, a line number or a size is inside some section too.
     let referred_to = |addr: u64| program.refs_to(addr).next().is_some() || program.string_at(addr).is_some();
-    // What `decompile` prints in front of an argument, as in `/*size*/0x168`. One build may know
-    // the names, from its debug information or its kernel's version, where the other does not.
-    let argument_name = regex::Regex::new(r"/\*\w+\*/").expect("a valid expression");
     let line_key = |line: &str| {
-        let line = argument_name.replace_all(line, "");
+        // One build may know the names, from its debug information or its kernel's version, where
+        // the other does not.
+        let line = recore_decomp::without_argument_names(line);
         // `iVar3` and `iVar5` are both an `iVar`: which number a variable got says nothing.
         let line = numbered.replace_all(line.trim(), |found: &regex::Captures| found[0].trim_end_matches(|c: char| c.is_ascii_hexdigit() || c == '_').to_string());
         let line = recovered.replace_all(&line, |found: &regex::Captures| match u64::from_str_radix(&found[1], 16) {
@@ -664,7 +663,7 @@ fn holding(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
     let slots: Vec<String> = table.slots[..=last]
         .iter()
         .map(|&(_, held)| match held {
-            Held::Pointer(target) if program.function(target).is_some() => format!("function {}", program.label(target)),
+            Held::Pointer(target) if program.function(target).is_some() => pointed_function(program, target),
             Held::Pointer(target) => match program.string_at(target).map(|string| string.text.clone()).or_else(|| short_text(&program.image, target)) {
                 Some(text) => brief(&text),
                 None => format!("{target:#x} {}", describe_to(binary, target, depth - 1)),
@@ -688,6 +687,15 @@ fn comments<'a>(binary: &'a Binary, body: &[(u64, u64)]) -> Vec<(u64, &'a str)> 
 /// is told by what it holds, its pointers followed to what they reach.
 pub(crate) fn describe(binary: &Binary, addr: u64) -> String {
     describe_to(binary, addr, FOLLOWED)
+}
+
+/// The function at `entry`, or the one behind it where it only jumps on, which is the one a
+/// reader of a table looks for.
+fn pointed_function(program: &Program, entry: u64) -> String {
+    match program.behind(entry) {
+        Some(function) => format!("function {} through the stub {}", program.label(function), program.label(entry)),
+        None => format!("function {}", program.label(entry)),
+    }
 }
 
 /// How many pointers deep `describe` follows data.
@@ -742,7 +750,7 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
         return format!("import slot of {name}");
     }
     if binary.program.function(addr).is_some() {
-        return format!("function {}", binary.program.label(addr));
+        return pointed_function(&binary.program, addr);
     }
     if let Some(class) = binary.program.analysis.classes.iter().find(|class| class.vtable == addr) {
         return format!("vtable of {}", class.name);

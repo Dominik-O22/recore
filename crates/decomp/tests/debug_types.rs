@@ -11,8 +11,8 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// The C of `function` in the fixture `name`, decompiled with its debug information, and the
-/// engine's layout of `struct shape`.
-fn decompiled(name: &str, function: &str) -> (String, String) {
+/// engine's layout of the struct `layout`.
+fn decompiled(name: &str, function: &str, layout: &str) -> (String, String) {
     let path = fixture(name);
     let image = recore::Image::load(&path).unwrap();
     let analysis = recore::analyze(&image);
@@ -22,19 +22,31 @@ fn decompiled(name: &str, function: &str) -> (String, String) {
     importer.globals(&mut session);
     let addr = debug.functions.iter().find(|found| found.name == function).expect("the function is described").addr;
     importer.functions(&mut session, [addr]);
-    (session.decompile(addr).unwrap().c_text, session.type_layout("shape").unwrap())
+    (session.decompile(addr).unwrap().c_text, session.type_layout(layout).unwrap())
 }
 
 const SHAPE: &str = "struct shape, 32 bytes, alignment 8
   +0x0 color tint (4 bytes)
   +0x4 number size (4 bytes)
   +0x10 node * points (8 bytes)
-  +0x18 _func_int4_shape_ptr_int4() * area (8 bytes)
+  +0x18 int4 (*area)(shape *, int4) (8 bytes)
 ";
+
+/// C names the members of an unnamed struct as those of the struct around it. `type` says where
+/// each is, and an unnamed struct that is itself meant keeps the whole path to it.
+#[test]
+fn a_member_of_an_unnamed_struct_is_named_without_it() {
+    let (c_text, layout) = decompiled("unnamed.elf", "sums", "request");
+    assert!(c_text.contains("return request->id + request->second;"), "{c_text}");
+    assert!(layout.contains("\n    +0x10 anon_union_"), "{layout}");
+    assert!(layout.contains("\n        +0x14 int4 second (4 bytes)\n"), "{layout}");
+    let (c_text, _) = decompiled("unnamed.elf", "passes", "request");
+    assert!(c_text.contains("(&(request->anon_8).anon_8,request->id)"), "{c_text}");
+}
 
 #[test]
 fn dwarf_gives_fields_their_names() {
-    let (c_text, layout) = decompiled("types.elf", "draw");
+    let (c_text, layout) = decompiled("types.elf", "draw", "shape");
     assert!(c_text.contains("(shape *shape)\n"), "{c_text}");
     // A bitfield, a call through a typed function pointer, and an enum field.
     assert!(c_text.contains("if (shape->visible == 0)"), "{c_text}");
@@ -45,7 +57,7 @@ fn dwarf_gives_fields_their_names() {
 
 #[test]
 fn a_pdb_gives_fields_their_names() {
-    let (c_text, layout) = decompiled("types.exe", "draw");
+    let (c_text, layout) = decompiled("types.exe", "draw", "shape");
     assert!(c_text.contains("(shape *shape)\n"), "{c_text}");
     assert!(c_text.contains("if (shape->visible == 0)"), "{c_text}");
     assert!(c_text.contains("(*shape->area)(shape,3)"), "{c_text}");

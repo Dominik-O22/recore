@@ -337,6 +337,14 @@ fn a_table_of_pointers_is_told_to_its_end() {
 }
 
 #[test]
+fn a_table_of_stubs_names_the_functions_behind_them() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/unnamed.elf");
+    let table = Client::start().tool("xrefs", json!({ "path": path, "addr": "0x2202a8" })).unwrap();
+    assert!(table.contains("+0x0 -> 0x210224 function 0x210234(sums) through the stub 0x210224(sums_stub)\n"), "{table}");
+    assert!(table.contains("+0x10 -> 0x210234 function 0x210234(sums)\n"), "{table}");
+}
+
+#[test]
 fn a_call_that_passes_a_constant_says_which_parameter_it_is() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/calls.o");
     let mut client = Client::start();

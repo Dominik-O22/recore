@@ -70,6 +70,12 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   that register's trial active, so the function returns a value in the same decompilation.
   Upstream has no way to take what the callers show. Marked with `recore:` comments.
 
+- `cpp/architecture.hh`, `cpp/printc.hh` and `cpp/printc.cc`, `Architecture::isLeftOut`: a
+  virtual method, which says no in the engine, that `PrintC::opPtrsub` and
+  `PrintC::pushPartialSymbol` ask of each struct or union on the way to a member. `crates/decomp`
+  leaves the unnamed ones out, as C does: `regs->user_regs.regs[5]`, not
+  `(regs->anon_0).user_regs.regs[5]`. Marked with `recore:` comments.
+
 - `cpp/architecture.hh` and `cpp/printc.cc`, `Architecture::argumentNames`: a virtual method,
   which names nothing in the engine, that `PrintC::opCall` asks for a name to print as a comment
   in front of each argument of a call. `crates/decomp` names the numbers a call passes to a
