@@ -27,6 +27,9 @@ struct Region<'a> {
     changed: Vec<u32>,
     /// Per page, what the last gap scan of it did.
     scans: Vec<Option<PageScan>>,
+    /// Per block of [`RETRY_REACH`] bytes, whether an indirect jump that did not resolve lies in
+    /// it: of the many paths that run into decoded code, few come near one.
+    unresolved_near: Vec<bool>,
     /// One bit per byte: the byte is part of a decoded instruction.
     covered: Vec<u64>,
     /// One bit per byte: two decoded instructions share the byte, as happens when data is
@@ -117,6 +120,12 @@ impl Region<'_> {
 
     fn follows_break(&self, offset: usize) -> bool {
         self.flags[offset] & FOLLOWS_BREAK != 0
+    }
+
+    /// Whether an indirect jump that did not resolve may lie within [`RETRY_REACH`] of `offset`.
+    fn may_reach_unresolved(&self, offset: usize) -> bool {
+        let block = offset / RETRY_REACH as usize;
+        self.unresolved_near[block] || self.unresolved_near[block + 1]
     }
 
     /// Notes that `insn_len` or a [`FOLLOWS_BREAK`] flag changed at `offset`.
@@ -506,8 +515,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
             let queue = if self.pending.is_empty() { &mut self.deferred } else { &mut self.pending };
             let Some(next) = queue.last() else { break };
             let region = self.regions.iter().position(|r| r.section.contains(next.addr));
-            let decoded = region.is_some_and(|index| self.regions[index].insn_len[(next.addr - self.regions[index].section.addr) as usize] != 0);
-            if region.is_none() || decoded && !(next.trusted && self.unresolved.range(next.addr..next.addr + RETRY_REACH).next().is_some()) {
+            let offset = region.map_or(0, |index| (next.addr - self.regions[index].section.addr) as usize);
+            let decoded = region.is_some_and(|index| self.regions[index].insn_len[offset] != 0);
+            if region.is_none() || decoded && !(next.trusted && region.is_some_and(|index| self.regions[index].may_reach_unresolved(offset))) {
                 queue.pop();
                 continue;
             }
@@ -660,6 +670,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                             Some(table) => self.accept_table(jump, table, A::after_jump(state, insn), trusted, speculative),
                             None => {
                                 self.unresolved.insert(jump);
+                                self.regions[index].unresolved_near[offset / RETRY_REACH as usize] = true;
                             }
                         }
                         true
@@ -835,8 +846,11 @@ impl<'a, A: Arch> Explorer<'a, A> {
     /// jump follows in a straight line, replays the instructions up to it with this path's
     /// state, which may know the table that the first path to get there did not.
     fn retry_jump_ahead(&mut self, index: usize, addr: u64, mut state: A::State) {
-        let Some(&jump) = self.unresolved.range(addr..addr + RETRY_REACH).next() else { return };
         let section = self.regions[index].section;
+        if !self.regions[index].may_reach_unresolved((addr - section.addr) as usize) {
+            return;
+        }
+        let Some(&jump) = self.unresolved.range(addr..addr + RETRY_REACH).next() else { return };
         for decoded in A::decode(self.image, &section.data[(addr - section.addr) as usize..], addr) {
             let Some(insn) = decoded.insn else { return };
             match A::flow(&insn, &state, self.image) {
@@ -1836,6 +1850,7 @@ fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a
             flags: initial_flags(&marked, symbols, section),
             changed: vec![0; section.data.len() / PAGE + 1],
             scans: vec![None; section.data.len() / PAGE + 1],
+            unresolved_near: vec![false; section.data.len() / RETRY_REACH as usize + 2],
             covered: vec![0; section.data.len() / 64 + 2],
             shared: vec![0; section.data.len() / 64 + 2],
         })
