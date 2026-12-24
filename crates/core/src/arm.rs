@@ -198,6 +198,9 @@ impl A32 {
     /// `[start, end)` of the data a PC-relative load reads: `LDR`, `LDRB`, the halfword and
     /// doubleword forms, and `VLDR`.
     pub(crate) fn literal_range(self) -> Option<(u64, u64)> {
+        if self.rn() != PC {
+            return None;
+        }
         let address = |offset: u32, up: bool| if up { self.pc().wrapping_add(u64::from(offset)) } else { self.pc().wrapping_sub(u64::from(offset)) };
         if let Some(transfer) = self.transfer() {
             let Offset::Immediate(offset) = transfer.offset else { return None };
@@ -216,6 +219,9 @@ impl A32 {
 
     /// The register a literal `LDR` of a word loads.
     fn literal_word_register(self) -> Option<usize> {
+        if self.rn() != PC {
+            return None;
+        }
         let transfer = self.transfer()?;
         (self.literal_range().is_some() && transfer.size == 4 && !transfer.signed).then_some(transfer.rt)
     }
@@ -252,6 +258,10 @@ impl A32 {
 
     /// `CMP Rn, #imm` and `CMP Rn, Rm` where `Rm` holds a number.
     fn compare(self, state: &State) -> Option<(usize, u32)> {
+        // A data-processing instruction of opcode 10 that sets the flags.
+        if self.word & 0x0DF0_0000 != 0x0150_0000 {
+            return None;
+        }
         match self.data_processing()? {
             (10, true, rn, _, Operand::Immediate(bound)) => Some((rn, bound)),
             (10, true, rn, _, Operand::Shifted { rm, left: 0 }) => match state.registers[rm] {
@@ -435,9 +445,9 @@ fn step_a32(state: &mut State, insn: A32) {
     }
     let kept = state.compare.filter(|_| !insn.sets_flags());
     state.written = 0;
-    let before = state.registers;
+    let before = insn.conditional().then_some(state.registers);
     apply_a32(state, insn);
-    if insn.conditional() {
+    if let Some(before) = before {
         for register in (0..16).filter(|register| state.written >> register & 1 != 0) {
             if state.registers[register] != before[register] {
                 state.registers[register] = Value::Unknown;
@@ -453,11 +463,13 @@ fn apply_a32(state: &mut State, insn: A32) {
         state.set(register, insn.literal.map_or(Value::Unknown, Value::Const));
         return;
     }
-    if let Some((register, address)) = insn.adr() {
+    // Data processing, and what shares its encoding.
+    let processes = word >> 26 & 3 == 0;
+    if processes && let Some((register, address)) = insn.adr() {
         state.set(register, Value::Const(address as u32));
         return;
     }
-    if let Some((register, other)) = insn.adds_pc() {
+    if processes && let Some((register, other)) = insn.adds_pc() {
         let value = match state.registers[other] {
             Value::Const(offset) => Value::Const(offset.wrapping_add(insn.pc() as u32)),
             _ => Value::Unknown,
@@ -465,7 +477,7 @@ fn apply_a32(state: &mut State, insn: A32) {
         state.set(register, value);
         return;
     }
-    if let Some((register, half, top)) = insn.move_half() {
+    if processes && let Some((register, half, top)) = insn.move_half() {
         let value = match (top, state.registers[register]) {
             (false, _) => Value::Const(half),
             (true, Value::Const(low)) => Value::Const(half << 16 | low & 0xFFFF),
@@ -478,11 +490,11 @@ fn apply_a32(state: &mut State, insn: A32) {
         state.clobber(CALLER_SAVED);
         return;
     }
-    if let Some((_, true)) = insn.exchange() {
+    if processes && let Some((_, true)) = insn.exchange() {
         state.clobber(CALLER_SAVED);
         return;
     }
-    if let Some((opcode, _, rn, rd, operand)) = insn.data_processing() {
+    if processes && let Some((opcode, _, rn, rd, operand)) = insn.data_processing() {
         // TST, TEQ, CMP and CMN write nothing.
         if (8..=11).contains(&opcode) || rd == PC {
             return;
@@ -580,7 +592,13 @@ fn flow_a32(insn: A32, state: &State) -> Option<Flow> {
         });
     }
     let word = insn.word;
-    if insn.condition() == 15 {
+    // What writes PC names it as its destination, or in its list of registers, but for UDF.
+    let may_leave = match word >> 25 & 7 {
+        0b100 => word >> PC & 1 != 0,
+        0b101..=0b111 => false,
+        _ => insn.rd() == PC || word & 0x0FF0_00F0 == 0x07F0_00F0,
+    };
+    if insn.condition() == 15 || !may_leave {
         return None;
     }
     // UDF, which traps.
