@@ -632,7 +632,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                 if A::CALL_MAY_BE_FAR_JUMP && !speculative && trusted && A::branches_reach_far(insn) {
                     self.branches_reach_far = true;
                 }
-                let Some(flow) = A::flow(insn, &state, self.image) else {
+                let Some(mut flow) = A::flow(insn, &state, self.image) else {
                     if A::jumps_by_state(insn) || A::in_conditional_block(insn) {
                         self.regions[index].flags[offset] |= STEERS;
                     }
@@ -691,10 +691,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
                 };
                 self.regions[index].flags[offset] |= STEERS;
                 // As [`crate::arch::flow_at`] says.
-                let flow = match flow {
-                    Flow::Jump(target) if is_rewritten(flags) => Flow::Branch(self.image.jump_label(decoded.addr).unwrap_or(target)),
-                    flow => flow,
-                };
+                if is_rewritten(flags) && let Flow::Jump(target) = flow {
+                    flow = Flow::Branch(self.image.jump_label(decoded.addr).unwrap_or(target));
+                }
                 // A call or jump through a variable reads it, as an instruction that loads it
                 // does. An import's slot is reported with the call instead.
                 if let Flow::CallIndirect(Some(slot)) | Flow::JumpIndirect(Some(slot)) = flow

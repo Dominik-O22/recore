@@ -27,14 +27,21 @@ pub enum Flow {
 /// it turns from a `nop` into a jump or back, goes either way, and so may a jump that an alternative
 /// overwrites, as with a `nop` on a CPU that has some feature. `state` matters only to what goes
 /// through a register.
+#[inline(always)]
 pub fn flow_at<A: Arch>(addr: u64, insn: &A::Insn, state: &A::State, image: &Image) -> Option<Flow> {
     let flow = A::flow(insn, state, image);
-    let may_be_label = || matches!(flow, Some(Flow::Jump(_))) || flow.is_none() && A::is_padding(insn);
-    if !image.jump_labels.is_empty() && may_be_label() && let Some(target) = image.jump_label(addr) {
-        return Some(Flow::Branch(target));
-    }
+    if image.jump_labels.is_empty() && image.patched_code.is_empty() { flow } else { patched_flow::<A>(addr, insn, flow, image) }
+}
+
+#[inline(never)]
+fn patched_flow<A: Arch>(addr: u64, insn: &A::Insn, flow: Option<Flow>, image: &Image) -> Option<Flow> {
     match flow {
-        Some(Flow::Jump(target)) if image.is_patched(addr) => Some(Flow::Branch(target)),
+        Some(Flow::Jump(target)) => match image.jump_label(addr) {
+            Some(target) => Some(Flow::Branch(target)),
+            None if image.is_patched(addr) => Some(Flow::Branch(target)),
+            None => flow,
+        },
+        None if A::is_padding(insn) => image.jump_label(addr).map(Flow::Branch),
         flow => flow,
     }
 }

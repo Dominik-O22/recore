@@ -667,10 +667,11 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         // sized symbol. Only jumps to the top of a chunk matter, and most images have no chunks.
         let mut jumped_to: FxHashMap<u64, FxHashSet<u64>> = chunks.iter().map(|chunk| (chunk.start, FxHashSet::default())).collect();
         if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
+            let (first, length) = (first.start, last.start - first.start);
             for function in &functions {
                 for control in &function.controls {
                     if let Flow::Jump(target) | Flow::Branch(target) = control.flow
-                        && (first.start..=last.start).contains(&target)
+                        && target.wrapping_sub(first) <= length
                         && let Some(sources) = jumped_to.get_mut(&target)
                     {
                         sources.insert(function.start);
