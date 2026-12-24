@@ -247,7 +247,7 @@ fn a_function_that_comes_back_from_a_call_into_the_next_one_calls_it() {
 #[test]
 fn archive_prototypes_parse() {
     use recore_decomp::prototypes::Platform;
-    for (target, platform) in [(Target::X86Windows, Platform::Windows), (Target::X86_64Gcc, Platform::Linux), (Target::Aarch64, Platform::MacOs), (Target::Aarch64, Platform::LinuxKernel), (Target::X86_64Gcc, Platform::LinuxKernel)] {
+    for (target, platform) in [(Target::X86Windows, Platform::Windows), (Target::X86_64Gcc, Platform::Linux), (Target::Aarch64, Platform::MacOs), (Target::Aarch64, Platform::LinuxKernel(None)), (Target::X86_64Gcc, Platform::LinuxKernel(None))] {
         let mut session = Session::new(&vendored_spec_dir().unwrap(), target, &[Section { addr: 0x1000, data: &[0xc3], readonly: true, code: true }]).unwrap();
         recore_decomp::prototypes::declare(&mut session, target, platform, std::iter::empty()).unwrap();
         let declarations: Vec<(&str, String)> = recore_decomp::prototypes::archive_declarations(target, platform).collect();
@@ -283,6 +283,25 @@ fn a_kernel_module_imports_take_the_kernels_prototypes() {
     assert!(module.c_text.contains("memdup_user(param_1,param_2)"), "{}", module.c_text);
     let program = decompile(false);
     assert!(program.params.is_empty() && program.c_text.contains("memdup_user();"), "{}", program.c_text);
+}
+
+/// A module's import takes the prototype of the kernel its `vermagic` names: `can_put_echo_skb`
+/// gained its fourth parameter after 5.10.
+#[test]
+fn a_kernel_module_imports_take_the_prototypes_of_its_own_kernel() {
+    use recore::image::{Format, Machine};
+    // call [rip+0xffa] (the slot at 0x2000); ret
+    let code = [0xff, 0x15, 0xfa, 0x0f, 0x00, 0x00, 0xc3];
+    let parameters = |modinfo: &str| {
+        let section = |name: &str, addr, data| recore::image::Section { name: name.into(), addr, data, file_offset: None, executable: name == ".text", writable: false };
+        let sections = vec![section(".text", 0x1000, code.to_vec()), section(".got", 0x2000, vec![0; 8]), section(".modinfo", 0x3000, modinfo.into())];
+        let mut image = recore::Image { kernel_module: true, ..recore::Image::bare("test".into(), Format::Elf, Machine::X86_64, 0x1000, sections) };
+        image.import_slots.insert(0x2000, "can_put_echo_skb".into());
+        let analysis = recore::analyze(&image);
+        Session::from_image(&image, &analysis).unwrap().decompile(0x1000).unwrap().params.len()
+    };
+    let modules = ["license=GPL\0vermagic=5.10.198-android13-4 SMP preempt\0", "vermagic=5.15.178 SMP\0", "vermagic=6.12.107+deb13-amd64 SMP\0", "license=GPL\0"];
+    assert_eq!(modules.map(parameters), [3, 4, 4, 4]);
 }
 
 /// A Linux import takes its arguments from the C library archive: `long` is as wide as the
