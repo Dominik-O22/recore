@@ -19,8 +19,8 @@ struct Region<'a> {
     /// Per byte, the length of the decoded instruction that begins there, or zero.
     insn_len: Vec<u8>,
     /// Per byte, what is known about the address: [`FOLLOWS_BREAK`], [`ASKED_AS_START`],
-    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`], [`IN_SYMBOL`], [`PATCHED`] and [`JUMP_LABEL`].
-    /// One array, so that looking up a call's target touches one place in memory.
+    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`] and [`IN_SYMBOL`]. One array, so that
+    /// looking up a call's target touches one place in memory.
     flags: Vec<u8>,
     /// Per page, the time `insn_len` or a [`FOLLOWS_BREAK`] flag last changed in it, on the
     /// explorer's clock.
@@ -43,15 +43,18 @@ const REFERENCED: u8 = 4;
 /// The byte is part of a jump table that lies among the code, of a literal pool, or of data the
 /// file marks as such.
 const IN_TABLE: u8 = 8;
-/// The file marks the byte as data, which also makes it [`IN_TABLE`].
+/// The file marks the byte as data, which also makes it [`IN_TABLE`]. Without that, the kernel
+/// rewrites the code here while it runs: see [`is_rewritten`].
 const MARKED_DATA: u8 = 16;
 /// The address lies strictly inside a function an ELF symbol gives a size, where only what the
 /// file says starts another: a symbol or an unwind frame, or a call from outside the symbol.
 const IN_SYMBOL: u8 = 32;
-/// The kernel overwrites the byte with other code, so a `nop` there is code and not padding.
-const PATCHED: u8 = 64;
-/// The instruction is one of [`Image::jump_labels`]: a `nop` there is no padding.
-const JUMP_LABEL: u8 = 128;
+
+/// Whether the `flags` of an address say that a kernel's alternative or jump label rewrites the
+/// instruction there, so that a `nop` is code and not padding.
+fn is_rewritten(flags: u8) -> bool {
+    flags & (IN_TABLE | MARKED_DATA) == MARKED_DATA
+}
 
 /// The gap scan works through a section in pages of this many bytes.
 const PAGE: usize = 4096;
@@ -385,12 +388,14 @@ impl<'a, A: Arch> Explorer<'a, A> {
         self.image.bytes_from(addr).and_then(|bytes| A::decode(self.image, bytes, addr).next()?.insn).is_some_and(|insn| A::is_padding(&insn))
     }
 
-    /// Whether the jump at `jump` to `target` makes a function with the entry marker before it, as
+    /// Whether the jump at `offset` of region `index` to `target` makes a function with the entry marker before it, as
     /// in `bti c; b f`, and lands on another. A function that jumps from there into its own loop
     /// lands on none.
-    fn is_marked_stub(&self, jump: u64, target: u64) -> bool {
-        const MARKER_LEN: u64 = 4;
-        let start = jump.wrapping_sub(MARKER_LEN);
+    fn is_marked_stub(&self, index: usize, offset: usize, target: u64) -> bool {
+        const MARKER_LEN: usize = 4;
+        let region = &self.regions[index];
+        let Some(before) = offset.checked_sub(MARKER_LEN).filter(|&before| region.flags[before] & ASKED_AS_START != 0) else { return false };
+        let start = region.section.addr + before as u64;
         let marked = |addr: u64| self.image.bytes_from(addr).and_then(|bytes| A::decode(self.image, bytes, addr).next()?.insn).is_some_and(|insn| A::is_entry_marker(&insn));
         self.starts.contains_key(&start) && marked(start) && marked(target)
     }
@@ -537,8 +542,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
             A::seek(decoder, (start - section.addr) as usize);
             while let Some(decoded) = A::decode_next(decoder) {
                 let offset = (decoded.addr - section.addr) as usize;
+                let flags = self.regions[index].flags[offset];
                 // Code does not run on into its constants, nor into a table.
-                if self.regions[index].flags[offset] & IN_TABLE != 0 {
+                if flags & IN_TABLE != 0 {
                     break;
                 }
                 if std::mem::replace(&mut self.regions[index].insn_len[offset], decoded.len.max(1)) != 0 {
@@ -560,15 +566,13 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     self.regions[index].flags[offset] |= FOLLOWS_BREAK;
                     break;
                 }
-                let label = self.regions[index].flags[offset] & JUMP_LABEL != 0;
-                let patched = label || self.regions[index].flags[offset] & PATCHED != 0;
-                let Some(insn) = decoded.insn.filter(|insn| !(after_call && A::ends_code(insn) && !patched)) else {
+                let Some(insn) = decoded.insn.filter(|insn| !(after_call && A::ends_code(insn) && !is_rewritten(flags))) else {
                     self.regions[index].insn_len[offset] = 0;
                     break;
                 };
                 after_call = false;
                 self.regions[index].cover(offset, usize::from(decoded.len.max(1)));
-                if label && let Some(target) = self.image.jump_label(decoded.addr) {
+                if is_rewritten(flags) && let Some(target) = self.image.jump_label(decoded.addr) {
                     if !speculative {
                         self.jumps.push((decoded.addr, target));
                     }
@@ -626,7 +630,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                 };
                 // As [`crate::arch::flow_at`] says.
                 let flow = match flow {
-                    Flow::Jump(target) if self.regions[index].flags[offset] & PATCHED != 0 => Flow::Branch(target),
+                    Flow::Jump(target) if is_rewritten(flags) => Flow::Branch(target),
                     flow => flow,
                 };
                 // A call or jump through a variable reads it, as an instruction that loads it
@@ -658,7 +662,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     // for patches lands on the filler after it. Nor inside a sized symbol,
                     // where it goes on in that function.
                     Flow::Jump(target)
-                        if (decoded.addr == start && self.starts.contains_key(&start) || self.is_marked_stub(decoded.addr, target))
+                        if (decoded.addr == start && self.starts.contains_key(&start) || self.is_marked_stub(index, offset, target))
                             && !self.is_padding_at(target)
                             && !self.in_symbol(target) =>
                     {
@@ -1636,8 +1640,8 @@ impl<'a, A: Arch> Explorer<'a, A> {
                             !A::LITERAL_POOLS && self.regions[index].flags.get((scanned_to - section.addr) as usize).is_some_and(|flags| flags & (IN_TABLE | MARKED_DATA) == IN_TABLE)
                         };
                         let opens_after_hash = || padding_opens_after_hash && self.hash_before(index, decoded.addr);
-                        let patched = self.regions[index].flags[at] & (PATCHED | JUMP_LABEL) != 0;
-                        if (A::is_padding(insn) && !patched && !opens_after_hash()) || before_table() {
+                        let rewritten = is_rewritten(self.regions[index].flags[at]);
+                        if (A::is_padding(insn) && !rewritten && !opens_after_hash()) || before_table() {
                             skipped_padding = true;
                             continue;
                         }
@@ -1847,7 +1851,7 @@ impl Pointers {
 /// a damaged file lays over each other, are each cut to the section.
 fn initial_flags(marked: &[(u64, u64)], patched: &[(u64, u64)], labels: &[(u64, u64)], symbols: &[(u64, u64)], section: &Section) -> Vec<u8> {
     let mut flags = vec![0; section.data.len()];
-    for (ranges, flag) in [(marked, IN_TABLE | MARKED_DATA), (patched, PATCHED)] {
+    for (ranges, flag) in [(marked, IN_TABLE | MARKED_DATA), (patched, MARKED_DATA)] {
         let first = ranges.partition_point(|&(_, end)| end <= section.addr);
         for &(start, end) in ranges[first..].iter().take_while(|&&(start, _)| start < section.end()) {
             let (from, to) = (start.max(section.addr), end.min(section.end()));
@@ -1858,7 +1862,7 @@ fn initial_flags(marked: &[(u64, u64)], patched: &[(u64, u64)], labels: &[(u64, 
     }
     let first = labels.partition_point(|&(label, _)| label < section.addr);
     for &(label, _) in labels[first..].iter().take_while(|&&(label, _)| label < section.end()) {
-        flags[(label - section.addr) as usize] |= JUMP_LABEL;
+        flags[(label - section.addr) as usize] |= MARKED_DATA;
     }
     // Each lies in the section it starts in.
     let first = symbols.partition_point(|&(start, _)| start < section.addr);
