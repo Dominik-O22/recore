@@ -1,4 +1,5 @@
-//! Names from the symbol table an ELF file keeps when it is not stripped, `.symtab`.
+//! Names from the symbol table an ELF file keeps when it is not stripped, `.symtab`, and the sizes
+//! that it and `.dynsym` give variables.
 //!
 //! These names only label addresses: a symbol makes no function start and gives none its size, so
 //! a file that lies in them has wrong names and the same functions as without them. A name that
@@ -23,7 +24,8 @@ const LONGEST: usize = 4096;
 /// (`write` before `__write`), and then the first in the table.
 type Rank = (bool, bool, bool, usize, usize);
 
-/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`.
+/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`, and
+/// takes the size of each variable from the symbol that names it.
 pub(crate) fn name(file: &object::File, image: &mut Image) {
     let _phase = phase::scope("load/symtab");
     // Of the sections that are loaded. Any other holds no address, whatever its symbols say.
@@ -32,7 +34,9 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         sections.resize(sections.len().max(section.index().0 + 1), 0..0);
         sections[section.index().0] = section.address()..section.address().saturating_add(section.size());
     }
-    let mut best: FxHashMap<u64, (Rank, &[u8])> = FxHashMap::default();
+    let exported = file.dynamic_symbols().filter(|symbol| symbol.kind() == SymbolKind::Data && symbol.is_definition() && symbol.size() > 0);
+    image.variable_sizes = exported.map(|symbol| (symbol.address(), symbol.size())).collect();
+    let mut best: FxHashMap<u64, (Rank, &[u8], u64)> = FxHashMap::default();
     for (index, symbol) in file.symbols().enumerate() {
         // Not a section, a file, or thread-local storage, whose value is no address.
         let typed = match symbol.kind() {
@@ -56,9 +60,11 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         }
         let underscores = name.iter().take_while(|&&byte| byte == b'_').count();
         let rank = (!typed, symbol.size() == 0, symbol.is_local(), underscores, index);
-        best.entry(addr).and_modify(|held| *held = (*held).min((rank, name))).or_insert((rank, name));
+        let size = if symbol.kind() == SymbolKind::Data { symbol.size() } else { 0 };
+        best.entry(addr).and_modify(|held| *held = (*held).min((rank, name, size))).or_insert((rank, name, size));
     }
-    image.symbol_names.extend(best.into_iter().map(|(addr, (_, name))| (addr, String::from_utf8_lossy(name).into_owned())));
+    image.variable_sizes.extend(best.iter().filter(|(_, found)| found.2 > 0).map(|(&addr, found)| (addr, found.2)));
+    image.symbol_names.extend(best.into_iter().map(|(addr, (_, name, _))| (addr, String::from_utf8_lossy(name).into_owned())));
 }
 
 /// The name a symbol gives what it stands at, or `None` where that is no name for it: a mapping

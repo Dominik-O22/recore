@@ -163,6 +163,8 @@ pub struct Image {
     /// a raw image, what its layout says the trampoline tables and stubs are. In an IL2CPP
     /// build, also its methods and usage slots, as its metadata names them.
     pub symbol_names: FxHashMap<u64, String>,
+    /// The bytes that each variable of an ELF image takes, where the symbol that names it says.
+    pub variable_sizes: FxHashMap<u64, u64>,
     /// `[start, end)` of every function the image describes: a frame description entry in
     /// `.eh_frame`, a PE `RUNTIME_FUNCTION`, a Mach-O function start up to the next one, or an
     /// entry of ARM's `.ARM.exidx` up to the next one.
@@ -234,6 +236,7 @@ impl Image {
             import_slots: FxHashMap::default(),
             exports: Vec::new(),
             symbol_names: FxHashMap::default(),
+            variable_sizes: FxHashMap::default(),
             frames: Vec::new(),
             relative_targets: Vec::new(),
             relocations_stripped: false,
@@ -358,6 +361,7 @@ impl Image {
             format: if is_pe { Format::Pe } else { Format::Elf },
             base: if is_pe { file.relative_address_base() } else { 0 },
             symbol_names,
+            variable_sizes: FxHashMap::default(),
             machine,
             branch_targets_marked,
             name,

@@ -5,6 +5,7 @@
 //! wall-clock limit. The child side is [`serve`], which the program reaches through a
 //! subcommand of its own executable.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -265,7 +266,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     let platform = crate::prototypes::Platform::of(&image);
     // The engine reads its language files, and debug information is read if there is any,
     // while the analysis runs.
-    let (session, mut analysis, debug) = std::thread::scope(|scope| {
+    let (session, mut analysis, mut debug) = std::thread::scope(|scope| {
         let session = scope.spawn(|| Session::load(&image));
         let debug = scope.spawn(|| crate::types::load(binary, &image));
         let analysis = recore::cache::analyze(binary, &image);
@@ -286,6 +287,16 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // changes its name and no more, as it does in a running session.
     let mut facts = Facts::derive(&image, &analysis);
     edits.apply(&mut analysis);
+    // Text that nothing writes keeps its characters in the C, which say more than a name such as
+    // `__func__.12`.
+    let is_text = |addr: u64| analysis.strings.binary_search_by_key(&addr, |string| string.addr).is_ok() && image.section_at(addr).is_some_and(|section| !section.writable);
+    let is_function = |addr: u64| analysis.functions.binary_search_by_key(&addr, |function| function.addr).is_ok();
+    let mut labels: Vec<(u64, Cow<str>)> = {
+        let typed = |addr: u64| debug.as_ref().is_some_and(|debug| debug.globals.binary_search_by_key(&addr, |global| global.addr).is_ok());
+        let untyped = image.symbol_names.iter().filter(|&(&addr, _)| !is_function(addr) && !image.is_code(addr) && !typed(addr) && !is_text(addr));
+        untyped.map(|(&addr, name)| (addr, name.into())).collect()
+    };
+    tell_apart(&analysis, debug.as_mut().map_or(&mut [], |debug| &mut debug.globals), &mut labels);
     facts.names = crate::facts::function_names(&analysis);
     let aliases: HashSet<u64> = facts.import_aliases.iter().map(|alias| alias.0).collect();
     let calls = Calls::new(&analysis);
@@ -354,16 +365,18 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     }
     // Data the image has a name for, such as a variable a library exports, goes by that name
     // in the C, unless the debug information gave it a type as well. An edit, which follows,
-    // has the last word. Text that nothing writes keeps its characters, which say more than a name
-    // such as `__func__.12`.
-    let is_text = |addr: u64| analysis.strings.binary_search_by_key(&addr, |string| string.addr).is_ok() && image.section_at(addr).is_some_and(|section| !section.writable);
-    let typed = |addr: u64| debug.as_ref().is_some_and(|debug| debug.globals.binary_search_by_key(&addr, |global| global.addr).is_ok());
-    let is_function = |addr: u64| analysis.functions.binary_search_by_key(&addr, |function| function.addr).is_ok();
-    // A Cortex-M's registers, the system's and a device's, are words.
-    let register = (image.machine == Machine::Thumb).then_some("uint");
-    for (&addr, name) in image.symbol_names.iter().filter(|(addr, _)| !is_function(**addr) && !image.is_code(**addr) && !typed(**addr) && !is_text(**addr)) {
+    // has the last word.
+    for (addr, name) in &labels {
+        let sized = match image.variable_sizes.get(addr) {
+            // A Cortex-M's registers, the system's and a device's, are words.
+            _ if image.machine == Machine::Thumb && image.is_zero_filled(*addr) => Some("uint"),
+            Some(2) => Some("undefined2"),
+            Some(4) => Some("undefined4"),
+            Some(8) => Some("undefined8"),
+            _ => None,
+        };
         // One the engine does not take is only left without its name.
-        let _ = session.add_global(addr, name, register.filter(|_| image.is_zero_filled(addr)));
+        let _ = session.add_global(*addr, name, sized);
     }
     // An import the code reads and does not call, such as `stderr` or `environ`, has a slot in the
     // GOT that holds its address: declared, the C reads `*__imp_stderr` and not a raw address. A
@@ -749,6 +762,27 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Puts its address after the name of each variable, of those debug information types and of
+/// `labels`, that shares its name with another or with a function: `count_00404018`. Static
+/// variables of several files do, and the C has nothing else to tell them apart by.
+fn tell_apart(analysis: &Analysis, typed: &mut [crate::types::Global], labels: &mut [(u64, Cow<str>)]) {
+    let shared: recore::FxHashSet<String> = {
+        let functions = analysis.functions.iter().filter_map(|function| function.name.as_deref());
+        let variables = typed.iter().map(|global| global.name.as_str()).chain(labels.iter().map(|label| &*label.1));
+        let mut seen = recore::FxHashSet::default();
+        functions.chain(variables).filter(|&name| !seen.insert(name)).map(str::to_string).collect()
+    };
+    let apart = |addr: u64, name: &str| shared.contains(name).then(|| format!("{name}_{addr:08x}"));
+    for global in typed {
+        global.name = apart(global.addr, &global.name).unwrap_or_else(|| std::mem::take(&mut global.name));
+    }
+    for (addr, name) in labels {
+        if let Some(told) = apart(*addr, name) {
+            *name = told.into();
+        }
+    }
 }
 
 /// Reports on stderr that the engine did not take `what`, if `result` says so. Setup goes on.

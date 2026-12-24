@@ -451,6 +451,7 @@ impl Layout {
             import_slots: FxHashMap::default(),
             exports,
             symbol_names: machinery.into_iter().collect(),
+            variable_sizes: FxHashMap::default(),
             frames: Vec::new(),
             relative_targets: Vec::new(),
             relocations_stripped: false,
