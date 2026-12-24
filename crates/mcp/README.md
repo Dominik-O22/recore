@@ -33,6 +33,8 @@ Every tool takes `path`, the binary to analyze, and answers with text. Addresses
 
 Under a function's C, `decompile` lists the prototypes that tell its arguments apart, such as `// void *kmalloc_trace(void *s, uint4 gfpflags, size_t size)` for a call that reads `kmalloc_trace(cache,0xdc0,0x168)`. A callee gets a line when it is passed a constant for a number and takes at least two numbers whose names are known. The best known functions of the C library, such as `memset`, get none, and neither does a kernel function whose parameters changed between the kernels recore knows, since recore does not read which kernel a module was built for.
 
+In arm64 code `decompile` writes the sequences a kernel's compiler inlines everywhere as what they do. A loop that retries an exclusive store reads as the plain store with `/* atomic */` after it. The switch of the page tables around an access to user memory reads as `uaccess_ttbr0_enable();` and `uaccess_ttbr0_disable();`, with the access between them. The check of the stack canary and the push and pop of the shadow call stack are left out. A sequence that recore does not match whole keeps its full text, and `disassemble` always shows every instruction.
+
 The decompiler prints unnamed functions as `func_0x10001000`. Every address argument accepts that form.
 
 From a universal Mach-O file the arm64 slice is analyzed, or the x86-64 one if there is no other. A message send to an object shows as `calls -[? selector]`, since the class of the receiver is only known when the program runs; when the binary implements the selector exactly once, that method is named too, and counts the send among its callers. A send to a class loaded right before it shows as `calls +[NSString stringWithFormat:]`.
