@@ -1255,7 +1255,7 @@ fn xrefs(binary: &mut Binary, args: Xrefs) -> Result<String> {
     // What refers to it, the fewest and most telling first: pointers in data, which are tables
     // of strings, of functions, of methods, then calls, then the instructions that use it.
     let mut lines = Vec::new();
-    let names: FxHashMap<u64, String> = table_names(program, addr).into_iter().collect();
+    let names: LazyCell<FxHashMap<u64, String>, _> = LazyCell::new(|| table_names(program, addr).into_iter().collect());
     for &(slot, _) in program.image.relative_targets.iter().filter(|&&(_, target)| target == addr) {
         if let Some(section) = program.image.section_at(slot).filter(|section| !section.executable) {
             let named = names.get(&slot).map_or_else(String::new, |name| format!(", paired with the name {name:?}"));
