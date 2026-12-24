@@ -993,7 +993,7 @@ fn marked(pointer: u64) -> (u64, InstructionSet) {
 /// Finishes loading a 32-bit ARM ELF: takes the Thumb bit off the addresses of code that the
 /// file gives with it, and makes the map of instruction sets.
 pub(crate) fn load(file: &object::File, image: &mut Image) {
-    use object::{Object, ObjectSection, ObjectSymbol};
+    use object::{Object, ObjectSection, ObjectSymbol, elf};
     let code: Vec<(u64, u64)> = image.sections.iter().filter(|section| section.executable).map(|section| (section.addr, section.end())).collect();
     let is_code = |addr: u64| code.iter().any(|&(start, end)| (start..end).contains(&addr));
     let reads = |start: u64| start.is_multiple_of(4) && image.bytes_from(start).is_some_and(|bytes| reads_as_a32(&bytes[..bytes.len().min(48)]));
@@ -1011,13 +1011,14 @@ pub(crate) fn load(file: &object::File, image: &mut Image) {
             .filter(|&&(_, target)| is_code(target & !1) && (target & 1 != 0 || reads(target)))
             .map(|&(_, target)| marked(target)),
     );
-    seeds.extend(dynamic_code_pointers(file).into_iter().map(marked));
+    seeds.extend(dynamic(file, |tag| matches!(tag, elf::DT_INIT | elf::DT_FINI)).map(marked));
     seeds.extend(image.sections.iter().filter(|section| section.is_stubs()).map(|section| (section.addr, InstructionSet::A32)));
     // Last, and so only where nothing above reaches: the functions .ARM.exidx lists whose code
     // reads as A32, as the Rust code of an armhf program, which calls among itself, does.
     let frames = exception_index(file);
     seeds.extend(frames.iter().filter(|&&(start, _)| reads(start)).map(|&(start, _)| (start, InstructionSet::A32)));
 
+    image.got = dynamic(file, |tag| tag == elf::DT_PLTGOT).next();
     image.entry &= !1;
     for export in &mut image.exports {
         *export &= !1;
@@ -1088,17 +1089,15 @@ fn reads_as_a32(bytes: &[u8]) -> bool {
     conditions.len() >= 2 && always * 4 >= conditions.len() * 3
 }
 
-/// `DT_INIT` and `DT_FINI`, the functions the loader calls before and after the program, with
-/// the Thumb bit as the file gives them.
-fn dynamic_code_pointers(file: &object::File) -> Vec<u64> {
-    use object::{Object, ObjectSection, elf};
-    let Some(data) = file.section_by_name(".dynamic").and_then(|section| section.data().ok()) else { return Vec::new() };
-    data.as_chunks::<8>().0.iter()
-        .filter_map(|entry| {
-            let (tag, value) = (u32::from_le_bytes(entry[..4].try_into().unwrap()), u32::from_le_bytes(entry[4..].try_into().unwrap()));
-            matches!(elf::DynamicTag(tag.into()), elf::DT_INIT | elf::DT_FINI).then_some(u64::from(value))
-        })
-        .collect()
+/// What the dynamic table gives for the tags `wanted`: for `DT_INIT` and `DT_FINI`, the functions
+/// the loader calls before and after the program, with the Thumb bit as the file has it.
+fn dynamic(file: &object::File, wanted: impl Fn(object::elf::DynamicTag) -> bool) -> impl Iterator<Item = u64> {
+    use object::{Object, ObjectSection};
+    let data = file.section_by_name(".dynamic").and_then(|section| section.data().ok()).unwrap_or_default();
+    data.as_chunks::<8>().0.iter().filter_map(move |entry| {
+        let (tag, value) = (u32::from_le_bytes(entry[..4].try_into().unwrap()), u32::from_le_bytes(entry[4..].try_into().unwrap()));
+        wanted(object::elf::DynamicTag(tag.into())).then_some(u64::from(value))
+    })
 }
 
 /// Where the code of `image` changes instruction set, as [`Image::instruction_sets`] has it.

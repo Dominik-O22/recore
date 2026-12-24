@@ -498,12 +498,11 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
     // Position-independent code holds no address itself, as the loader would have to relocate
     // it: it holds offsets from the PC and from its global offset table, which it adds to a
     // register that holds the table's address.
-    let table = image.sections.iter().find(|section| section.name == ".got" && !image.relative_targets.is_empty()).map(|section| section.addr as u32);
     // Whether the word the instruction at `index` puts in `register` is an address.
     let is_address = |value: u32, index: usize, register: usize| {
         added_pc(index, register).is_some_and(|pc| lands((pc as u32).wrapping_add(value)))
-            || match table {
-                Some(table) => lands(table.wrapping_add(value)),
+            || match image.got.filter(|_| image.position_independent) {
+                Some(table) => lands((table as u32).wrapping_add(value)),
                 None => lands(value),
             }
     };
@@ -845,6 +844,7 @@ impl<'a> Signatures<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object::elf;
 
     /// The fingerprint of a function at `start` made of `words` and then enough distinct `mov`
     /// instructions to be long enough.
@@ -1071,7 +1071,7 @@ mod tests {
             let code: Vec<u8> = [0xE59F_2004, 0xE793_2002, 0xE12F_FF1E, word].into_iter().flat_map(u32::to_le_bytes).collect();
             let section = |name: &str, addr, data: Vec<u8>, executable| Section { name: name.into(), addr, data, file_offset: None, executable, writable: false };
             let mut image = Image::bare(String::new(), Format::Elf, Machine::Arm, 0x1_0000, vec![section(".text", 0x1_0000, code, true), section(".got", 0x3_0000, vec![0; 0x100], false)]);
-            image.relative_targets.push((0x3_0000, 0x1_0000));
+            (image.got, image.position_independent) = (Some(0x3_0000), true);
             hashes(&image, &FxHashMap::default(), &[(0x1_0000, 0x1_0010)]).unwrap().0
         };
         assert_eq!(hashes(0x10), hashes(0x20));
@@ -1177,6 +1177,28 @@ mod tests {
         // add r1, r4, #1424 is another instruction, and so is the move into another register.
         assert_ne!(a32(0xE300_1239).1, a32(0xE284_1E59).1);
         assert_ne!(a32(0xE300_1239).1, a32(0xE300_2239).1);
+    }
+
+    #[test]
+    fn arm_hashes_find_the_got_of_a_library_without_section_headers() {
+        // A library at 0x1000 of one segment and no section headers. At 0x1100: ldr r2, [pc, #4];
+        // add r2, r3, r2; bx lr; and a word. At 0x1200 the dynamic table, which gives the end of
+        // the code and the global offset table at 0x1240.
+        let hashes = |word: u32| {
+            let mut file = vec![0u8; 0x300];
+            let mut put = |at: usize, words: &[u32]| words.iter().enumerate().for_each(|(index, word)| file[at + 4 * index..][..4].copy_from_slice(&word.to_le_bytes()));
+            put(0, &[u32::from_le_bytes(*b"\x7fELF"), 0x0001_0101, 0, 0]);
+            put(0x10, &[u32::from(elf::EM_ARM.0) << 16 | u32::from(elf::ET_DYN.0), 1, 0x1100, 0x34, 0, 0x0500_0000, 0x0020_0034, 2]);
+            put(0x34, &[elf::PT_LOAD.0, 0, 0x1000, 0x1000, 0x300, 0x300, 7, 4]);
+            put(0x54, &[elf::PT_DYNAMIC.0, 0x200, 0x1200, 0x1200, 0x18, 0x18, 6, 4]);
+            put(0x100, &[0xE59F_2004, 0xE083_2002, 0xE12F_FF1E, word]);
+            put(0x200, &[elf::DT_FINI.0 as u32, 0x1100, elf::DT_PLTGOT.0 as u32, 0x1240, 0, 0]);
+            let image = Image::parse(String::new(), file).unwrap();
+            hashes(&image, &FxHashMap::default(), &[(0x1100, 0x110C)]).unwrap()
+        };
+        assert_eq!(hashes(0x10), hashes(0x20));
+        // Numbers that would be addresses in code linked to one address.
+        assert_ne!(hashes(0x1104).0, hashes(0x1108).0);
     }
 
     #[test]
