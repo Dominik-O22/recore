@@ -30,7 +30,7 @@ use serde_json::json;
 use recore_lift::pcode::{CONST, Op, REGISTER, Semantics, Space, Spaces, UNIQUE, Userop, Varnode, parse_op};
 
 use crate::binary::Binary;
-use crate::tools::{options, schema};
+use crate::tools::{addr_arg, inside, options, resolve_code, schema};
 
 mod snapshot;
 mod windows;
@@ -1181,6 +1181,7 @@ options! {
     /// The arguments of the `run` tool.
     pub struct Run {
         function: Option<String> = schema::function(),
+        addr: Option<String> = schema::addr("Instead of `function`: exactly where the run starts, such as code inside a function that the analysis did not tell apart"),
         #[serde(default)]
         coverage: bool = json!({ "type": "boolean", "description": "Run nothing, and list what a run would stop on: the instructions it cannot run and the calls to imports with no stand-in, in `function` and every function it calls, or in the whole binary without `function`. A path that never reaches them still runs; calls through pointers are not followed, and `skip`, `ticks` and `args` are not read. x86 and x86-64 only." }),
         #[serde(default)]
@@ -1303,16 +1304,6 @@ fn value(reading: &Reading, bits: Option<u32>) -> String {
     text
 }
 
-/// Where a run of `function` starts: the function of that name, or else exactly the address,
-/// since the function the address is in may start before it.
-fn function_entry(binary: &Binary, function: &str) -> Result<u64> {
-    match binary.program.function_named(function) {
-        Ok(entry) => Ok(entry),
-        Err(error) if binary.program.names_function(function) => Err(error),
-        Err(_) => parse_addr(function).filter(|&addr| binary.program.image.is_code(addr)).with_context(|| format!("`{function}` is neither a function of the binary nor an address in its code")),
-    }
-}
-
 /// Why a run that reaches `op` stops there, if it does, as the run says it.
 fn stops_on(op: &Op) -> Option<String> {
     let widest = op.out.iter().chain(&op.inputs).map(|place| place.size).max().unwrap_or(0);
@@ -1341,7 +1332,7 @@ fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<String> {
     let mut functions: BTreeSet<u64> = BTreeSet::new();
     let ranges: Vec<(u64, u64)> = match function {
         Some(function) => {
-            let addr = function_entry(binary, function)?;
+            let addr = resolve_code(binary, function)?;
             let mut queue = program.owners(addr);
             if queue.is_empty() {
                 queue.push(addr);
@@ -1456,7 +1447,15 @@ pub fn run(binary: &mut Binary, args: Run) -> Result<String> {
         return coverage(binary, args.function.as_deref());
     }
     ensure!(args.bits != Some(0), "`bits` is at least 1");
-    let entry = function_entry(binary, args.function.as_deref().context("`function` names what to run")?)?;
+    let entry = match (&args.function, &args.addr) {
+        (Some(function), None) => resolve_code(binary, function)?,
+        (None, Some(addr)) => {
+            let addr = addr_arg(addr)?;
+            ensure!(binary.program.image.is_code(addr), "{addr:#x} is not code");
+            addr
+        }
+        _ => bail!("`run` needs either `function` or `addr`"),
+    };
     let mut dump = Vec::new();
     for range in &args.dump {
         let parts: Vec<&str> = range.split(':').collect();
@@ -1468,11 +1467,11 @@ pub fn run(binary: &mut Binary, args: Run) -> Result<String> {
         dump.push((space, parse_addr(addr).with_context(|| format!("`{addr}` is not an address"))?, size(len)?));
     }
     let snapshot = args.snapshot.as_deref().map(|dir| Snapshot::open(dir.as_ref())).transpose()?;
-    let before = args.before.iter().map(|function| function_entry(binary, function)).collect::<Result<_>>()?;
+    let before = args.before.iter().map(|function| resolve_code(binary, function)).collect::<Result<_>>()?;
     let mut skip = FxHashMap::default();
     for skipped in &args.skip {
         let (function, pops) = skipped.rsplit_once(':').with_context(|| format!("`{skipped}` is not FUNCTION:BYTES, the bytes of arguments it takes off the stack as it returns"))?;
-        skip.insert(function_entry(binary, function)?, number(pops)? as u64);
+        skip.insert(resolve_code(binary, function)?, number(pops)? as u64);
     }
     let timeout = match args.timeout {
         Some(seconds) => Duration::try_from_secs_f64(seconds).ok().filter(|timeout| !timeout.is_zero()).with_context(|| format!("`timeout` is a number of seconds above 0, not {seconds}"))?,
@@ -1496,6 +1495,9 @@ pub fn run(binary: &mut Binary, args: Run) -> Result<String> {
     let label = binary.program.label(entry);
     let mut out = String::new();
     let result = &outcome.result;
+    if let Some(inside) = args.function.and_then(|function| inside(binary, &function, entry)) {
+        writeln!(out, "{inside:#x} is inside {label}, which ran from its entry; `addr` starts a run at exactly an address")?;
+    }
     match &outcome.stop {
         Stop::Returned => writeln!(out, "{label} returned {} after {} instructions", value(result, args.bits), outcome.steps)?,
         Stop::Steps => writeln!(out, "{label} did not return in {} instructions; {} holds {:#x}", outcome.steps, result.name, result.bits)?,

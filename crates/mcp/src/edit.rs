@@ -14,8 +14,9 @@ use crate::tools::{DEFAULT_LIMIT, addr_arg, describe, options, resolve_function,
 
 #[derive(Deserialize)]
 struct Naming {
-    addr: String,
-    /// The variable of the function at `addr` to name, by its present name.
+    addr: Option<String>,
+    function: Option<String>,
+    /// The variable of the function to name, by its present name.
     var: Option<String>,
     name: String,
 }
@@ -23,10 +24,11 @@ struct Naming {
 options! {
     pub struct Rename {
         addr: Option<String> = schema::addr("A function entry or a data address; with `var`, the function, by address or name. Or a struct, `Struct.field` for one of its fields"),
+        function: Option<String> = json!({ "type": "string", "description": "Instead of `addr`, for a function or with `var` a variable of it: its name, or a hex address anywhere inside it." }),
         var: Option<String> = json!({ "type": "string", "description": "A parameter or local variable of the function, as `decompile` spells it now: `param_1`, `local_18`, `uVar3`." }),
         name: Option<String> = json!({ "type": "string", "description": "The new name; empty to remove." }),
         #[serde(default)]
-        names: Vec<Naming> = json!({ "type": "array", "items": { "type": "object", "properties": { "addr": { "type": "string" }, "var": { "type": "string" }, "name": { "type": "string" } }, "required": ["addr", "name"] }, "description": "Several renames at once. From a shell, an address and a name, again and again." }),
+        names: Vec<Naming> = json!({ "type": "array", "items": { "type": "object", "properties": { "addr": { "type": "string" }, "function": { "type": "string" }, "var": { "type": "string" }, "name": { "type": "string" } }, "required": ["name"] }, "description": "Several renames at once, each with `addr` or `function`. From a shell, an address and a name, again and again." }),
     }
 }
 
@@ -169,22 +171,26 @@ fn change(edits: &mut Edits, named: &Named, name: &str, typed: bool) -> Result<O
 
 pub fn rename(binary: &mut Binary, args: Rename) -> Result<String> {
     let mut namings = args.names;
-    match (args.addr, args.name) {
-        (Some(addr), Some(name)) => namings.push(Naming { addr, var: args.var, name }),
-        (None, None) => {}
-        _ => bail!("`rename` needs `addr` and `name` together"),
+    match args.name {
+        Some(name) => namings.push(Naming { addr: args.addr, function: args.function, var: args.var, name }),
+        None => ensure!(args.addr.is_none() && args.function.is_none(), "`rename` needs `name` with `addr` or `function`"),
     }
     ensure!(!namings.is_empty(), "`rename` needs `addr` and `name`, or `names`");
     let mut changes = Vec::new();
     for naming in &namings {
         let name = naming.name.trim();
         ensure!(!name.chars().any(char::is_control), "a name cannot contain control characters");
+        let target = match (&naming.addr, &naming.function) {
+            (Some(addr), None) => addr.trim().to_string(),
+            (None, Some(function)) => format!("{:#x}", resolve_function(binary, function)?),
+            _ => bail!("`rename` needs either `addr` or `function` with `name`"),
+        };
         let named = match &naming.var {
-            Some(var) => local(binary, &naming.addr, var.trim(), name)?,
-            None => match struct_target(binary, naming.addr.trim())? {
+            Some(var) => local(binary, &target, var.trim(), name)?,
+            None => match struct_target(binary, &target)? {
                 Some(named) => named,
                 None => {
-                    let addr = addr_arg(&naming.addr)?;
+                    let addr = addr_arg(&target)?;
                     nameable(binary, addr)?;
                     // Two functions under one name could not be told apart where a name is asked for.
                     if let Some(other) = binary.program.functions().find(|function| function.addr != addr && function.name.as_deref() == Some(name)) {
