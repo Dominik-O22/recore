@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail};
 
 use crate::Image;
+use crate::image::Machine;
 use crate::report::{Analysis, AnalyzedFunction, CallSite, CallTarget, DataRef, MessageSend, StringLiteral};
 
 /// Part of a function's body.
@@ -168,6 +169,25 @@ impl Program {
         owners.sort_unstable();
         owners.dedup();
         owners
+    }
+
+    /// The instructions that load the word of a literal pool at `addr`, each with the
+    /// `[start, end)` it loads. None when `addr` is in a function's code.
+    pub fn pool_loads(&self, addr: u64) -> Vec<(u64, (u64, u64))> {
+        /// Further than a PC-relative load of 32-bit ARM reaches from its own address.
+        const REACH: u64 = 4096 + 8;
+        if !matches!(self.image.machine, Machine::Arm | Machine::Thumb) || !self.image.is_code(addr) || !self.owners(addr).is_empty() {
+            return Vec::new();
+        }
+        let first = self.reach.partition_point(|&end| end.saturating_add(REACH) <= addr);
+        let last = self.extents.partition_point(|extent| extent.start <= addr.saturating_add(REACH));
+        // Functions that share code each have an extent of it.
+        let mut code: Vec<(u64, u64)> = self.extents[first..last].iter().map(|extent| (extent.start, extent.end)).collect();
+        code.dedup();
+        let mut loads = crate::cfg::literal_loads(&self.image, &code, addr);
+        loads.sort_unstable();
+        loads.dedup();
+        loads
     }
 
     /// The body of the function at `entry` as `[start, end)` ranges, sorted: its own ranges and

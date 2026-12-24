@@ -893,7 +893,7 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
         return format!("vtable of {}", class.name);
     }
     match binary.program.image.section_at(addr) {
-        Some(section) if section.executable => format!("code in {}", binary.program.site_label(addr)),
+        Some(section) if section.executable => pool_word(binary, addr, depth).unwrap_or_else(|| format!("code in {}", binary.program.site_label(addr))),
         Some(section) => match holding(binary, addr, depth) {
             Some(record) => format!("{} holding {record}", section.name),
             None => section.name.clone(),
@@ -903,6 +903,32 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
         None if binary.program.image.is_zero_filled(addr) => "uninitialized data".into(),
         None => "not mapped".into(),
     }
+}
+
+/// How many of the instructions that load a literal pool word its description names.
+const POOL_LOADS_SHOWN: usize = 3;
+
+/// What the word of a literal pool at `addr` holds, and the code that loads it.
+fn pool_word(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
+    let program = &binary.program;
+    let loads = program.pool_loads(addr);
+    let &(first, (start, end)) = loads.first()?;
+    let value = program.image.bytes_from(start)?.get(..(end - start) as usize)?.iter().rev().fold(0, |value, &byte| value << 8 | u64::from(byte));
+    // The loader relocates a word that is an address in a file with relative relocations. Any
+    // other is an offset, which the code adds the PC or a base to, or a plain number.
+    let relocated = &program.image.relative_targets;
+    let target = relocated.iter().find(|&&(slot, _)| slot == start).map(|&(_, target)| target);
+    let target = target.or_else(|| program.refs_in(first, first + 1).find(|reference| !reference.access).map(|reference| reference.to));
+    let meaning = match target {
+        Some(target) if depth > 0 => format!(" ({})", describe_to(binary, target, depth - 1)),
+        None if !relocated.is_empty() => " (an offset or a number, not an address in this file)".into(),
+        _ => String::new(),
+    };
+    let mut sites: Vec<String> = loads.iter().take(POOL_LOADS_SHOWN).map(|&(load, _)| format!("{load:#x} in {}", program.site_label(load))).collect();
+    if let Some(more) = loads.len().checked_sub(POOL_LOADS_SHOWN).filter(|&more| more > 0) {
+        sites.push(format!("and {more} more"));
+    }
+    Some(format!("a literal pool word, not code, holding {value:#x}{meaning}, loaded at {}", sites.join(", ")))
 }
 
 /// What a pointer-sized slot of data holds.
@@ -1437,6 +1463,7 @@ fn xrefs(binary: &mut Binary, args: Xrefs) -> Result<String> {
     lines.extend(program.functions().filter(|function| function.runs_on == Some(addr)).map(|function| format!("{} runs on into it", program.label(function.addr))));
     lines.extend(program.sends_to(addr).map(|send| format!("{:#x} in {} sends {}, which only it implements", send.at, program.site_label(send.at), send.label())));
     lines.extend(program.refs_to(addr).map(|reference| format!("{:#x} in {} {}", reference.from, program.site_label(reference.from), if reference.access { "reads or writes it" } else { "takes its address" })));
+    lines.extend(program.pool_loads(addr).into_iter().map(|(load, _)| format!("{load:#x} in {} loads it", program.site_label(load))));
     let count = lines.len();
     let mut out = String::new();
     writeln!(out, "{addr:#x}: {}", describe(binary, addr))?;
@@ -1483,7 +1510,7 @@ options! {
         function: Option<String> = json!({ "type": "string", "description": "The same as `functions` with one." }),
         #[serde(default)]
         addresses: bool = json!({ "type": "boolean", "description": "Print before each line of C the address of the instruction it came from, to match a line with what `xrefs`, `disassemble` and `comment` say about an address." }),
-        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given"),
+        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given. For a word of a 32-bit ARM literal pool, the lines are those that load it"),
         from: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": "The line of one function's C to start at, where an earlier answer stopped." }),
         limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most lines of C to show of each function (default as many as fit an answer of {ANSWER} characters, which says what it leaves out).") }),
         timeout: Option<f64> = json!({ "type": "number", "exclusiveMinimum": 0, "description": "Seconds each function may take (default 30)." }),
@@ -1579,7 +1606,14 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     }
     ensure!(!functions.is_empty(), "`decompile` needs at least one function, or `around`");
     let timeout = time_limits(binary, args.timeout, args.deadline)?;
-    let entries: Vec<Result<u64>> = functions.iter().map(|function| resolve_code(binary, function)).collect();
+    // A word of a literal pool, which is in no function, stands for the code that loads it.
+    let loads = |addr: u64| -> Vec<u64> { binary.program.pool_loads(addr).into_iter().map(|(load, _)| load).collect() };
+    let entry_and_word = |function: &String| {
+        let code = resolve_code(binary, function)?;
+        Ok(loads(code).first().map_or((code, None), |&load| (binary.program.function_at(load).unwrap_or(load), Some(code))))
+    };
+    let entries: Vec<Result<(u64, Option<u64>)>> = functions.iter().map(entry_and_word).collect();
+    let near = near.map(|addr| (addr, loads(addr)));
     let page = Page::new(args.from, args.limit)?;
     ensure!(page.from == 1 || entries.len() == 1, "`from` is a line of one function, and {} are given", entries.len());
 
@@ -1590,7 +1624,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     // The smallest first, so that one that takes all the time or room there is costs no other.
     // What is no function comes last.
     let mut order: Vec<usize> = (0..entries.len()).collect();
-    order.sort_by_cached_key(|&index| entries[index].as_ref().map_or(u64::MAX, |&entry| binary.program.body(entry).iter().map(|(start, end)| end - start).sum::<u64>()));
+    order.sort_by_cached_key(|&index| entries[index].as_ref().map_or(u64::MAX, |&(entry, _)| binary.program.body(entry).iter().map(|(start, end)| end - start).sum::<u64>()));
     let mut answers = vec![String::new(); entries.len()];
     let mut failed = 0;
     let (mut left_out, mut why) = (Vec::new(), "");
@@ -1599,8 +1633,8 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
         let asked = &functions[index];
         let taken: usize = answers.iter().map(String::len).sum();
         let out = &mut answers[index];
-        let entry = match &entries[index] {
-            &Ok(entry) => entry,
+        let (entry, word) = match &entries[index] {
+            &Ok(found) => found,
             Err(error) => {
                 failed += 1;
                 if unresolved.len() < REASONS {
@@ -1617,6 +1651,10 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
             left_out.push(index);
             continue;
         }
+        let near_word = near.as_ref().filter(|(_, loads)| !loads.is_empty()).map(|&(addr, _)| addr);
+        for word in word.into_iter().chain(near_word.filter(|&near| Some(near) != word)) {
+            writeln!(out, "// {word:#x}: {}", describe(binary, word))?;
+        }
         let (record, c_text) = binary.decompile(entry, timeout, page.from > 1);
         // With addresses the C is printed again, which the function's first decompilation
         // has shown to work.
@@ -1624,8 +1662,11 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
             Some(_) if args.addresses || near.is_some() => binary.addressed(entry, timeout, page.from > 1).ok(),
             c_text => c_text,
         };
-        let c_text = match near {
-            Some(addr) => c_text.map(|text| around(&text, addr).into()),
+        let c_text = match &near {
+            Some((addr, loads)) => {
+                let at = loads.iter().find(|&&load| binary.program.owners(load).contains(&entry)).unwrap_or(addr);
+                c_text.map(|text| around(&text, *at).into())
+            }
             None => c_text,
         };
         let label = binary.program.label(entry);

@@ -440,6 +440,37 @@ fn a_line_of_c_is_found_by_the_address_of_its_instruction() {
 }
 
 #[test]
+fn a_literal_pool_word_leads_to_the_code_that_loads_it() {
+    // The stack pointer and the reset handler, 8: LDR R0, =0x20000000; LDR R1, =0x18;
+    // STR R1, [R0]; BX LR; then the pool at 0x10 and 0x14, and the text at 0x18.
+    let code = b"\x00\x10\x00\x20\x09\x00\x00\x00\x01\x48\x02\x49\x01\x60\x70\x47\x00\x00\x00\x20\x18\x00\x00\x00Host\0\0\0\0";
+    let dir = edits_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("code.bin"), code).unwrap();
+    std::fs::write(dir.join("image.toml"), format!("machine = \"cortex-m\"\n[[region]]\nfile = \"code.bin\"\noffset = 0\nlength = {}\naddress = 0\nexecutable = true\n", code.len())).unwrap();
+    let path = dir.join("image.toml");
+    let mut client = Client::start_in(&dir.join("edits"));
+    let near = client.tool("decompile", json!({ "path": path, "around": "0x14" })).unwrap();
+    assert!(near.starts_with("// 0x14: a literal pool word, not code, holding 0x18 (string \"Host\"), loaded at 0xa in 0x8\n// 0x8 ("), "{near}");
+    assert!(near.contains("0x18;\n"), "{near}");
+    let users = client.tool("xrefs", json!({ "path": path, "addr": "0x14" })).unwrap();
+    assert!(users.ends_with("1 references\n0xa in 0x8 loads it\n"), "{users}");
+    drop(client);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_literal_pool_word_of_position_independent_code_is_no_address() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/pool-arm.so");
+    let mut client = Client::start();
+    let offset = client.tool("addr", json!({ "path": path, "addr": "0x101c4" })).unwrap();
+    assert!(offset.contains("holding 0x20080 (an offset or a number, not an address in this file), loaded at 0x10198 in 0x10198(greet)"), "{offset}");
+    // Of the four loads of the next word, the description names three.
+    let number = client.tool("xrefs", json!({ "path": path, "addr": "0x101c8" })).unwrap();
+    assert!(number.contains("0x101a8 in 0x10198(greet), and 1 more\n4 references\n"), "{number}");
+}
+
+#[test]
 fn a_format_says_what_a_call_passes() {
     // `report` of the fixture loads a value and looks at it before passing it on with a format,
     // which the decompiler by itself takes for a value the call does not pass.
