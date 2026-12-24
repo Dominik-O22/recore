@@ -147,6 +147,11 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   that compute it. Upstream frees them for the load and then reads them for the store. Marked with a
   `recore:` comment.
 
+- `cpp/merge.hh` and `cpp/merge.cc`, `Merge::mergeOp`: after each input it trims, it first tests the
+  pair of variables that intersected before, in the new method `mergeTestOp`. Upstream tests every
+  pair again, which takes the cube of the number of inputs for a join of hundreds. The result is the
+  same. Marked with a `recore:` comment.
+
 - `languages/cip-51.sla`: built from `slaspec/`, upstream's `cip-51.slaspec` and
   `8051_main.sinc` with six changes, each marked with a `recore:` comment. To rebuild, run
   `support/sleigh cip-51.slaspec cip-51.sla` of the distribution in a copy of `slaspec/`.
