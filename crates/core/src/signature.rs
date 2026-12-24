@@ -533,6 +533,11 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
         Some((!is_address(whole, index.max(other), register)).then_some(i128::from(whole)))
     };
 
+    let literal = |(start, end): (u64, u64)| {
+        let loaded = image.bytes_from(start)?.get(..end.checked_sub(start)? as usize)?;
+        Some(loaded.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte)))
+    };
+
     let mut shape = 0u64;
     for (index, one) in decoded.iter().enumerate() {
         let (bits, held) = match one.insn {
@@ -549,23 +554,21 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
                 }
                 kept(field)
             }
-            // What a literal load reads: a number, or an address.
-            Held::Literal { field, at: (at, to), register } => {
-                let loaded = image.bytes_from(at).and_then(|data| data.get(..to.checked_sub(at)? as usize));
-                let value = loaded.map(|loaded| loaded.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte)));
-                let address = |value: u64| register.is_some_and(|register| pointer_slots.contains_key(&at) || is_address(value as u32, index, register));
-                found(value.filter(|&value| !address(value)).map(i128::from));
+            Held::Literal { field, at } => {
+                found(literal(at).map(i128::from));
                 kept(field)
+            }
+            Held::Word { operation, register, at } => {
+                let address = |value: u64| pointer_slots.contains_key(&at.0) || is_address(value as u32, index, register);
+                found(literal(at).filter(|&value| !address(value)).map(i128::from));
+                operation.into()
             }
             Held::Number { field, value } => {
-                match moves[index] {
-                    Some((register, value, top)) => half(index, register, value, top).into_iter().for_each(&mut *found),
-                    None => found(Some(value)),
-                }
+                found(Some(value));
                 kept(field)
             }
-            Held::Move { operation, register, value } => {
-                half(index, register, value, false).into_iter().for_each(&mut *found);
+            Held::Move { operation, register, value, top } => {
+                half(index, register, value, top).into_iter().for_each(&mut *found);
                 operation.into()
             }
         };
@@ -580,14 +583,15 @@ enum Held {
     Nothing,
     /// The offset of what a branch, a call or an `ADR` reaches.
     Place { field: u32, target: u64, call: bool },
-    /// The offset of the data a PC-relative load reads, and the register that gets it when it
-    /// is a word.
-    Literal { field: u32, at: (u64, u64), register: Option<usize> },
+    /// The offset of the data a PC-relative load reads.
+    Literal { field: u32, at: (u64, u64) },
+    /// The same of a load of a word, which moves a constant as a `Move` does.
+    Word { operation: u32, register: usize, at: (u64, u64) },
     /// A constant or the offset of a load or store, as the instruction uses it.
     Number { field: u32, value: i128 },
-    /// A constant moved into a register. The constant decides which instruction can move it, so
-    /// `operation` is one for them all.
-    Move { operation: u32, register: usize, value: u32 },
+    /// A constant moved into a register, or into its top half. The constant decides which
+    /// instruction can move it, so `operation` is one for them all.
+    Move { operation: u32, register: usize, value: u32, top: bool },
 }
 
 /// The bits a field of a register covers.
@@ -603,24 +607,27 @@ fn a32_held(insn: A32) -> Held {
         return Held::Place { field: if word >> 28 == 15 { 0x01FF_FFFF } else { 0x00FF_FFFF }, target, call: transfer == Transfer::Call };
     }
     if let Some((at, register)) = arm::Insn::A32(insn).literal() {
+        if let Some(register) = register {
+            return Held::Word { operation: word & 0xF000_F000, register, at };
+        }
         // The offset and which way it goes: twelve bits, eight of a halfword or `VLDR`.
         let field = match bits(25, 3) {
             0b010 => 0x0080_0FFF,
             0b000 => 0x0080_0F0F,
             _ => 0x0080_00FF,
         };
-        return Held::Literal { field, at, register };
+        return Held::Literal { field, at };
     }
     if let Some((_, target)) = insn.adr() {
         // The offset and whether it is added or taken away.
         return Held::Place { field: 0x01E0_0FFF, target, call: false };
     }
     if let Some((register, value)) = insn.constant() {
-        // The condition, whether it sets the flags, and the register, in a `MOV`.
-        return Held::Move { operation: word & 0xF010_F000 | 0x03A0_0000, register, value };
+        // The condition, whether it sets the flags, and the register.
+        return Held::Move { operation: word & 0xF010_F000, register, value, top: false };
     }
-    if let Some((_, value, _)) = insn.move_half() {
-        return Held::Number { field: 0x000F_0FFF, value: value.into() };
+    if let Some((register, value, top)) = insn.move_half() {
+        return Held::Move { operation: word & 0xFFF0_F000, register, value, top };
     }
     if word >> 28 == 15 {
         return Held::Nothing;
@@ -660,23 +667,21 @@ fn thumb_held(insn: thumb::Insn) -> Held {
         return Held::Place { field, target, call: transfer == Transfer::Call };
     }
     if let Some((at, register)) = arm::Insn::Thumb(insn).literal() {
-        let field = match insn.wide() {
-            false => 0x00FF,
-            // LDRD and VLDR count in words, eight bits of them.
-            true if matches!(hw1 & 0xFF7F, 0xE95F | 0xED1F | 0xED5F) => both(0x0080, 0x00FF),
-            true => both(0x0080, 0x0FFF),
-        };
-        return Held::Literal { field, at, register };
+        if let Some(register) = register {
+            return Held::Word { operation: register as u32, register, at };
+        }
+        // LDRD and VLDR count in words, eight bits of them.
+        let field = if matches!(hw1 & 0xFF7F, 0xE95F | 0xED1F | 0xED5F) { both(0x0080, 0x00FF) } else { both(0x0080, 0x0FFF) };
+        return Held::Literal { field, at };
     }
     if let Some((_, target)) = insn.adr() {
         return Held::Place { field: if insn.wide() { both(0x04A0, 0x70FF) } else { 0x00FF }, target, call: false };
     }
     if let Some((register, value)) = insn.constant() {
-        // The 16-bit `MOVS`, with room for the high registers.
-        return Held::Move { operation: 0x2000 | (register as u32) << 16, register, value };
+        return Held::Move { operation: register as u32, register, value, top: false };
     }
-    if let Some((_, value, _)) = insn.move_half() {
-        return Held::Number { field: both(0x040F, 0x70FF), value: value.into() };
+    if let Some((register, value, top)) = insn.move_half() {
+        return Held::Move { operation: both(hw1 & 0xFBF0, register as u32), register, value, top };
     }
     let below = |up: bool, offset: u32| if up { i128::from(offset) } else { -i128::from(offset) };
     // The shift, or the lowest bit of a field, of the 32-bit forms.
@@ -1164,6 +1169,9 @@ mod tests {
             assert_eq!([one.1, one.1], [two.1, three.1]);
             assert!(one.0 != two.0 && two.0 != three.0 && one.0 != three.0);
         }
+        // ldr r1, [pc] of the word 0x101, as code for processors without movw has it.
+        let pooled = hashes(Machine::Arm, [0xE59F_1000u32, 0xE12F_FF1E, 0x101].into_iter().flat_map(u32::to_le_bytes).collect());
+        assert_eq!(pooled.1, a32(0xE3A0_1F8E).1);
         // The same constant in another encoding changes nothing: mov r1, #56 and movw r1, #56.
         assert_eq!(a32(0xE3A0_1038), a32(0xE300_1038));
         // add r1, r4, #1424 is another instruction, and so is the move into another register.
