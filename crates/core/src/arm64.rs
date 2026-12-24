@@ -903,6 +903,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_entry_of_a_cfi_jump_table_reaches_a_function() {
+        let words = [
+            // 0x4000: three entries, of which something points at the first: b 0x400c; b 0x4014;
+            // b 0x4024.
+            0x1400_0003, 0x1400_0004, 0x1400_0007,
+            // 0x400c: mov w0, #1; ret.
+            0x5280_0020, 0xD65F_03C0,
+            // 0x4014, which ends in a call that never returns: cbz w0, 0x4020; mov w0, #2; ret;
+            // bl 0x402c.
+            0x3400_0060, 0x5280_0040, 0xD65F_03C0, 0x9400_0003,
+            // 0x4024: mov w0, #3; ret.
+            0x5280_0060, 0xD65F_03C0,
+            // 0x402c: brk #0.
+            0xD420_0000,
+        ];
+        assert_eq!(starts(&analyze(&words, &[])), [0x4000, 0x4004, 0x4008, 0x400c, 0x4014, 0x4024, 0x402c]);
+    }
+
+    #[test]
     fn a_load_through_a_page_address_refers_to_the_global() {
         // 0x4000: adrp x0, 0x5000; ldr w1, [x0, #0x10]
         let code: Vec<u8> = [0xB000_0000u32, 0xB940_1001].iter().flat_map(|word| word.to_le_bytes()).collect();
