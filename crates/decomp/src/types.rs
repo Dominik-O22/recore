@@ -112,6 +112,10 @@ pub struct Types {
     /// Whether a function with a name has the prototype the source gives that name, as BTF lists
     /// them, which need not be what the function at the address was compiled to take.
     pub functions_by_name: bool,
+    /// The entries that stand for a type another file holds, a kernel where this is one of its
+    /// modules, and the pointers to one. Of such a type an entry says at most how large it is, until
+    /// something else tells which it is: see [`Types::learn`].
+    pub elsewhere: HashSet<TypeId>,
     /// Bytes in a pointer.
     pub pointer: u64,
     /// The named types so far, by name, with their kind and size. The engine knows a type by
@@ -119,9 +123,10 @@ pub struct Types {
     names: HashMap<String, (TypeId, Named, u64)>,
 }
 
-/// The entries every table starts with: `void`, and eight bytes of which nothing is known.
+/// The entries every table starts with: `void`, and eight and four bytes of which nothing is known.
 pub const VOID: TypeId = 0;
 pub const UNKNOWN: TypeId = 1;
+pub const UNKNOWN_WORD: TypeId = 2;
 
 /// The size recorded for a name the engine has from the start, which no type may take.
 const TAKEN: u64 = u64::MAX;
@@ -132,7 +137,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, pointer, names }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }, Type::Base { base: Base::Unknown, size: 4 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, elsewhere: HashSet::new(), pointer, names }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
@@ -260,6 +265,41 @@ impl Types {
             Type::Pointer(_) => self.pointer,
             Type::Array { element, count } => count.saturating_mul(self.size_within(*element, depth - 1)),
             Type::Typedef { target, .. } => self.size_within(*target, depth - 1),
+        }
+    }
+
+    /// Whether `id` is one of [`Types::elsewhere`].
+    pub fn is_elsewhere(&self, id: TypeId) -> bool {
+        self.elsewhere.contains(&self.untypedef(id))
+    }
+
+    /// Fills in what `id` refers to of the types another file holds, given that it is the type
+    /// `is`, of which `certain` says what is sure. Everything else that refers to those has them
+    /// from here on.
+    pub fn learn(&mut self, id: TypeId, is: TypeId, certain: &impl Fn(TypeId) -> TypeId) {
+        let (id, is) = (self.untypedef(id), certain(self.untypedef(is)));
+        if self.elsewhere.contains(&id) {
+            // A struct without a layout has no size, and one too large for where the type is used
+            // is another type.
+            let size = self.size(is);
+            if matches!(self.get(is), Type::Function(_)) || size > 0 && size <= self.size(id) {
+                self.elsewhere.remove(&id);
+                self.types[id as usize] = Type::Alias(is);
+            }
+            return;
+        }
+        if let (Type::Function(known), Type::Function(is)) = (self.get(id), self.get(is)) {
+            let pairs: Vec<(TypeId, TypeId)> = known.params.iter().zip(&is.params).map(|(known, is)| (known.1, is.1)).chain([(known.returns, is.returns)]).collect();
+            pairs.into_iter().for_each(|(known, is)| self.learn(known, is, certain));
+        }
+    }
+
+    /// Whether nothing is known of the type `id` but its size.
+    pub fn is_unknown(&self, id: TypeId) -> bool {
+        match self.get(self.untypedef(id)) {
+            Type::Base { base: Base::Unknown, .. } => true,
+            Type::Array { element, .. } => matches!(self.get(*element), Type::Base { base: Base::Unknown, .. }),
+            _ => false,
         }
     }
 
@@ -622,7 +662,9 @@ impl<'a> Writer<'a> {
             let unique = !name.is_empty() && !prototype.params[..index].iter().any(|earlier| earlier.0 == *name);
             let name = if unique { escaped(name) } else { format!("param_{}", index + 1).into() };
             let _ = write!(self.out, r#"<p name="{name}">"#);
-            self.reference(*kind);
+            // A number or a pointer, whatever room the type has where a struct holds it.
+            let is_bytes = matches!(self.types.get(self.types.untypedef(*kind)), Type::Array { .. }) && self.types.is_unknown(*kind);
+            self.reference(if is_bytes { UNKNOWN } else { *kind });
             self.out.push_str("</p>");
         }
     }
@@ -702,6 +744,11 @@ impl<'a> Writer<'a> {
         self.define_prototype(prototype);
         self.drain();
         let _ = write!(self.out, r#"<function addr="{addr:x}""#);
+        // A module's own BTF may say that a value of a type of the kernel's is returned and not how
+        // large it is: what the code does says more.
+        if self.types.is_elsewhere(prototype.returns) && self.types.size(prototype.returns) >= self.types.pointer {
+            self.out.push_str(r#" returns="unknown""#);
+        }
         self.prototype(prototype);
         self.out.push_str("</function>\n");
     }
@@ -887,7 +934,7 @@ pub fn load(path: &Path, image: &Image) -> Option<Types> {
         return None;
     }
     let Some(file) = debug_file(path, image) else {
-        return image.il2cpp.as_deref().map(crate::il2cpp::types).or_else(|| kernel(image));
+        return image.il2cpp.as_deref().map(crate::il2cpp::types).or_else(|| kernel(path, image));
     };
     let loaded = if file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pdb")) {
         crate::pdb::types(&file, image)
@@ -901,8 +948,13 @@ pub fn load(path: &Path, image: &Image) -> Option<Types> {
 /// and for the functions BTF has none for, the prototypes their kCFI hashes name; or for an arm64
 /// kernel or module without BTF, the latter alone. BTF wins where both give one: it is this
 /// build's, and names the parameters, where a hash names only a shape every kernel shares.
-fn kernel(image: &Image) -> Option<Types> {
-    let Some(mut types) = crate::btf::types(image) else { return crate::kcfi::types(image).map(|(_, types)| types) };
+fn kernel(path: &Path, image: &Image) -> Option<Types> {
+    let btf = if image.kernel_module { crate::btf::module_types(path, image) } else { crate::btf::types(image) };
+    let Some(mut types) = btf else { return crate::kcfi::types(image).map(|(_, types)| types) };
     crate::kcfi::add(image, &mut types);
+    // A module's function of a type that only its kernel has, and no hash told.
+    let mut functions = std::mem::take(&mut types.functions);
+    functions.retain(|function| matches!(types.get(function.prototype), Type::Function(_)));
+    types.functions = functions;
     Some(types)
 }

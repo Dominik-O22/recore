@@ -121,21 +121,31 @@ pub fn add(image: &Image, types: &mut Types) -> Option<Spelling> {
     for function in &types.functions {
         *named.entry(&function.name).or_default() += 1;
     }
-    // Each function to look at, with its place among those `types` describes.
+    // Each function to look at, with its place among those `types` describes. What a module's own
+    // BTF leaves to its kernel, the hash of a function that has such a type tells.
+    let tells = !types.elsewhere.is_empty();
     let mut wanted = Vec::new();
     for (addr, text) in found {
-        match types.functions.binary_search_by_key(&addr, |function| function.addr) {
-            Ok(index) if named[types.functions[index].name.as_str()] == 1 => {}
-            described => wanted.push((addr, text, described.ok())),
+        let described = types.functions.binary_search_by_key(&addr, |function| function.addr).ok();
+        let is_only = described.is_some_and(|index| named[types.functions[index].name.as_str()] == 1);
+        if tells || !is_only {
+            wanted.push((addr, text, described, is_only));
         }
     }
     let mut reader = Reader { types, spelled: HashMap::new() };
-    for (addr, text, described) in wanted {
+    // Where the hash does not tell `char` from another byte, the table's `char *` is a guess, and
+    // the types it goes to are known to be pointers.
+    let guessed = (spelling == Spelling::Normalized).then(|| reader.spelling("char *")).flatten();
+    let byte = reader.types.add(Type::Base { base: Base::Unknown, size: 1 });
+    let bytes = reader.types.add(Type::Pointer(byte));
+    for (addr, text, described, is_only) in wanted {
         let Some(prototype) = reader.prototype(text) else { continue };
         let function = Function { addr, name: String::new(), prototype };
-        match described {
-            None => reader.types.functions.push(function),
-            Some(index) if differ(reader.types, reader.types.functions[index].prototype, prototype) => reader.types.functions[index] = function,
+        let types = &mut *reader.types;
+        match described.map(|index| (index, types.functions[index].prototype)) {
+            None => types.functions.push(function),
+            Some((index, named)) if differ(types, named, prototype) || !is_only && types.is_elsewhere(named) => types.functions[index] = function,
+            Some((_, named)) if is_only => types.learn(named, prototype, &|is| if guessed == Some(is) { bytes } else { is }),
             Some(_) => {}
         }
     }
@@ -145,7 +155,8 @@ pub fn add(image: &Image, types: &mut Types) -> Option<Spelling> {
 
 /// Whether the prototype `hashed`, which a hash names, is of another type than `named`: it takes
 /// another number of parameters, or one of another size or that points to another struct. A hash
-/// names a struct that has no name by its typedef, so that one can be any.
+/// names a struct that has no name by its typedef, so that one can be any. So can a type that
+/// `named` does not know, if it is no larger than that one can be.
 fn differ(types: &Types, named: TypeId, hashed: TypeId) -> bool {
     let (Type::Function(named), Type::Function(hashed)) = (types.get(named), types.get(hashed)) else { return false };
     // The struct at the end of a pointer, and nothing for any other type.
@@ -157,7 +168,10 @@ fn differ(types: &Types, named: TypeId, hashed: TypeId) -> bool {
             _ => return "",
         }
     };
-    let differ = |named: TypeId, hashed: TypeId| types.size(named) != types.size(hashed) || !pointee(named).starts_with("anon_") && pointee(named) != pointee(hashed);
+    let differ = |named: TypeId, hashed: TypeId| match types.is_elsewhere(named) {
+        true => types.size(named) < types.size(hashed),
+        false => types.size(named) != types.size(hashed) || !pointee(named).starts_with("anon_") && pointee(named) != pointee(hashed),
+    };
     named.params.len() != hashed.params.len() || named.params.iter().zip(&hashed.params).any(|(named, hashed)| differ(named.1, hashed.1))
 }
 

@@ -2765,7 +2765,8 @@ static void decode_prototype(Architecture *arch, const Element *element, Prototy
 // `xml`, in order:
 //   <type>, <def>          a data type in the engine's own format, with exact field offsets
 //   <functype name id>     a named function type, for pointers to it; children as below
-//   <function addr>        the prototype of the function at `addr` (hex), from <p> children
+//   <function addr returns> the prototype of the function at `addr` (hex), from <p> children;
+//                          with `returns` "unknown", what it returns is left to find
 //   <global addr name>     a global variable; its one child is its type
 // A child the engine rejects costs only itself: the answer lists those, one line each.
 static string add_types(RdSession *session, const char *xml) {
@@ -2798,6 +2799,7 @@ static string add_types(RdSession *session, const char *xml) {
         Funcdata *fd = session->function(stoull(attribute(element, "addr"), nullptr, 16));
         pieces.name = fd->getName();
         fd->getFuncProto().setPieces(pieces);
+        if (attribute(element, "returns") == "unknown") fd->getFuncProto().setOutputLock(false);
       } else if (tag == "global") {
         Address where = session->address(stoull(attribute(element, "addr"), nullptr, 16));
         Datatype *type = decode_type(arch, element->getChildren().at(0));
@@ -2961,6 +2963,14 @@ static const Datatype *declared_struct(const Varnode *vn) {
   if (!vn->isInput() || vn->getType()->getMetatype() != TYPE_PTR) return nullptr;
   const Datatype *to = static_cast<const TypePointer *>(vn->getType())->getPtrTo();
   return to->getMetatype() == TYPE_STRUCT && to->isIncomplete() && to->getSize() == 0 ? to : nullptr;
+}
+
+// Whether a parameter is declared to point to bytes, which says no more than that it is a pointer:
+// struct recovery may give it a struct.
+static bool declared_bytes(const Varnode *vn) {
+  if (!vn->isInput() || vn->getType()->getMetatype() != TYPE_PTR) return false;
+  const Datatype *to = static_cast<const TypePointer *>(vn->getType())->getPtrTo();
+  return to->getMetatype() == TYPE_UNKNOWN && to->getSize() == 1;
 }
 
 // Whether a value can hold one of the pointers struct recovery follows.
@@ -3160,7 +3170,7 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
     int64_t offset = at.second - bases[found->second];
     object.low = min(object.low, offset);
     object.high = max(object.high, offset);
-    if (vn->isTypeLock()) {
+    if (vn->isTypeLock() && !declared_bytes(vn)) {
       const Datatype *to = declared_struct(vn);
       const Datatype *&held = declared[found->second];
       if (to == nullptr || (held != nullptr && held != to))
@@ -3254,7 +3264,7 @@ static void recover_structs(RdSession *session, Funcdata &fd) {
     if (type == nullptr) continue;
     Datatype *pointer = arch->types->getTypePointer(data->getAddrSize(), type, data->getWordSize());
     for (Varnode *root : gathered.root_nodes[i])
-      if (!root->isTypeLock() || declared_struct(root) != nullptr) root->updateType(pointer, true, true);
+      if (!root->isTypeLock() || declared_struct(root) != nullptr || declared_bytes(root)) root->updateType(pointer, true, true);
   }
 }
 

@@ -24,7 +24,7 @@ use recore::arguments::{Arguments, Registers, arguments, set_before};
 use recore::image::Machine;
 use recore::report::{Analysis, CallTarget};
 
-use crate::types::{Base, Function, Prototype, Type, TypeId, Types, UNKNOWN};
+use crate::types::{Base, Function, Prototype, Type, TypeId, Types, UNKNOWN, UNKNOWN_WORD};
 
 /// The registers integer and pointer arguments arrive in.
 const REGISTERS: usize = 8;
@@ -71,6 +71,11 @@ pub struct Compiler<'a> {
     read: HashMap<u64, Arguments>,
     /// The first [`CALLERS`] calls to each function, by its entry.
     calls: OnceCell<HashMap<u64, Vec<u64>>>,
+    /// Whether the image marks the functions pointers reach, as an arm64 kernel or module built
+    /// with either of Clang's CFIs does: with a hash before the function, or with a stub that has
+    /// the function's name and `.cfi_jt`. Without marks, no function is known to have lost an
+    /// argument.
+    marks_reached: bool,
 }
 
 /// A parameter as it is passed.
@@ -88,8 +93,8 @@ enum Kind {
     Whole,
     /// A smaller number. What the upper bits of its register hold is anything.
     Narrow,
-    /// A struct in registers, which may hold any of the others.
-    Struct,
+    /// A struct in registers, which may hold any of the others, or a type nothing is known of.
+    Any,
 }
 
 impl Passed {
@@ -98,9 +103,10 @@ impl Passed {
         let kind = types.untypedef(kind);
         let (registers, kind) = match (types.get(kind), types.size(kind)) {
             (Type::Base { base: Base::Float, .. }, _) | (_, 0) => return None,
+            _ if types.is_unknown(kind) => (1, Kind::Any),
             // The address of a struct that is too large is passed.
             (Type::Pointer(_), _) | (_, 17..) => (1, Kind::Pointer),
-            (Type::Composite { .. }, size) => (size.div_ceil(8) as usize, Kind::Struct),
+            (Type::Composite { .. }, size) => (size.div_ceil(8) as usize, Kind::Any),
             (_, size @ 8..) => (size.div_ceil(8) as usize, Kind::Whole),
             _ => (1, Kind::Narrow),
         };
@@ -114,7 +120,7 @@ impl Passed {
             Kind::Pointer => taken.wide & own == taken.read & own,
             Kind::Whole => taken.address & own == 0,
             Kind::Narrow => taken.wide & own == 0,
-            Kind::Struct => true,
+            Kind::Any => true,
         }
     }
 }
@@ -168,25 +174,23 @@ fn candidates(params: &[Passed], count: usize, taken: &Taken) -> Option<Vec<Vec<
 }
 
 impl<'a> Compiler<'a> {
-    /// `None` for an image that does not mark the functions pointers reach, as an arm64 kernel
-    /// built with either of Clang's CFIs does: with a hash before the function, or with a stub
-    /// that has the function's name and `.cfi_jt`.
+    /// `None` for an image that is no arm64 kernel or module.
     pub fn new(image: &'a Image, analysis: &'a Analysis, types: &Types) -> Option<Compiler<'a>> {
         /// One function in this many is reached by a pointer in any kernel.
         const REACHED: usize = 10;
-        let marks = || {
+        if !(image.kernel_image || image.kernel_module) || image.machine != Machine::Aarch64 {
+            return None;
+        }
+        let marks_reached = {
             let named = types.functions.iter().filter(|function| !function.name.is_empty());
             let (functions, marked) = named.fold((0, 0), |(functions, marked), function| (functions + 1, marked + usize::from(function.name.ends_with(".cfi_jt") || crate::kcfi::is_hashed(image, function.addr))));
             marked > 0 && marked * REACHED >= functions
         };
-        if !image.kernel_image || image.machine != Machine::Aarch64 || !marks() {
-            return None;
-        }
         let mut pieces: Vec<_> = analysis.functions.iter().flat_map(|function| function.ranges.iter().map(|&(start, end)| (start, end, function.fragment_of.unwrap_or(function.addr)))).collect();
         pieces.sort_unstable();
         let fragments = analysis.functions.iter().filter_map(|function| Some((function.fragment_of?, function)));
         let fragments = fragments.flat_map(|(owner, function)| function.ranges.iter().map(move |&(start, end)| (owner, start, end))).collect();
-        Some(Compiler { image, analysis, fragments, pieces, reached: OnceCell::new(), read: HashMap::new(), calls: OnceCell::new() })
+        Some(Compiler { image, analysis, fragments, pieces, reached: OnceCell::new(), read: HashMap::new(), calls: OnceCell::new(), marks_reached })
     }
 
     fn body(&self, entry: u64) -> Vec<(u64, u64)> {
@@ -307,8 +311,30 @@ impl<'a> Compiler<'a> {
     }
 
     /// What the function at `function.addr` takes, whose name has the prototype in the source
-    /// that `function` gives.
+    /// that `function` gives. A parameter of a type nothing is known of has 32 bits where the
+    /// function reads no more of its register.
     pub fn prototype(&mut self, types: &'a Types, function: &'a Function) -> Compiled {
+        let compiled = if self.marks_reached { self.kept(types, function) } else { Compiled::AsDeclared };
+        let mut prototype = match (compiled, types.get(function.prototype)) {
+            (Compiled::As(prototype), _) => prototype,
+            (Compiled::AsDeclared, Type::Function(declared)) if declared.params.iter().any(|param| types.is_unknown(param.1)) => declared.clone(),
+            (compiled, _) => return compiled,
+        };
+        let own = self.arguments(function.addr);
+        let narrow = own.read & !own.wide;
+        let mut register = 0;
+        for param in &mut prototype.params {
+            let registers = Passed::of(types, param.1).map_or(0, |param| param.registers);
+            if types.is_unknown(param.1) && types.size(param.1) > 4 && register < REGISTERS && narrow >> register & 1 == 1 {
+                param.1 = UNKNOWN_WORD;
+            }
+            register += registers;
+        }
+        Compiled::As(prototype)
+    }
+
+    /// The parameters that are left of those the source declares for `function`.
+    fn kept(&mut self, types: &'a Types, function: &'a Function) -> Compiled {
         let Type::Function(declared) = types.get(function.prototype) else { return Compiled::AsDeclared };
         let entry = function.addr;
         // A prototype without a name is of the hash of the function itself.
@@ -320,7 +346,7 @@ impl<'a> Compiler<'a> {
         if self.is_reached(entry, &function.name) {
             return Compiled::AsDeclared;
         }
-        let Some(taken) = self.taken(types, entry, registers, types.size(declared.returns)) else { return Compiled::AsDeclared };
+        let Some(taken) = self.taken(types, entry, registers, if types.is_unknown(declared.returns) { 1 } else { types.size(declared.returns) }) else { return Compiled::AsDeclared };
         let read = count(taken.read);
         let mut left = read;
         if left == registers {
