@@ -749,14 +749,27 @@ impl Arch for Arm64 {
             let pair = insn.word & 0x3A00_0000 == 0x2800_0000 && (insn.word >> 10 & 31) == 7;
             vector_to_stack && (single || pair)
         };
-        // Code built without vector registers, as a kernel is, saves the general ones alone. One
-        // of the last two by itself can be a parameter that is spilled.
-        let stores_to_stack = |insn: &Insn, register: usize| {
-            let single = insn.word & 0xFFC0_0000 == 0xF900_0000 && insn.rd() == register;
-            let pair = insn.word & 0xFFC0_0000 == 0xA900_0000 && (insn.rd() == register || (insn.word >> 10 & 31) as usize == register);
-            insn.rn() == 31 && (single || pair)
+        // Code built without vector registers, as a kernel is, saves the general ones alone, one next
+        // to the other. A parameter that is spilled goes where there is room.
+        let saves_general = || {
+            let mut slots = [None; 8];
+            for insn in insns.iter().filter(|insn| insn.rn() == 31) {
+                let mut store = |register: usize, slot: i32| {
+                    if let Some(first @ None) = slots.get_mut(register) {
+                        *first = Some(slot);
+                    }
+                };
+                if insn.word & 0xFFC0_0000 == 0xF900_0000 {
+                    store(insn.rd(), (insn.word >> 10 & 0xFFF) as i32);
+                } else if insn.word & 0xFFC0_0000 == 0xA900_0000 {
+                    let slot = (insn.word << 10) as i32 >> 25;
+                    store(insn.rd(), slot);
+                    store((insn.word >> 10 & 31) as usize, slot + 1);
+                }
+            }
+            slots[7].is_some_and(|last| slots[6] == Some(last - 1) && slots[5] == Some(last - 2))
         };
-        insns.iter().any(stores_q7) || [6, 7].iter().all(|&register| insns.iter().any(|insn| stores_to_stack(insn, register)))
+        insns.iter().any(stores_q7) || saves_general()
     }
 
     fn field_use(insn: &Insn) -> Option<(u64, FieldUse)> {
