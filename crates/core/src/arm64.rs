@@ -918,6 +918,21 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_part_before_the_first_function_of_a_section_is_followed() {
+        let words = [
+            // 0x4000, the cold part: bl 0x4018.
+            0x9400_0006,
+            // 0x4004, which reaches it, and code outside the image: cbz w0, 0x4000; b 0x3ff8.
+            0x34FF_FFE0, 0x17FF_FFFC,
+            // 0x400c, a caller of that: bl 0x4004; ret; nop.
+            0x97FF_FFFE, 0xD65F_03C0, 0xD503_201F,
+            // 0x4018: b 0x4018.
+            0x1400_0000,
+        ];
+        assert_eq!(analyze_from(0x4004, &words, &[0x400c]).noreturn_calls, [0x4000]);
+    }
+
+    #[test]
     fn a_jump_tables_base_starts_no_function() {
         let words: [u32; 29] = [
             // 0x4000, with the base after the `br`, as GCC may put it: cmp w0, #2; b.hi 0x4028;
@@ -956,9 +971,13 @@ mod tests {
 
     /// recore's analysis of `words` of code at 0x4000, entered there and at `exports`.
     fn analyze(words: &[u32], exports: &[u64]) -> crate::report::Analysis {
+        analyze_from(0x4000, words, exports)
+    }
+
+    fn analyze_from(entry: u64, words: &[u32], exports: &[u64]) -> crate::report::Analysis {
         let data = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let text = crate::image::Section { name: ".text".into(), addr: 0x4000, data, file_offset: None, executable: true, writable: false };
-        let mut image = Image::bare(String::new(), crate::image::Format::Elf, crate::image::Machine::Aarch64, 0x4000, vec![text]);
+        let mut image = Image::bare(String::new(), crate::image::Format::Elf, crate::image::Machine::Aarch64, entry, vec![text]);
         image.exports.extend(exports);
         crate::analyze(&image)
     }
