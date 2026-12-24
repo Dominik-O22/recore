@@ -67,7 +67,7 @@ fn unreferenced_in(base: u64, bytes: &[u8], known: &[StringLiteral], found: &mut
             offset += run;
         }
         // The next string begins right after a zero.
-        offset += memchr::memchr(0, bytes.get(offset..).unwrap_or_default()).map_or(bytes.len(), |zero| zero + 1);
+        offset += bytes.get(offset..).unwrap_or_default().iter().position(|&byte| byte == 0).map_or(bytes.len(), |zero| zero + 1);
     }
 }
 
