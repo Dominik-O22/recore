@@ -92,6 +92,11 @@ impl A32 {
         self.addr + 8
     }
 
+    /// Whether the encoding is of a group that holds instructions that transfer control.
+    fn may_transfer(self) -> bool {
+        self.word >> 25 & 7 == 0b101 || self.may_leave()
+    }
+
     /// Whether the instruction may go elsewhere than a branch to a label does: what writes PC names
     /// it as its destination, or in its list of registers, but for UDF.
     fn may_leave(self) -> bool {
@@ -592,7 +597,8 @@ fn apply_a32(state: &mut State, insn: A32) {
     }
 }
 
-/// The control flow of an A32 instruction.
+/// The control flow of an A32 instruction that [`A32::may_transfer`].
+#[inline(never)]
 fn flow_a32(insn: A32, state: &State) -> Option<Flow> {
     let target = |register: usize| match state.registers[register] {
         Value::Const(value) => Some(u64::from(value & !1)),
@@ -607,7 +613,7 @@ fn flow_a32(insn: A32, state: &State) -> Option<Flow> {
         });
     }
     let word = insn.word;
-    if insn.condition() == 15 || !insn.may_leave() {
+    if insn.condition() == 15 {
         return None;
     }
     // UDF, which traps.
@@ -656,6 +662,23 @@ fn flow_a32(insn: A32, state: &State) -> Option<Flow> {
     // as into libgcc's unrolled division, fall through as far as the analysis goes.
     let dispatches = matches!(leaves, Flow::JumpIndirect(None)) && dispatch_a32(insn).is_some_and(|dispatch| index_a32(insn, state, dispatch).is_some());
     (!insn.conditional() || dispatches).then_some(leaves)
+}
+
+/// The control flow of a Thumb instruction that [`thumb::Insn::may_transfer`], in code that may
+/// run A32.
+#[inline(never)]
+fn flow_thumb(insn: &thumb::Insn, state: &State, image: &Image) -> Option<Flow> {
+    // BX and BLX of an address that has no Thumb bit go to A32 code, which a Cortex-M has
+    // not.
+    if let Some((3, _, rm)) = insn.high()
+        && rm != LR
+        && let Value::Const(value) = state.registers[rm]
+        && value & 1 == 0
+    {
+        let calls = insn.hw1 & 0x80 != 0;
+        return if calls { Some(Flow::Call(u64::from(value))) } else { (!insn.conditional).then_some(Flow::Jump(u64::from(value))) };
+    }
+    Thumb::flow(insn, state, image)
 }
 
 /// What the index register of `dispatch` holds where the jump is taken: a jump that runs only
@@ -787,25 +810,14 @@ impl Arch for Arm {
         Some(Decoded { addr, len, insn: found.then_some(&decoder.insn) })
     }
 
+    /// Inlined up to where an instruction is of a group that may transfer control, which few are.
+    #[inline(always)]
     fn flow(insn: &Insn, state: &State, image: &Image) -> Option<Flow> {
-        let insn = match insn {
-            Insn::A32(insn) => return flow_a32(*insn, state),
-            Insn::Thumb(insn) => insn,
-        };
-        if !insn.may_transfer() {
-            return None;
+        match insn {
+            Insn::A32(insn) if insn.may_transfer() => flow_a32(*insn, state),
+            Insn::Thumb(insn) if insn.may_transfer() => flow_thumb(insn, state, image),
+            _ => None,
         }
-        // BX and BLX of an address that has no Thumb bit go to A32 code, which a Cortex-M has
-        // not.
-        if let Some((3, _, rm)) = insn.high()
-            && rm != LR
-            && let Value::Const(value) = state.registers[rm]
-            && value & 1 == 0
-        {
-            let calls = insn.hw1 & 0x80 != 0;
-            return if calls { Some(Flow::Call(u64::from(value))) } else { (!insn.conditional).then_some(Flow::Jump(u64::from(value))) };
-        }
-        Thumb::flow(insn, state, image)
     }
 
     /// In A32 code, a jump that runs only when a condition holds, which goes through a table
