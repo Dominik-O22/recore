@@ -172,12 +172,41 @@
 	ldp	x29, x30, [sp, #32]
 	add	sp, sp, #48
 	ret
-1:	bl	__stack_chk_fail
+1:	stp	x19, x20, [sp, #32]
+	bl	__stack_chk_fail
 	.size \name, . - \name
 	.endm
 
 	protected_by_gcc with_gcc_canary, "", "ldr w0, [sp, #8]"
 	protected_by_gcc returns_nothing, "bl compare_exchange", ""
+
+	// The zero that clears the register is also what the function returns.
+	function returns_the_zero
+	sub	sp, sp, #48
+	mrs	x3, SP_EL0
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mov	w4, w0
+	ldr	x0, [x3, #1384]
+	str	x0, [sp, #24]
+	mov	x0, #0
+	cbz	w4, 2f
+	add	x0, sp, #8
+	bl	fill
+	mov	w0, #1
+	// The address of the task moves once more.
+2:	mrs	x1, SP_EL0
+	mov	x3, x1
+	ldr	x2, [sp, #24]
+	ldr	x1, [x3, #1384]
+	subs	x2, x2, x1
+	mov	x1, #0
+	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size returns_the_zero, . - returns_the_zero
 
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps

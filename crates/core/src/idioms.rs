@@ -369,6 +369,15 @@ fn canary_offset(load: Insn) -> Option<u32> {
     (load.word & 0xFFC0_0000 == 0xF940_0000 && !matches!(base(load), 29 | 31)).then_some(load.word >> 10 & 0xFFF)
 }
 
+/// Whether the code at `target` calls `__stack_chk_fail`, by [`folds`]' `fails`. GCC saves the
+/// registers there that the function has not saved yet, for the call's sake.
+fn leads_to_failure(insns: &[Insn], target: u64, fails: &dyn Fn(u64) -> bool) -> bool {
+    // `str` and `stp` of 64-bit registers at an offset from `sp`.
+    let saves = |insn: &&Insn| matches!(insn.word & 0xFFC0_0000, 0xF900_0000 | 0xA900_0000) && base(**insn) == 31;
+    let block = &insns[insns.partition_point(|insn| insn.addr < target)..];
+    fails(target) || block.iter().find(|insn| !saves(insn)).is_some_and(|insn| fails(insn.addr))
+}
+
 /// What an instruction of the stack protector that sets `register` reads as.
 fn leaves(register: u32) -> Fold {
     if register < 8 { Fold::CanaryRegister(register) } else { Fold::Canary(NOP) }
@@ -382,13 +391,30 @@ fn canary_load(insns: &[Insn], landings: &FxHashSet<u64>, load: usize, reader: u
     if !only_reader(insns, load, reader, value, ends) {
         return None;
     }
-    let task = setter(insns, landings, load, task).filter(|&index| insns[index].word == READ_SP_EL0 | task && only_reader(insns, index, load, task, ends));
-    Some(std::iter::once(load).chain(task).map(|index| (insns[index].addr, leaves(low(insns[index])))).collect())
+    let mut found = vec![(insns[load].addr, leaves(value))];
+    let (mut task, mut reader) = (task, load);
+    while let Some(index) = setter(insns, landings, reader, task).filter(|&index| only_reader(insns, index, reader, task, ends)) {
+        let insn = insns[index];
+        // `mov xd, xm`.
+        let copies = insn.word & 0xFFE0_FFE0 == 0xAA00_03E0;
+        if !copies && insn.word != READ_SP_EL0 | task {
+            break;
+        }
+        found.push((insn.addr, leaves(task)));
+        if !copies {
+            return Some(found);
+        }
+        (task, reader) = (insn.word >> 16 & 31, index);
+    }
+    // What the load finds the canary by serves something else too.
+    found.truncate(1);
+    Some(found)
 }
 
-/// The instruction at `at` as nothing, where it is `mov register, #0`.
-fn clear(insns: &[Insn], at: usize, register: u32) -> Option<(u64, Fold)> {
-    insns.get(at).filter(|insn| insn.word == CLEAR | register).map(|insn| (insn.addr, Fold::Canary(NOP)))
+/// The instruction at `at` as nothing, where it is `mov register, #0` and nothing reads the zero.
+/// GCC knows that it is there, and returns it or passes it on where a function has use for one.
+fn clear(insns: &[Insn], at: usize, register: u32, ends: &dyn Fn(Insn) -> bool) -> Option<(u64, Fold)> {
+    insns.get(at).filter(|insn| insn.word == CLEAR | register && is_unread(insns, at + 1, register, ends)).map(|insn| (insn.addr, Fold::Canary(NOP)))
 }
 
 /// The stack protector: the store of the canary into the frame, and each comparison of the two
@@ -404,7 +430,7 @@ fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, F
     for insns in code {
         for (at, &branch) in insns.iter().enumerate() {
             // `b.ne`.
-            if branch.word & 0xFF00_001F != 0x5400_0001 || !branch.conditional().is_some_and(fails) {
+            if branch.word & 0xFF00_001F != 0x5400_0001 || !branch.conditional().is_some_and(|target| leads_to_failure(insns, target, fails)) {
                 continue;
             }
             let landings = landings.get_or_insert_with(|| code.iter().flatten().filter_map(|insn| insn.conditional().or_else(|| Some(insn.direct()?.1))).collect());
@@ -424,7 +450,7 @@ fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, F
             }
             found.extend(canary_load(insns, landings, canary, compare, &ends)?);
             found.push((branch.addr, Fold::Canary(NOP)));
-            found.extend(clear(insns, compare + 1, low(insns[canary])).filter(|_| by_gcc));
+            found.extend(clear(insns, compare + 1, low(insns[canary]), &ends).filter(|_| by_gcc));
         }
     }
     let (slot, offset) = place?;
@@ -436,7 +462,7 @@ fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, F
         return None;
     }
     found.extend(canary_load(insns, &landings, load, at, &ends)?);
-    found.extend(clear(insns, at + 1, low(insns[at])).filter(|_| by_gcc));
+    found.extend(clear(insns, at + 1, low(insns[at]), &|_| false).filter(|_| by_gcc));
     found.push((insns[at].addr, Fold::Canary(insns[at].word | 31)));
     Some(found)
 }

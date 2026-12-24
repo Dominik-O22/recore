@@ -82,6 +82,12 @@ fn what_a_stack_protector_leaves_in_registers_is_no_argument_and_no_result() {
 }
 
 #[test]
+fn a_zero_that_clears_the_canary_is_kept_where_the_function_returns_it() {
+    let c = decompiled("returns_the_zero");
+    assert!(says(&c, "return param_1 != 0;") && !says(&c, "sp_el0"), "{c:#?}");
+}
+
+#[test]
 fn a_value_below_the_canary_does_not_take_its_slot_for_an_element() {
     let c = decompiled("value_below_canary");
     assert!(says(&c, "fill(&") && !says(&c, "[2]") && !says(&c, "__stack_chk_fail"), "{c:#?}");
