@@ -646,6 +646,21 @@ fn a_program_with_its_symbols_is_read_by_their_names() {
     let c_text = client.tool("decompile", json!({ "path": path, "functions": ["0x401000"], "timeout": 60.0 })).unwrap();
     assert!(c_text.contains("said = \"helper\";") && c_text.contains("counter"), "{c_text}");
 
+    // In a build where another variable is called `counter` too, the C has its address after it,
+    // which changes no function.
+    let mut other = std::fs::read(path).unwrap();
+    // A symbol starts with the offset of its name, and has its address and size 8 bytes on. A
+    // program header has the same two, further to the front.
+    let symbol = |addr: u64| other.windows(16).rposition(|bytes| bytes == [addr, 4].map(u64::to_le_bytes).concat()).unwrap() - 8;
+    let (counter, calls) = (symbol(0x403038), symbol(0x40304c));
+    other.copy_within(counter..counter + 4, calls);
+    let shared = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("named-shared");
+    std::fs::write(&shared, other).unwrap();
+    let c_text = client.tool("decompile", json!({ "path": shared, "functions": ["0x401000"], "timeout": 60.0 })).unwrap();
+    assert!(c_text.contains("counter_00403038"), "{c_text}");
+    let diff = client.tool("diff", json!({ "path": path, "to": shared, "function": "0x401000" })).unwrap();
+    assert!(diff.contains("the C is the same"), "{diff}");
+
     // The engine finds a function to declare by name, so one of two must not be picked for it.
     let refused = client.tool("declare", json!({ "path": path, "code": "extern int helper(int);" })).unwrap_err();
     assert!(refused.contains("`helper` names 2 functions"), "{refused}");

@@ -24,8 +24,7 @@ const LONGEST: usize = 4096;
 /// (`write` before `__write`), and then the first in the table.
 type Rank = (bool, bool, bool, usize, usize);
 
-/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`, and
-/// takes the size of each variable from the symbol that names it.
+/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`.
 pub(crate) fn name(file: &object::File, image: &mut Image) {
     let _phase = phase::scope("load/symtab");
     // Of the sections that are loaded. Any other holds no address, whatever its symbols say.
@@ -34,9 +33,7 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         sections.resize(sections.len().max(section.index().0 + 1), 0..0);
         sections[section.index().0] = section.address()..section.address().saturating_add(section.size());
     }
-    let exported = file.dynamic_symbols().filter(|symbol| symbol.kind() == SymbolKind::Data && symbol.is_definition() && symbol.size() > 0);
-    image.variable_sizes = exported.map(|symbol| (symbol.address(), symbol.size())).collect();
-    let mut best: FxHashMap<u64, (Rank, &[u8], u64)> = FxHashMap::default();
+    let mut best: FxHashMap<u64, (Rank, &[u8])> = FxHashMap::default();
     for (index, symbol) in file.symbols().enumerate() {
         // Not a section, a file, or thread-local storage, whose value is no address.
         let typed = match symbol.kind() {
@@ -60,11 +57,21 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         }
         let underscores = name.iter().take_while(|&&byte| byte == b'_').count();
         let rank = (!typed, symbol.size() == 0, symbol.is_local(), underscores, index);
-        let size = if symbol.kind() == SymbolKind::Data { symbol.size() } else { 0 };
-        best.entry(addr).and_modify(|held| *held = (*held).min((rank, name, size))).or_insert((rank, name, size));
+        best.entry(addr).and_modify(|held| *held = (*held).min((rank, name))).or_insert((rank, name));
     }
-    image.variable_sizes.extend(best.iter().filter(|(_, found)| found.2 > 0).map(|(&addr, found)| (addr, found.2)));
-    image.symbol_names.extend(best.into_iter().map(|(addr, (_, name, _))| (addr, String::from_utf8_lossy(name).into_owned())));
+    image.symbol_names.extend(best.into_iter().map(|(addr, (_, name))| (addr, String::from_utf8_lossy(name).into_owned())));
+}
+
+/// The bytes that each variable takes: by `.dynsym`, or by the symbol of `.symtab` that [`name`] took
+/// its name from.
+pub(crate) fn variable_sizes(file: &object::File, image: &Image) -> FxHashMap<u64, u64> {
+    let names_it = |symbol: &object::Symbol| {
+        let held = image.symbol_names.get(&symbol.address());
+        held.is_some_and(|held| symbol.name_bytes().ok().and_then(|name| plain(name, true)) == Some(held.as_bytes()))
+    };
+    let exported = file.dynamic_symbols().filter(ObjectSymbol::is_definition);
+    let sized = exported.chain(file.symbols().filter(names_it)).filter(|symbol| symbol.kind() == SymbolKind::Data && symbol.size() > 0);
+    sized.map(|symbol| (symbol.address(), symbol.size())).collect()
 }
 
 /// The name a symbol gives what it stands at, or `None` where that is no name for it: a mapping

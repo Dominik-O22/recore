@@ -281,7 +281,6 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
         import_slots,
         exports,
         symbol_names,
-        variable_sizes: FxHashMap::default(),
         frames,
         relative_targets,
         relocations_stripped: false,

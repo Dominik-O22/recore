@@ -163,8 +163,6 @@ pub struct Image {
     /// a raw image, what its layout says the trampoline tables and stubs are. In an IL2CPP
     /// build, also its methods and usage slots, as its metadata names them.
     pub symbol_names: FxHashMap<u64, String>,
-    /// The bytes that each variable of an ELF image takes, where the symbol that names it says.
-    pub variable_sizes: FxHashMap<u64, u64>,
     /// `[start, end)` of every function the image describes: a frame description entry in
     /// `.eh_frame`, a PE `RUNTIME_FUNCTION`, a Mach-O function start up to the next one, or an
     /// entry of ARM's `.ARM.exidx` up to the next one.
@@ -236,7 +234,6 @@ impl Image {
             import_slots: FxHashMap::default(),
             exports: Vec::new(),
             symbol_names: FxHashMap::default(),
-            variable_sizes: FxHashMap::default(),
             frames: Vec::new(),
             relative_targets: Vec::new(),
             relocations_stripped: false,
@@ -258,11 +255,22 @@ impl Image {
 
     /// Loads the executable at `path`, or the raw image the layout file at `path` describes.
     pub fn load(path: &Path) -> Result<Image> {
+        Self::load_file(path, None)
+    }
+
+    /// Loads the executable at `path` like [`Image::load`], with the bytes that each variable of an
+    /// ELF image takes, where the symbol that names it says.
+    pub fn load_with_sizes(path: &Path) -> Result<(Image, FxHashMap<u64, u64>)> {
+        let mut sizes = FxHashMap::default();
+        Ok((Self::load_file(path, Some(&mut sizes))?, sizes))
+    }
+
+    fn load_file(path: &Path, sizes: Option<&mut FxHashMap<u64, u64>>) -> Result<Image> {
         if crate::layout::is_layout(path) {
             return crate::layout::load(path);
         }
         let data = std::fs::read(path).with_context(|| format!("reading {path:?}"))?;
-        let mut image = Image::parse(path.file_name().unwrap().to_string_lossy().into_owned(), data)?;
+        let mut image = Image::parse_file(path.file_name().unwrap().to_string_lossy().into_owned(), data, sizes)?;
         // IL2CPP metadata sits in a file beside an ELF or PE build.
         if image.format != Format::MachO {
             crate::il2cpp::attach(&mut image, path);
@@ -273,6 +281,10 @@ impl Image {
     /// Parses the ELF, PE or Mach-O executable in `data`, which needs no file around it: `load`
     /// reads one with this, and the fuzzer (fuzz/) feeds it bytes.
     pub fn parse(name: String, data: Vec<u8>) -> Result<Image> {
+        Self::parse_file(name, data, None)
+    }
+
+    fn parse_file(name: String, data: Vec<u8>, sizes: Option<&mut FxHashMap<u64, u64>>) -> Result<Image> {
         if crate::kernel::is_raw_image(&data)
             && let Some(symbols) = crate::layout::kallsyms(&data)
         {
@@ -361,7 +373,6 @@ impl Image {
             format: if is_pe { Format::Pe } else { Format::Elf },
             base: if is_pe { file.relative_address_base() } else { 0 },
             symbol_names,
-            variable_sizes: FxHashMap::default(),
             machine,
             branch_targets_marked,
             name,
@@ -394,6 +405,9 @@ impl Image {
         }
         if !is_pe {
             crate::symtab::name(&file, &mut image);
+            if let Some(sizes) = sizes {
+                *sizes = crate::symtab::variable_sizes(&file, &image);
+            }
             crate::kernel::read(&mut image);
         }
         Ok(image)

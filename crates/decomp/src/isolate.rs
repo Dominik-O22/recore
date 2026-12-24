@@ -6,6 +6,7 @@
 //! subcommand of its own executable.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -262,7 +263,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // Setting up frees much of what it builds, and the process lives on.
     let give_back = crate::GiveBackFreed::after(0);
     let options: Options = serde_json::from_str(options)?;
-    let image = recore::Image::load(binary)?;
+    let (image, variable_sizes) = recore::Image::load_with_sizes(binary)?;
     let platform = crate::prototypes::Platform::of(&image);
     // The engine reads its language files, and debug information is read if there is any,
     // while the analysis runs.
@@ -367,7 +368,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // in the C, unless the debug information gave it a type as well. An edit, which follows,
     // has the last word.
     for (addr, name) in &labels {
-        let sized = match image.variable_sizes.get(addr) {
+        let sized = match variable_sizes.get(addr) {
             // A Cortex-M's registers, the system's and a device's, are words.
             _ if image.machine == Machine::Thumb && image.is_zero_filled(*addr) => Some("uint"),
             Some(2) => Some("undefined2"),
@@ -495,7 +496,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // Functions decompiled so far, whose parameters the session holds if it could recover them.
     let mut known: HashSet<u64> = HashSet::new();
     // Bytes of code per function, fragments included.
-    let mut sizes: HashMap<u64, u64> = HashMap::new();
+    let mut sizes: HashMap<u64, u64> = HashMap::with_capacity(analysis.functions.len());
     for function in &analysis.functions {
         *sizes.entry(function.fragment_of.unwrap_or(function.addr)).or_default() += function.ranges.iter().map(|range| range.1 - range.0).sum::<u64>();
     }
@@ -768,19 +769,28 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
 /// `labels`, that shares its name with another or with a function: `count_00404018`. Static
 /// variables of several files do, and the C has nothing else to tell them apart by.
 fn tell_apart(analysis: &Analysis, typed: &mut [crate::types::Global], labels: &mut [(u64, Cow<str>)]) {
-    let shared: recore::FxHashSet<String> = {
-        let functions = analysis.functions.iter().filter_map(|function| function.name.as_deref());
-        let variables = typed.iter().map(|global| global.name.as_str()).chain(labels.iter().map(|label| &*label.1));
-        let mut seen = recore::FxHashSet::default();
-        functions.chain(variables).filter(|&name| !seen.insert(name)).map(str::to_string).collect()
+    // Which variables those are, counted through `typed` and on through `labels`.
+    let shared: Vec<usize> = {
+        let variables = typed.iter().map(|global| global.name.as_str()).chain(labels.iter().map(|label| &*label.1)).enumerate();
+        // The first of each name, until it is among `shared`.
+        let mut seen: recore::FxHashMap<&str, Option<usize>> = Default::default();
+        seen.reserve(typed.len() + labels.len());
+        let mut shared = Vec::new();
+        for (index, name) in variables {
+            match seen.entry(name) {
+                Entry::Occupied(mut first) => shared.extend(first.insert(None).into_iter().chain([index])),
+                Entry::Vacant(place) => drop(place.insert(Some(index))),
+            }
+        }
+        for name in analysis.functions.iter().filter_map(|function| function.name.as_deref()) {
+            shared.extend(seen.get_mut(name).and_then(Option::take));
+        }
+        shared
     };
-    let apart = |addr: u64, name: &str| shared.contains(name).then(|| format!("{name}_{addr:08x}"));
-    for global in typed {
-        global.name = apart(global.addr, &global.name).unwrap_or_else(|| std::mem::take(&mut global.name));
-    }
-    for (addr, name) in labels {
-        if let Some(told) = apart(*addr, name) {
-            *name = told.into();
+    for index in shared {
+        match index.checked_sub(typed.len()) {
+            None => typed[index].name = format!("{}_{:08x}", typed[index].name, typed[index].addr),
+            Some(index) => labels[index].1 = format!("{}_{:08x}", labels[index].1, labels[index].0).into(),
         }
     }
 }

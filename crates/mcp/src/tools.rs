@@ -301,7 +301,8 @@ options! {
 /// function's own taken out, so that equal lines compare equal: the numbers the decompiler
 /// gives its variables, and addresses. An address of a function becomes the function's entry in
 /// the later build, which `in_new` gives, and any other address in the image only says it is one.
-/// So does the function a recovered struct is named after, as in `S_88f0_RDI`.
+/// So does the function a recovered struct is named after, as in `S_88f0_RDI`. The address after
+/// a variable's name, as in `calls_00403048`, goes: it is there where the build has another `calls`.
 fn comparable(c_text: &str, program: &Program, in_new: &dyn Fn(u64) -> Option<u64>) -> Vec<String> {
     let numbered = regex::Regex::new(r"\b(?:[a-z]{1,3}Var\d+|local_[0-9a-f]+|[a-z]+Stack_[0-9a-f]+|extraout_\w+|in_\w+|unaff_\w+)\b").expect("a valid expression");
     let address = regex::Regex::new(r"(0x|_)(?:r0x)?([0-9a-f]{4,16})\b").expect("a valid expression");
@@ -320,6 +321,7 @@ fn comparable(c_text: &str, program: &Program, in_new: &dyn Fn(u64) -> Option<u6
         address
             .replace_all(&line, |found: &regex::Captures| match u64::from_str_radix(&found[2], 16) {
                 Ok(addr) if program.function(addr).is_some() => in_new(addr).map_or_else(|| "<function>".to_string(), |entry| format!("<function {entry:#x}>")),
+                Ok(addr) if found[0].len() > 8 && found[0].starts_with('_') && program.image.symbol_names.contains_key(&addr) && !program.image.is_code(addr) => String::new(),
                 Ok(addr) if (&found[1] == "_" || referred_to(addr)) && (program.image.section_at(addr).is_some() || program.image.is_zero_filled(addr)) => "<address>".to_string(),
                 _ => found[0].to_string(),
             })
