@@ -330,18 +330,49 @@ impl Insn {
         }
     }
 
-    /// An `ADD` of the PC to a register, or a load from the PC plus a register, as
-    /// position-independent code reaches an address from an offset: the register that holds
-    /// the offset, and the PC added.
-    pub(crate) fn pc_sum(self) -> Option<(usize, u64)> {
-        match self {
-            Insn::A32(insn) => match (insn.adds_pc(), insn.transfer()) {
-                (Some((_, offset)), _) => Some((offset, insn.pc())),
-                (_, Some(Access { load: true, size: 4, rn: PC, offset: Offset::Register { rm, left: 0 }, pre: true, up: true, writeback: false, .. })) => Some((rm, insn.pc())),
-                _ => None,
+    /// How the instruction reaches an address from the offset that `register` holds, if it does.
+    pub(crate) fn reaches(self, register: usize) -> Option<Reach> {
+        // The two registers a sum adds, and whether a load of a word reads what is there.
+        let (one, other, load) = match self {
+            Insn::A32(insn) => match (insn.data_processing(), insn.transfer()) {
+                (Some((4, _, rn, _, Operand::Shifted { rm, left: 0 })), _) => (rn, rm, false),
+                (_, Some(Access { load: true, size: 4, rn, offset: Offset::Register { rm, left: 0 }, pre: true, up: true, writeback: false, .. })) => (rn, rm, true),
+                _ => return None,
             },
-            Insn::Thumb(insn) => pc_sum_thumb(&insn).map(|rd| (rd, insn.addr + 4)),
+            Insn::Thumb(insn) => insn.sum()?,
+        };
+        let base = match register {
+            _ if register == other => one,
+            _ if register == one => other,
+            _ => return None,
+        };
+        Some(match (base, load) {
+            (PC, _) => Reach::Pc(match self {
+                Insn::A32(insn) => insn.pc(),
+                Insn::Thumb(insn) => insn.addr + 4,
+            }),
+            (_, true) => Reach::Index,
+            (_, false) => Reach::Sum,
+        })
+    }
+
+    /// The registers the instruction overwrites, those a call may change among them. None where
+    /// [`State`] takes every register it names for written: a load or store of two, a multiply,
+    /// a media or a floating-point instruction.
+    pub(crate) fn overwritten(self) -> u16 {
+        let named = match self {
+            Insn::A32(insn) => insn.direct().is_none() && insn.exchange().is_none() && insn.data_processing().is_none() && insn.transfer().is_none() && insn.multiple().is_none() && insn.move_half().is_none(),
+            Insn::Thumb(insn) => insn.wide() && (insn.hw1 & 0xFE40 == 0xE840 || insn.hw1 & 0xEC00 == 0xEC00),
+        };
+        if named {
+            return 0;
         }
+        let mut state = State::default();
+        match self {
+            Insn::A32(insn) => apply_a32(&mut state, insn),
+            Insn::Thumb(insn) => state.apply(insn),
+        }
+        state.written
     }
 
     /// Whether it runs only when a condition holds.
@@ -351,6 +382,17 @@ impl Insn {
             Insn::Thumb(insn) => insn.conditional,
         }
     }
+}
+
+/// How code reaches an address from an offset in a register.
+pub(crate) enum Reach {
+    /// It adds the PC, to the offset or in a load.
+    Pc(u64),
+    /// It loads a word from another register plus the offset, as from a slot of the global offset
+    /// table.
+    Index,
+    /// It adds another register.
+    Sum,
 }
 
 /// Decodes the A32 word at `offset` into `bytes`, which are loaded at `base`. Inlined into

@@ -240,6 +240,25 @@ impl Insn {
         }
     }
 
+    /// The registers of an `ADD` of two, or of a load of a word from the sum of two, and whether
+    /// it is the load.
+    pub(crate) fn sum(self) -> Option<(usize, usize, bool)> {
+        let (hw1, hw2) = (self.hw1, self.hw2);
+        if !self.wide() {
+            return match self.high() {
+                Some((0, rd, rm)) => Some((rd, rm, false)),
+                _ if matches!(hw1 >> 9, 0b0001100 | 0b0101100) => Some((self.low_register(3), self.low_register(6), hw1 >> 14 != 0)),
+                _ => None,
+            };
+        }
+        let rm = usize::from(hw2 & 15);
+        match hw1 & 0xFFF0 {
+            0xEB00 if hw2 & 0x70F0 == 0 => Some((self.rn(), rm, false)),
+            0xF850 if hw2 & 0x0FF0 == 0 && self.rn() != PC => Some((self.rn(), rm, true)),
+            _ => None,
+        }
+    }
+
     /// `TBB [Rn, Rm]` or `TBH [Rn, Rm, LSL #1]`: `(Rn, Rm, entry size)`.
     pub(crate) fn table_branch(self) -> Option<(usize, usize, u64)> {
         (self.wide() && self.hw1 & 0xFFF0 == 0xE8D0 && self.hw2 & 0xFFE0 == 0xF000).then(|| (self.rn(), usize::from(self.hw2 & 15), if self.hw2 & 0x10 != 0 { 2 } else { 1 }))

@@ -9,7 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
 
 use crate::arch::Decoded;
-use crate::arm::{self, A32, Operand};
+use crate::arm::{self, A32, Operand, Reach};
 use crate::image::{Format, Image, InstructionSet, Machine, Section};
 use crate::thumb::{self, Transfer, sign_extend};
 
@@ -486,25 +486,30 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
         let value = u64::from(value);
         image.section_at(value).is_some() || image.is_zero_filled(value) || ends.contains(&value) || sram(value)
     };
-    // The PC an `ADD` later adds to what the instruction at `index` puts in `register`, before
-    // anything else of its kind puts something there: the offset is then from that PC.
-    let added_pc = |index: usize, register: usize| {
-        decoded[index + 1..].iter().filter_map(|one| one.insn).find_map(|insn| match (insn.pc_sum(), insn.literal(), insn.move_half()) {
-            (Some((offset, pc)), ..) if offset == register => Some(Some(pc)),
-            (_, Some((_, Some(loaded))), _) | (_, _, Some((loaded, _, _))) if loaded == register => Some(None),
-            _ => None,
-        })?
-    };
-    // Position-independent code holds no address itself, as the loader would have to relocate
-    // it: it holds offsets from the PC and from its global offset table, which it adds to a
-    // register that holds the table's address.
-    // Whether the word the instruction at `index` puts in `register` is an address.
-    let is_address = |value: u32, index: usize, register: usize| {
-        added_pc(index, register).is_some_and(|pc| lands((pc as u32).wrapping_add(value)))
-            || match image.got.filter(|_| image.position_independent) {
-                Some(table) => lands((table as u32).wrapping_add(value)),
-                None => lands(value),
+    // How the code reaches an address from what the instruction at `index` puts in `register`,
+    // before anything else is put there.
+    let reached = |index: usize, register: usize| {
+        for insn in decoded[index + 1..].iter().filter_map(|one| one.insn) {
+            let reach = insn.reaches(register);
+            if reach.is_some() || !insn.conditional() && insn.overwritten() >> register & 1 == 1 {
+                return reach;
             }
+        }
+        None
+    };
+    // A slot of the global offset table, which the loader fills.
+    let is_slot = |addr: u64| image.import_slots.contains_key(&addr) || pointer_slots.contains_key(&addr);
+    // Whether the word the instruction at `index` puts in `register` is an address, or an offset
+    // from the PC or the global offset table to one. Position-independent code holds no address
+    // itself, as the loader would have to relocate it.
+    let is_address = |value: u32, index: usize, register: usize| {
+        let from = |base: u64| (base as u32).wrapping_add(value);
+        match (reached(index, register), image.got) {
+            (Some(Reach::Pc(pc)), _) if lands(from(pc)) => true,
+            (Some(Reach::Index), Some(got)) if is_slot(from(got).into()) => true,
+            (Some(Reach::Sum), Some(got)) if image.position_independent => lands(from(got)),
+            _ => !image.position_independent && lands(value),
+        }
     };
 
     // The halves of the pairs that form an address: each `MOVT` with the nearest move of a
@@ -1055,6 +1060,14 @@ mod tests {
             let hashes = |at, data| arm_hashes(machine, build(at, data, pc), at, data, None);
             assert_eq!(hashes(0x1_0000, 0x9_0000), hashes(0x1_4000, 0xA_1000));
         }
+        // An STRD that names r3 as part of its offset does not end the search for the ADD.
+        let past_strd = |at: u64, data: u64| {
+            let word = (data + 0x10).wrapping_sub(at + 10) as u32;
+            // ldr r3, [pc, #8]; strd r0, r1, [sp, #12]; add r3, pc; bx lr; nop; and the word.
+            let halfwords = [0x4B02, 0xE9CD, 0x0103, 0x447B, 0x4770, 0xBF00, word as u16, (word >> 16) as u16];
+            arm_hashes(Machine::Thumb, halfwords.into_iter().flat_map(u16::to_le_bytes).collect(), at, data, None)
+        };
+        assert_eq!(past_strd(0x1_0000, 0x9_0000), past_strd(0x1_4000, 0xA_1000));
         // Without the PC added the word is a number.
         let unadded: [&dyn Fn(u64, u64, bool) -> Vec<u8>; 2] = [&a32, &down];
         for build in unadded {
@@ -1065,19 +1078,24 @@ mod tests {
 
     #[test]
     fn arm_hashes_in_position_independent_code_mask_offsets_from_the_got_only() {
-        // ldr r2, [pc, #4]; ldr r2, [r3, r2]; bx lr; and a word: a slot of the table at
-        // 0x3_0000 that r3 holds, or a number.
-        let hashes = |word: u32| {
-            let code: Vec<u8> = [0xE59F_2004, 0xE793_2002, 0xE12F_FF1E, word].into_iter().flat_map(u32::to_le_bytes).collect();
+        // ldr r2, [pc, #4]; an instruction that uses it; bx lr; and a word: the offset of a slot
+        // of the table at 0x3_0000 that r3 holds, or a number.
+        const LOAD: u32 = 0xE793_2002; // ldr r2, [r3, r2]
+        const COMPARE: u32 = 0xE153_0002; // cmp r3, r2
+        let hashes = |insn: u32, word: u32| {
+            let code: Vec<u8> = [0xE59F_2004, insn, 0xE12F_FF1E, word].into_iter().flat_map(u32::to_le_bytes).collect();
             let section = |name: &str, addr, data: Vec<u8>, executable| Section { name: name.into(), addr, data, file_offset: None, executable, writable: false };
             let mut image = Image::bare(String::new(), Format::Elf, Machine::Arm, 0x1_0000, vec![section(".text", 0x1_0000, code, true), section(".got", 0x3_0000, vec![0; 0x100], false)]);
             (image.got, image.position_independent) = (Some(0x3_0000), true);
+            image.import_slots.extend([(0x3_0010, "read".to_string()), (0x3_0020, "write".to_string())]);
             hashes(&image, &FxHashMap::default(), &[(0x1_0000, 0x1_0010)]).unwrap().0
         };
-        assert_eq!(hashes(0x10), hashes(0x20));
-        assert_ne!(hashes(0x1234), hashes(0x1238));
+        assert_eq!(hashes(LOAD, 0x10), hashes(LOAD, 0x20));
+        assert_ne!(hashes(LOAD, 0x1234), hashes(LOAD, 0x1238));
+        // The same words are numbers where the code compares them.
+        assert_ne!(hashes(COMPARE, 0x10), hashes(COMPARE, 0x20));
         // Numbers that would be addresses in code linked to one address.
-        assert_ne!(hashes(0x1_0004), hashes(0x1_0008));
+        assert_ne!(hashes(LOAD, 0x1_0004), hashes(LOAD, 0x1_0008));
     }
 
     /// The numbers of `code` alone in an image, at an address where they are none of its own.
