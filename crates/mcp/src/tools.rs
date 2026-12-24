@@ -756,17 +756,26 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
     }
 }
 
+/// How many of the instructions that load a literal pool word its description names.
+const POOL_LOADS_SHOWN: usize = 3;
+
 /// What the word of a literal pool at `addr` holds, and the code that loads it.
 fn pool_word(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
     let program = &binary.program;
     let loads = program.pool_loads(addr);
     let &(first, (start, end)) = loads.first()?;
     let value = program.image.bytes_from(start)?.get(..(end - start) as usize)?.iter().rev().fold(0, |value, &byte| value << 8 | u64::from(byte));
-    // Where the word is no address itself but an offset, the load takes none.
-    let target = program.refs_in(first, first + 1).find(|reference| !reference.access && depth > 0);
-    let target = target.map_or_else(String::new, |reference| format!(" ({})", describe_to(binary, reference.to, depth - 1)));
-    let sites: Vec<String> = loads.iter().map(|&(load, _)| format!("{load:#x} in {}", program.site_label(load))).collect();
-    Some(format!("a literal pool word, not code, holding {value:#x}{target}, loaded at {}", sites.join(", ")))
+    // Position-independent code adds the PC or a base to such a word, so the load takes no address.
+    let meaning = match program.refs_in(first, first + 1).find(|reference| !reference.access) {
+        Some(reference) if depth > 0 => format!(" ({})", describe_to(binary, reference.to, depth - 1)),
+        None if !program.image.relative_targets.is_empty() => " (an offset or a number, not an address)".into(),
+        _ => String::new(),
+    };
+    let mut sites: Vec<String> = loads.iter().take(POOL_LOADS_SHOWN).map(|&(load, _)| format!("{load:#x} in {}", program.site_label(load))).collect();
+    if let Some(more) = loads.len().checked_sub(POOL_LOADS_SHOWN).filter(|&more| more > 0) {
+        sites.push(format!("and {more} more that `xrefs` lists"));
+    }
+    Some(format!("a literal pool word, not code, holding {value:#x}{meaning}, loaded at {}", sites.join(", ")))
 }
 
 /// What a pointer-sized slot of data holds.
@@ -1312,7 +1321,7 @@ options! {
         functions: Vec<String> = json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Hex addresses (anywhere inside a function) or function names. From a shell, several separated by spaces or commas." }),
         #[serde(default)]
         addresses: bool = json!({ "type": "boolean", "description": "Print before each line of C the address of the instruction it came from, to match a line with what `xrefs`, `disassemble` and `comment` say about an address." }),
-        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given. For a word of a literal pool, the lines are those that load it"),
+        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given. For a word of a 32-bit ARM literal pool, the lines are those that load it"),
         timeout: Option<f64> = json!({ "type": "number", "description": "Seconds each function may take (default 30)." }),
     }
 }

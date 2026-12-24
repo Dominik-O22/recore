@@ -250,6 +250,17 @@ fn a_literal_pool_word_leads_to_the_code_that_loads_it() {
 }
 
 #[test]
+fn a_literal_pool_word_of_position_independent_code_is_no_address() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/pool-arm.so");
+    let mut client = Client::start();
+    let offset = client.tool("addr", json!({ "path": path, "addr": "0x101c4" })).unwrap();
+    assert!(offset.contains("holding 0x20080 (an offset or a number, not an address), loaded at 0x10198 in 0x10198(greet)"), "{offset}");
+    // Of the four loads of the next word, the description names three.
+    let number = client.tool("xrefs", json!({ "path": path, "addr": "0x101c8" })).unwrap();
+    assert!(number.contains("0x101a8 in 0x10198(greet), and 1 more that `xrefs` lists\n4 references\n"), "{number}");
+}
+
+#[test]
 fn a_format_says_what_a_call_passes() {
     // `report` of the fixture loads a value and looks at it before passing it on with a format,
     // which the decompiler by itself takes for a value the call does not pass.
