@@ -565,6 +565,8 @@ class SectionArchitecture : public SleighArchitecture {
     return returns_no_value && returns_no_value(data, active);
   }
 
+  // What the session makes of the registers at a function's returns first: see `drop_cleared`.
+  std::function<void(Funcdata &, ParamActive &)> judged_returns;
   void judgedReturns(Funcdata &data, ParamActive &active) override;
   void foundReturn(Funcdata &data, ParamActive &active) override;
 };
@@ -1605,6 +1607,7 @@ extern "C" {
 
 static void recover_structs(RdSession *session, Funcdata &fd);
 static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamActive &active);
+static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active);
 
 // `spec_dir` holds the .ldefs/.pspec/.cspec/.sla files. The first session fixes it for the
 // whole process, because the engine caches its language list in static storage.
@@ -1629,6 +1632,7 @@ RdSession *rd_session_new(const char *spec_dir, const char *language, const RdSe
     session->arch->init(session->store);
     session->arch->start_types = [session](Funcdata &fd) { recover_structs(session, fd); };
     session->arch->returns_no_value = [session](Funcdata &fd, ParamActive &active) { return returns_what_callers_read(session, fd, active); };
+    session->arch->judged_returns = [session](Funcdata &fd, ParamActive &active) { drop_cleared(session, fd, active); };
     // Use the contents of read-only memory as constants, as Ghidra does by default. This is
     // what turns a call through a pointer table into a call to a known function.
     session->arch->readonlypropagate = true;
@@ -2488,10 +2492,94 @@ static bool may_be_entry_value(const Funcdata &fd, const Varnode *vn, const Addr
   }
 }
 
+// How many of the low bytes of `vn` its code can set to anything but zero. 0 for a zero, and for a
+// value met before. 0 too, if `upper`, for what a call left in the register: a function that passes
+// on a call's result says nothing of the registers above it.
+static int4 bytes_set(const Varnode *vn, bool upper, set<const Varnode *> &seen) {
+  if (!seen.insert(vn).second) return 0;
+  if (vn->isConstant()) return vn->getOffset() == 0 ? 0 : vn->getOffset() >> 32 == 0 ? 4 : 8;
+  if (!vn->isWritten()) return vn->getSize();
+  const PcodeOp *op = vn->getDef();
+  if (upper && op->isIndirectCreation()) return 0;
+  switch (op->code()) {
+    case CPUI_COPY:
+    case CPUI_INT_ZEXT:
+      return bytes_set(op->getIn(0), upper, seen);
+    case CPUI_INT_XOR:  // `xor edx, edx`, which nothing has simplified yet
+      return functionalEquality(const_cast<Varnode *>(op->getIn(0)), const_cast<Varnode *>(op->getIn(1))) ? 0 : vn->getSize();
+    case CPUI_SUBPIECE: {
+      if (op->getIn(1)->getOffset() != 0) return vn->getSize();
+      const Varnode *whole = op->getIn(0);
+      while (whole->isWritten() && whole->getDef()->code() == CPUI_PIECE && whole->getDef()->getIn(1)->getSize() >= vn->getSize()) whole = whole->getDef()->getIn(1);
+      return min(vn->getSize(), bytes_set(whole, upper, seen));
+    }
+    case CPUI_PIECE: {
+      int4 high = bytes_set(op->getIn(0), upper, seen);
+      return high == 0 ? bytes_set(op->getIn(1), upper, seen) : op->getIn(1)->getSize() + high;
+    }
+    case CPUI_MULTIEQUAL: {
+      int4 most = 0;
+      for (int4 i = 0; i < op->numInput(); ++i) most = max(most, bytes_set(op->getIn(i), upper, seen));
+      return most;
+    }
+    default:
+      return vn->getSize();
+  }
+}
+
+// How many of the low bytes of what the returns of `fd` pass for `trial` its code can set, as
+// `bytes_set` finds them.
+static int4 bytes_returned(const Funcdata &fd, const ParamTrial &trial, bool upper) {
+  int4 most = 0;
+  set<const Varnode *> seen;
+  for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op)
+    if (!(*op)->isDead() && (*op)->getHaltType() == 0 && trial.getSlot() < (*op)->numInput()) most = max(most, bytes_set((*op)->getIn(trial.getSlot()), upper, seen));
+  return most;
+}
+
+// The register the default convention returns the second of two words in, on a 64-bit target that
+// returns them in registers.
+static bool upper_result_register(Architecture *arch, VarnodeData &upper) {
+  if (arch->types->getSizeOfPointer() != 8) return false;
+  PrototypePieces pieces;
+  pieces.model = arch->defaultfp;
+  pieces.outtype = arch->types->getTypeArray(2, arch->types->getBase(8, TYPE_INT));
+  pieces.firstVarArgSlot = -1;
+  vector<ParameterPieces> storage;
+  arch->defaultfp->assignParameterStorage(pieces, storage, true);
+  if (storage.empty() || storage[0].addr.isInvalid() || storage[0].addr.getSpace()->getType() != IPTR_JOIN) return false;
+  const JoinRecord *join = arch->findJoin(storage[0].addr.getOffset());
+  if (join->numPieces() != 2) return false;
+  upper = join->getPiece(0);
+  return true;
+}
+
+// Code built with -fzero-call-used-regs, as Debian's OpenSSH is, clears each register it used that
+// holds no result before it returns. So a zero in the upper result register at every return, or what a
+// call left there, is no half of a result, unless a caller reads it. A zero in the lower one too is no result either:
+// `returnsNoValue` finds the function that returns zero from its callers.
+static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) {
+  VarnodeData lower, upper;
+  bool whole;
+  if (!upper_result_register(session->arch, upper) || !result_register(session->arch, TYPE_INT, lower, whole)) return;
+  ParamTrial *low = nullptr, *high = nullptr;
+  for (int4 i = 0; i < active.getNumTrials(); ++i) {
+    ParamTrial &trial(active.getTrial(i));
+    if (!trial.isActive()) continue;
+    if (trial.getAddress() == Address(lower.space, lower.offset)) low = &trial;
+    if (trial.getAddress() == Address(upper.space, upper.offset)) high = &trial;
+  }
+  if (high == nullptr || bytes_returned(fd, *high, true) != 0) return;
+  if (bytes_callers_read(session, session->offset(fd.getAddress()), upper, 1) != 0) return;
+  high->markInactive();
+  if (low != nullptr && bytes_returned(fd, *low, false) == 0) low->markInactive();
+}
+
 // A register that passes no argument holds nothing the function's caller put there for it, so a
 // function that comes back with it as it was on one path returns nothing in it on the others.
 // x86-64 code pushes `rax` to align the stack and pops it before it returns a double in `xmm0`.
 void SectionArchitecture::judgedReturns(Funcdata &fd, ParamActive &active) {
+  if (judged_returns) judged_returns(fd, active);
   for (int4 i = 0; i < active.getNumTrials(); ++i) {
     ParamTrial &trial(active.getTrial(i));
     if (!trial.isActive() || trial.getAddress().isBigEndian() || defaultfp->possibleInputParam(trial.getAddress(), trial.getSize())) continue;
@@ -2523,33 +2611,6 @@ static void narrow_result(Funcdata &fd, ParamTrial &trial, const Address &low, i
   trial.setAddress(low, bytes);
 }
 
-// How many of the low bytes of `vn` its code can set to anything but zero. 0 for a zero, and for a
-// value met before.
-static int4 bytes_set(const Varnode *vn, set<const Varnode *> &seen) {
-  if (!seen.insert(vn).second) return 0;
-  if (vn->isConstant()) return vn->getOffset() == 0 ? 0 : vn->getOffset() >> 32 == 0 ? 4 : 8;
-  if (!vn->isWritten()) return vn->getSize();
-  const PcodeOp *op = vn->getDef();
-  switch (op->code()) {
-    case CPUI_COPY:
-    case CPUI_INT_ZEXT:
-      return bytes_set(op->getIn(0), seen);
-    case CPUI_SUBPIECE:
-      return op->getIn(1)->getOffset() == 0 ? min(vn->getSize(), bytes_set(op->getIn(0), seen)) : vn->getSize();
-    case CPUI_PIECE: {
-      int4 high = bytes_set(op->getIn(0), seen);
-      return high == 0 ? bytes_set(op->getIn(1), seen) : op->getIn(1)->getSize() + high;
-    }
-    case CPUI_MULTIEQUAL: {
-      int4 most = 0;
-      for (int4 i = 0; i < op->numInput(); ++i) most = max(most, bytes_set(op->getIn(i), seen));
-      return most;
-    }
-    default:
-      return vn->getSize();
-  }
-}
-
 // A value returned in a float register is a float, also where nothing in the function calculates
 // with it, as where it is loaded or a constant. A double or a float in a wider register leaves zeros
 // above it, as every write to `d0` or `s0` does on arm64, and the function returns what is below them.
@@ -2561,11 +2622,7 @@ void SectionArchitecture::foundReturn(Funcdata &fd, ParamActive &active) {
     ParamTrial &trial(active.getTrial(i));
     if (!trial.isUsed()) continue;
     if (trial.getEntry() == nullptr || trial.getEntry()->getType() != TYPECLASS_FLOAT || trial.getAddress().isBigEndian()) return;
-    int4 most = 0;
-    set<const Varnode *> seen;
-    for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op)
-      if (!(*op)->isDead() && (*op)->getHaltType() == 0 && trial.getSlot() < (*op)->numInput()) most = max(most, bytes_set((*op)->getIn(trial.getSlot()), seen));
-    pieces.push_back({&trial, most});
+    pieces.push_back({&trial, bytes_returned(fd, trial, !pieces.empty())});
     size += trial.getSize();
   }
   if (pieces.empty()) return;

@@ -249,3 +249,29 @@ fn a_double_the_function_also_stores_is_returned_where_a_caller_reads_it() {
     assert!(one_decompilation_returns(&calling(&[0xf2, 0x0f, 0x58, 0xc0, 0xc3], &stores), &[0x1000]));
     assert!(!one_decompilation_returns(&calling(&[0x0f, 0x57, 0xc0, 0xc3], &stores), &[0x1000]));
 }
+
+/// Code built with `-fzero-call-used-regs` clears `x1`, and `x0` where it returns nothing.
+#[test]
+fn a_register_cleared_before_the_return_is_no_half_of_a_result() {
+    // str w1, [x0]; mov x0, #0; mov x1, #0; ret
+    let function = alone(Target::Aarch64, &arm64(&[0xb900_0001, 0xd280_0000, 0xd280_0001, 0xd65f_03c0]));
+    assert!(!function.returns_value, "{}", function.c_text);
+    // ldr x0, [x0]; mov x1, #0; ret
+    let function = alone(Target::Aarch64, &arm64(&[0xf940_0000, 0xd280_0001, 0xd65f_03c0]));
+    assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+    // Clears x1 on one path, and passes on the result of the function at 0x1020 on the other:
+    // stp x29, x30, [sp, #-16]!; cbz w0, 0x1010; bl 0x1020; b 0x1018; ldr x0, [x1]; mov x1, #0;
+    // ldp x29, x30, [sp], #16; ret; and ldr x0, [x0]; ret
+    let code = [0xa9bf_7bfd, 0x3400_0060, 0x9400_0006, 0x1400_0003, 0xf940_0020, 0xd280_0001, 0xa8c1_7bfd, 0xd65f_03c0, 0xf940_0000, 0xd65f_03c0];
+    let function = alone(Target::Aarch64, &arm64(&code));
+    assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+}
+
+/// `mov [rdi], esi; xor eax, eax; xor edx, edx; ret` returns zero to a caller that goes on with
+/// `add ebx, eax`, and nothing to one that goes on with `xor eax, eax`.
+#[test]
+fn a_function_that_clears_both_result_registers_returns_zero_where_a_caller_reads_it() {
+    let clears = [0x89, 0x37, 0x31, 0xc0, 0x31, 0xd2, 0xc3];
+    assert!(one_decompilation_returns(&calling(&[0x01, 0xc3, 0xc3], &clears), &[0x1000]));
+    assert!(!one_decompilation_returns(&calling(&[0x31, 0xc0, 0xc3], &clears), &[0x1000]));
+}
