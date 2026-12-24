@@ -294,6 +294,7 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
         kernel_image: false,
         instruction_sets: Vec::new(),
         marked_data: Vec::new(),
+        jump_labels: Vec::new(),
         replacement_code: Vec::new(),
         bug_traps: Vec::new(),
         il2cpp: None,

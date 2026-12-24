@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use rayon::prelude::*;
 
-use crate::arch::{Arch, Flow, TextPointer};
+use crate::arch::{Arch, Flow, TextPointer, flow_at};
 use crate::discover::{discover, is_function_section, symbol_holding};
 use crate::image::{Format, Image, Machine};
 use crate::noreturn::is_noreturn_import;
@@ -83,7 +83,7 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
             if !A::is_padding(&insn) {
                 body_end = decoded.next_addr();
             }
-            match A::flow(&insn, &state, image) {
+            match flow_at::<A>(decoded.addr, &insn, &state, image) {
                 Some(flow) => {
                     let flow = match flow {
                         Flow::CallIndirect(None) => Flow::CallIndirect(register_calls.get(&decoded.addr).copied()),
@@ -385,7 +385,7 @@ fn code_end<A: Arch>(image: &Image, start: u64, bound: u64, tables: &FxHashMap<u
         let bytes = &bytes[..bytes.len().min((to - from) as usize)];
         for decoded in A::decode(image, bytes, from) {
             let Some(insn) = decoded.insn else { return decoded.addr };
-            match A::flow(&insn, &state, image) {
+            match flow_at::<A>(decoded.addr, &insn, &state, image) {
                 Some(Flow::Branch(target)) if target > decoded.addr && target < bound => {
                     furthest_target = furthest_target.max(target);
                 }

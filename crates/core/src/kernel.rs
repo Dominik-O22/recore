@@ -15,7 +15,7 @@
 //! A module's `$d` mapping symbols mark each as data. Where nothing marks them, as in a stripped
 //! `vmlinux` or a raw `Image`, [`kcfi_hashes`] finds them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rustc_hash::FxHashSet;
 
@@ -25,6 +25,9 @@ use crate::image::{Image, Machine, Section};
 
 /// `struct jump_entry` with absolute pointers: the label's instruction, where it jumps, its key.
 const JUMP_ENTRY: u64 = 24;
+
+/// `struct jump_entry` with relative pointers, 32 bits each for the first two.
+const RELATIVE_JUMP_ENTRY: usize = 16;
 
 /// arm64's `struct alt_instr`: the offsets of the original and of the replacement from their
 /// fields, the CPU feature, then the length of each in bytes.
@@ -36,16 +39,17 @@ const ALT_INSTR: usize = 12;
 const BUG_ENTRIES: [usize; 2] = [12, 8];
 
 /// Reads the tables an ELF or raw `image` has into what the analysis reads: drops the pointers
-/// `__jump_table` relocates from `relative_targets`, and sets `replacement_code` and
-/// `bug_traps`. A table whose layout the reader cannot establish is left unread. It says
+/// `__jump_table` relocates from `relative_targets`, and sets `jump_labels`, `replacement_code`
+/// and `bug_traps`. A table whose layout the reader cannot establish is left unread. It says
 /// whether an arm64 image is a kernel's, `kernel_image`, and where no mapping symbol marks data
 /// among such a kernel's code, the kCFI hashes become `marked_data`.
 pub(crate) fn read(image: &mut Image) {
     if !matches!(image.machine, Machine::Aarch64 | Machine::X86_64) {
         return;
     }
-    if let Some(labels) = jump_labels(image) {
-        image.relative_targets.retain(|(slot, _)| !labels.contains(slot));
+    if let Some((labels, slots)) = jump_labels(image) {
+        image.jump_labels = labels;
+        image.relative_targets.retain(|(slot, _)| !slots.contains(slot));
     }
     if image.machine == Machine::Aarch64 {
         image.replacement_code = replacements(image);
@@ -61,14 +65,33 @@ fn section<'a>(image: &'a Image, name: &str) -> Option<&'a Section> {
     image.sections.iter().find(|s| s.name == name)
 }
 
-/// The slots of `__jump_table` that hold a jump label's instruction or where it jumps. The
-/// layout holds when the table is whole entries and both of those are pointers into code in each.
-fn jump_labels(image: &Image) -> Option<HashSet<u64>> {
-    // Whole entries first: an entry's two slots then lie inside the table, whatever its address.
-    let table = section(image, "__jump_table").filter(|s| (s.data.len() as u64).is_multiple_of(JUMP_ENTRY)).map(|s| s.addr..s.end())?;
-    let into_code: HashSet<u64> = image.relative_targets.iter().filter(|&&(slot, target)| table.contains(&slot) && image.is_code(target)).map(|&(slot, _)| slot).collect();
-    let labels: HashSet<u64> = table.clone().step_by(JUMP_ENTRY as usize).flat_map(|entry| [entry, entry + 8]).collect();
-    labels.is_subset(&into_code).then_some(labels)
+/// Each jump label's instruction and where it jumps.
+type JumpLabels = Vec<(u64, u64)>;
+
+/// Each jump label `__jump_table` lists, as its instruction and where that jumps, sorted, and the
+/// slots of the table that hold either as an absolute pointer. A layout holds when the table is
+/// whole entries and both of those are in code in each.
+fn jump_labels(image: &Image) -> Option<(JumpLabels, HashSet<u64>)> {
+    let table = section(image, "__jump_table").filter(|s| !s.data.is_empty())?;
+    let sorted = |mut labels: JumpLabels| {
+        labels.sort_unstable();
+        labels
+    };
+    let into_code = |&(label, target): &(u64, u64)| image.is_code(label) && image.is_code(target);
+    let absolute = || {
+        // Whole entries first: an entry's two slots then lie inside the table, whatever its address.
+        let entries = (table.data.len() as u64).is_multiple_of(JUMP_ENTRY).then(|| (table.addr..table.end()).step_by(JUMP_ENTRY as usize))?;
+        let pointers: HashMap<u64, u64> = image.relative_targets.iter().copied().filter(|&(slot, _)| table.contains(slot)).collect();
+        let labels: JumpLabels = entries.clone().map(|entry| Some((*pointers.get(&entry)?, *pointers.get(&(entry + 8))?)).filter(into_code)).collect::<Option<_>>()?;
+        Some((sorted(labels), entries.flat_map(|entry| [entry, entry + 8]).collect()))
+    };
+    let relative = || {
+        let (entries, []) = table.data.as_chunks::<RELATIVE_JUMP_ENTRY>() else { return None };
+        let labels = (table.addr..).step_by(RELATIVE_JUMP_ENTRY).zip(entries);
+        let labels: JumpLabels = labels.map(|(at, entry)| Some((pointer(at, &entry[..4]), pointer(at + 4, &entry[4..8]))).filter(into_code)).collect::<Option<_>>()?;
+        Some((sorted(labels), HashSet::new()))
+    };
+    absolute().or_else(relative)
 }
 
 /// Where the offset the tables store at `place`, 32 bits from that place, points.
@@ -292,6 +315,31 @@ mod tests {
         let mut image = Image::bare("module".into(), Format::Elf, Machine::Aarch64, 0, vec![section]);
         read(&mut image);
         assert!(image.relative_targets.is_empty());
+    }
+
+    /// One function with a label's `nop` after a call that returns, and code only the label reaches,
+    /// and one that opens with a label that jumps to a trap.
+    #[test]
+    fn code_goes_on_past_a_jump_label_and_where_it_jumps() {
+        let [calls, jumps, returns] = [12, 36, 52].map(|offset| TEXT + offset);
+        let b = |from: u64, to: u64| 0x1400_0000 | bl(from, to) & 0x03ff_ffff;
+        let code = [
+            &[bl(TEXT, calls), bl(TEXT + 4, jumps), RET][..],
+            &[bl(calls, returns), NOP, MOV_X0_1, RET, MOV_X0_0, RET],
+            &[b(jumps, jumps + 12), MOV_X0_1, RET, BRK_0X800],
+            &[MOV_X0_1, RET],
+        ]
+        .concat();
+        let labels = [(calls + 4, calls + 16), (jumps, jumps + 12)];
+        // The entries of 5.10 and later: two offsets from their own fields, and the key.
+        let entry = |(at, (label, target)): (u64, (u64, u64))| [(label.wrapping_sub(at) as i32).to_le_bytes(), (target.wrapping_sub(at + 4) as i32).to_le_bytes(), [0; 4], [0; 4]].concat();
+        let table = (TABLE..).step_by(RELATIVE_JUMP_ENTRY).zip(labels).flat_map(entry).collect();
+        let image = module(&code, "__jump_table", table, Vec::new());
+        let analysis = crate::analyze(&image);
+        let functions: Vec<(u64, bool)> = analysis.functions.iter().map(|f| (f.addr, f.noreturn)).collect();
+        assert_eq!(functions, [TEXT, calls, jumps, returns].map(|addr| (addr, false)));
+        // Without the table the same words end the code before them.
+        assert_eq!(starts(&module(&code, "__jump_table", Vec::new(), Vec::new())), [TEXT, calls, calls + 8, jumps, jumps + 12, returns]);
     }
 
     /// The replacement for the first function's two words sits after it, and the function after

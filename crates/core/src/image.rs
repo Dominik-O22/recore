@@ -206,6 +206,9 @@ pub struct Image {
     /// mapping symbols, sorted: kCFI's type hash before each function, literal pools, tables.
     /// Without such marks, the kCFI hashes [`crate::kernel`] finds in the code.
     pub marked_data: Vec<(u64, u64)>,
+    /// Each jump label of a Linux kernel or module, sorted: an instruction the kernel turns from a
+    /// `nop` into a jump or back while it runs, and where it then jumps (see [`crate::kernel`]).
+    pub jump_labels: Vec<(u64, u64)>,
     /// `[start, end)` of the code a Linux kernel's alternatives keep among its code to write over
     /// other code, which never runs where it lies, sorted (see [`crate::kernel`]).
     pub replacement_code: Vec<(u64, u64)>,
@@ -247,6 +250,7 @@ impl Image {
             kernel_image: false,
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
+            jump_labels: Vec::new(),
             replacement_code: Vec::new(),
             bug_traps: Vec::new(),
             il2cpp: None,
@@ -379,6 +383,7 @@ impl Image {
             compiler: None,
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
+            jump_labels: Vec::new(),
             replacement_code: Vec::new(),
             bug_traps: Vec::new(),
             il2cpp: None,
@@ -404,6 +409,11 @@ impl Image {
     pub fn is_zero_filled(&self, addr: u64) -> bool {
         let index = self.zero_filled.partition_point(|&(start, _)| start <= addr);
         index > 0 && addr < self.zero_filled[index - 1].1
+    }
+
+    /// Where the jump label at `addr`, if there is one, jumps when it does.
+    pub fn jump_label(&self, addr: u64) -> Option<u64> {
+        self.jump_labels.binary_search_by_key(&addr, |&(label, _)| label).ok().map(|index| self.jump_labels[index].1)
     }
 
     /// Whether the trap at `addr` is one a `BUG()` or `WARN()` wrote.
