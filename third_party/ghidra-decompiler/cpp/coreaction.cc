@@ -3689,6 +3689,8 @@ int4 ActionLateDoNothing::apply(Funcdata &data)
     }
   }
   for(int4 i=0;i<removeList.size();++i) {
+    // recore: the removals before this one may have left only it between a branch and its other target
+    if (removingCreatesRedundancy(removeList[i])) continue;
     data.removeDoNothingBlock(removeList[i]);
     count += 1;
   }

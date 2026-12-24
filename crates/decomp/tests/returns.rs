@@ -6,8 +6,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use recore::program::Program;
+use recore::report::CallTarget;
 use recore_decomp::isolate::{Options, Status, Worker, returning_callers};
-use recore_decomp::{Decompiled, Kind, Section, Session, Shape, Target, vendored_spec_dir};
+use recore_decomp::{Decompiled, Facts, Kind, Section, Session, Shape, Target, vendored_spec_dir};
 
 /// Whether the worker takes the function at 0x1010 of `code`, raw x86-64 code at 0x1000, for one
 /// that returns a value. Execution starts at 0x1000.
@@ -277,4 +278,34 @@ fn a_function_that_clears_both_result_registers_returns_zero_where_a_caller_read
     let clears = [0x89, 0x37, 0x31, 0xc0, 0x31, 0xd2, 0xc3];
     assert!(one_decompilation_returns(&calling(&[0x01, 0xc3, 0xc3], &clears), &[0x1000]));
     assert!(!one_decompilation_returns(&calling(&[0x31, 0xc0, 0xc3], &clears), &[0x1000]));
+}
+
+/// A write to `eax` clears the upper half of `rax`, so `mov eax, 1; ret` returns four bytes, and
+/// `mov rax, rdi; ret` eight. So does `mov eax, 0x1000; ret`, where that is an address of the
+/// program.
+#[test]
+fn a_function_that_sets_the_lower_half_of_the_result_register_returns_that() {
+    let function = alone(Target::X86_64Gcc, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    assert_eq!(function.return_shape.size, 4, "{}", function.c_text);
+    let copy: &[u8] = &[0x48, 0x89, 0xf8, 0xc3];
+    let address: &[u8] = &[0xb8, 0x00, 0x10, 0x00, 0x00, 0xc3];
+    for code in [copy, address] {
+        let function = alone(Target::X86_64Gcc, code);
+        assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+    }
+}
+
+/// The function at 0x1000 jumps to `mov ecx, [rdi]; mov eax, ecx; ret` at 0x1010. The value comes
+/// back in `eax`, whatever register it was copied from.
+#[test]
+fn a_function_that_jumps_to_one_that_copies_its_result_returns_the_call() {
+    let mut code = vec![0xeb, 0x0e];
+    code.resize(0x10, 0xcc);
+    code.extend([0x8b, 0x0f, 0x89, 0xc8, 0xc3]);
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::X86_64Gcc, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
+    session.add_functions(&Facts { functions: vec![(0x1000, false), (0x1010, false)], tail_calls: vec![(0x1000, 0x1000)], ..Facts::default() }).unwrap();
+    session.decompile(0x1010).unwrap();
+    assert!(session.returns_like(0x1000, CallTarget::Function(0x1010)));
+    let function = session.decompile(0x1000).unwrap();
+    assert!(function.c_text.contains("= func_0x00001010("), "{}", function.c_text);
 }

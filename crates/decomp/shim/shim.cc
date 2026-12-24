@@ -228,6 +228,8 @@ class SectionImage : public LoadImage {
          [](const Section &a, const Section &b) { return a.addr < b.addr; });
   }
 
+  bool mapped(uintb addr) const { return find(addr) != nullptr; }
+
   // Where the bytes at `addr` are kept, and in `room` how many lie there in a row.
   uintb kept(uintb addr, uintb &room) const {
     room = ~(uintb)0;
@@ -568,6 +570,10 @@ class SectionArchitecture : public SleighArchitecture {
   // What the session makes of the registers at a function's returns first: see `drop_cleared`.
   std::function<void(Funcdata &, ParamActive &)> judged_returns;
   void judgedReturns(Funcdata &data, ParamActive &active) override;
+  // The register the function being decompiled returns its value in, where it is one the engine
+  // found. The prototype has the register the value was last copied from instead, as `ecx` for
+  // `mov eax, ecx; ret`.
+  Address result_at;
   void foundReturn(Funcdata &data, ParamActive &active) override;
 };
 
@@ -2501,48 +2507,58 @@ static bool may_be_as_entered(const Funcdata &fd, const ParamTrial &trial) {
   });
 }
 
-// How many of the low bytes of `vn` its code can set to anything but zero. 0 for a zero, and for a
-// value met before. 0 too, if `upper`, for what a call left in the register: a function that passes
-// on a call's result says nothing of the registers above it.
-static int4 bytes_set(const Varnode *vn, bool upper, set<const Varnode *> &seen) {
-  if (!seen.insert(vn).second) return 0;
-  if (vn->isConstant()) return vn->getOffset() == 0 ? 0 : vn->getOffset() >> 32 == 0 ? 4 : 8;
-  if (!vn->isWritten()) return vn->getSize();
-  const PcodeOp *op = vn->getDef();
-  if (upper && op->isIndirectCreation()) return 0;
-  switch (op->code()) {
-    case CPUI_COPY:
-    case CPUI_INT_ZEXT:
-      return bytes_set(op->getIn(0), upper, seen);
-    case CPUI_INT_XOR:  // `xor edx, edx`, which nothing has simplified yet
-      return functionalEquality(const_cast<Varnode *>(op->getIn(0)), const_cast<Varnode *>(op->getIn(1))) ? 0 : vn->getSize();
-    case CPUI_SUBPIECE: {
-      if (op->getIn(1)->getOffset() != 0) return vn->getSize();
-      const Varnode *whole = op->getIn(0);
-      while (whole->isWritten() && whole->getDef()->code() == CPUI_PIECE && whole->getDef()->getIn(1)->getSize() >= vn->getSize()) whole = whole->getDef()->getIn(1);
-      return min(vn->getSize(), bytes_set(whole, upper, seen));
+// Counts how many of the low bytes of a value its code can set to anything but zero.
+struct SetBytes {
+  const SectionImage &image;
+  // Whether what a call left in the register counts as nothing: a function that passes on a call's
+  // result says nothing of the registers above it.
+  bool upper;
+  set<const Varnode *> seen;
+
+  // 0 for a value met before.
+  int4 of(const Varnode *vn) {
+    if (!seen.insert(vn).second) return 0;
+    if (vn->isConstant()) {
+      // An address of the program is a pointer, also where it fits half a register.
+      return vn->getOffset() == 0 ? 0 : vn->getOffset() >> 32 == 0 && !image.mapped(vn->getOffset()) ? 4 : 8;
     }
-    case CPUI_PIECE: {
-      int4 high = bytes_set(op->getIn(0), upper, seen);
-      return high == 0 ? bytes_set(op->getIn(1), upper, seen) : op->getIn(1)->getSize() + high;
+    if (!vn->isWritten()) return vn->getSize();
+    const PcodeOp *op = vn->getDef();
+    if (upper && op->isIndirectCreation()) return 0;
+    switch (op->code()) {
+      case CPUI_COPY:
+      case CPUI_INT_ZEXT:
+        return of(op->getIn(0));
+      case CPUI_INT_XOR:  // `xor edx, edx`, which nothing has simplified yet
+        return functionalEquality(const_cast<Varnode *>(op->getIn(0)), const_cast<Varnode *>(op->getIn(1))) ? 0 : vn->getSize();
+      case CPUI_SUBPIECE: {
+        if (op->getIn(1)->getOffset() != 0) return vn->getSize();
+        const Varnode *whole = op->getIn(0);
+        while (whole->isWritten() && whole->getDef()->code() == CPUI_PIECE && whole->getDef()->getIn(1)->getSize() >= vn->getSize()) whole = whole->getDef()->getIn(1);
+        return min(vn->getSize(), of(whole));
+      }
+      case CPUI_PIECE: {
+        int4 high = of(op->getIn(0));
+        return high == 0 ? of(op->getIn(1)) : op->getIn(1)->getSize() + high;
+      }
+      case CPUI_MULTIEQUAL: {
+        int4 most = 0;
+        for (int4 i = 0; i < op->numInput(); ++i) most = max(most, of(op->getIn(i)));
+        return most;
+      }
+      default:
+        return vn->getSize();
     }
-    case CPUI_MULTIEQUAL: {
-      int4 most = 0;
-      for (int4 i = 0; i < op->numInput(); ++i) most = max(most, bytes_set(op->getIn(i), upper, seen));
-      return most;
-    }
-    default:
-      return vn->getSize();
   }
-}
+};
 
 // How many of the low bytes of what the returns of `fd` pass for `trial` its code can set, as
-// `bytes_set` finds them.
+// `SetBytes` counts them.
 static int4 bytes_returned(const Funcdata &fd, const ParamTrial &trial, bool upper) {
   int4 most = 0;
-  set<const Varnode *> seen;
+  SetBytes bytes{*static_cast<const SectionImage *>(fd.getArch()->loader), upper, {}};
   for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op)
-    if (!(*op)->isDead() && (*op)->getHaltType() == 0 && trial.getSlot() < (*op)->numInput()) most = max(most, bytes_set((*op)->getIn(trial.getSlot()), upper, seen));
+    if (!(*op)->isDead() && (*op)->getHaltType() == 0 && trial.getSlot() < (*op)->numInput()) most = max(most, bytes.of((*op)->getIn(trial.getSlot())));
   return most;
 }
 
@@ -2641,10 +2657,26 @@ static void narrow_result(Funcdata &fd, ParamTrial &trial, const Address &low, i
   trial.setAddress(low, bytes);
 }
 
+// A write to the lower half of a 64-bit register clears the upper one. So a function that sets no
+// more than the lower half of its result returns an integer that wide, as `return 1;` of an `int` does.
+static void narrow_integer(Funcdata &fd, ParamActive &active) {
+  VarnodeData result;
+  bool whole;
+  if (fd.getArch()->types->getSizeOfPointer() != 8 || !result_register(fd.getArch(), TYPE_INT, result, whole)) return;
+  ParamTrial *used = nullptr;
+  for (int4 i = 0; i < active.getNumTrials(); ++i) {
+    if (!active.getTrial(i).isUsed()) continue;
+    if (used != nullptr) return;
+    used = &active.getTrial(i);
+  }
+  if (used == nullptr || used->getAddress() != Address(result.space, result.offset) || used->getAddress().isBigEndian() || used->getSize() != 8) return;
+  if (bytes_returned(fd, *used, false) <= 4) narrow_result(fd, *used, used->getAddress(), 4);
+}
+
 // A value returned in a float register is a float, also where nothing in the function calculates
 // with it, as where it is loaded or a constant. A double or a float in a wider register leaves zeros
 // above it, as every write to `d0` or `s0` does on arm64, and the function returns what is below them.
-void SectionArchitecture::foundReturn(Funcdata &fd, ParamActive &active) {
+static void type_float(Funcdata &fd, ParamActive &active) {
   // The pieces of the register, from its low end, each with how many bytes the code can set.
   vector<pair<ParamTrial *, int4>> pieces;
   int4 size = 0;
@@ -2673,9 +2705,21 @@ void SectionArchitecture::foundReturn(Funcdata &fd, ParamActive &active) {
   if (size != 4 && size != 8) return;
   ParameterPieces piece;
   piece.addr = first.getAddress();
-  piece.type = types->getBase(size, TYPE_FLOAT);
+  piece.type = fd.getArch()->types->getBase(size, TYPE_FLOAT);
   piece.flags = 0;
   fd.getFuncProto().setOutput(piece);
+}
+
+void SectionArchitecture::foundReturn(Funcdata &fd, ParamActive &active) {
+  narrow_integer(fd, active);
+  type_float(fd, active);
+  int4 used = 0;
+  for (int4 i = 0; i < active.getNumTrials(); ++i) {
+    if (!active.getTrial(i).isUsed()) continue;
+    result_at = active.getTrial(i).getAddress();
+    ++used;
+  }
+  if (used != 1) result_at = Address();
 }
 
 // If a caller of `fd` reads the register that a result of `kind`, an integer or a double, comes back
@@ -3588,6 +3632,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
   bool spills = false;
   bool inlined = false;
   session->result_from_callers = false;
+  session->arch->result_at = Address();
   bool ok = guarded(err, errlen, [&] {
     fd = session->function(addr);
     declared = fd->getFuncProto().isInputLocked() && session->kept.count(addr) == 0;
@@ -3761,7 +3806,8 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     // call themselves, and one that jumps here is told nothing of it.
     if (proto.getOutputType()->getMetatype() != TYPE_VOID && !session->result_from_callers) {
       ParameterPieces piece;
-      piece.addr = proto.getOutput()->getAddress();
+      const Address &at = session->arch->result_at;
+      piece.addr = at.isInvalid() ? proto.getOutput()->getAddress() : at;
       piece.type = proto.getOutputType();
       // A recovered struct covers what this function reads of it, not what another one would.
       if (mentions_recovered(session, piece.type)) piece.type = arch->types->getBase(piece.type->getSize(), TYPE_UNKNOWN);

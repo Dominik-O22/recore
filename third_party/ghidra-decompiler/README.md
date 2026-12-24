@@ -95,6 +95,12 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   the value, as an undeclared `exit(status)` whose status was computed before the branch: that
   function now returns the status. Marked with a `recore:` comment.
 
+- `cpp/coreaction.cc`, `ActionLateDoNothing::apply`: asks again before it removes each empty
+  block whether the removal leaves a branch with both sides going to the same place. Upstream asks
+  of every block first, so two blocks that each lie on one side of a branch were both removed, and
+  the function failed with "Could not finish collapsing block structure". Marked with a `recore:`
+  comment.
+
 - `cpp/coreaction.cc`, `ActionDeadCode::markConsumedParameters`: of a call to a variadic
   function, only the fixed parameters are taken as consumed whole. An argument past them is
   consumed as an argument of a call without a prototype is, up to its highest bit that can be
