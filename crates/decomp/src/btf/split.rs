@@ -131,7 +131,11 @@ fn first_type(blob: &Blob) -> Option<u32> {
 /// does. `None` for one that is no member.
 pub(super) fn base_types(blob: &Blob) -> BTreeMap<u32, Option<u64>> {
     let mut found: BTreeMap<u32, Option<u64>> = BTreeMap::new();
-    let mut refer = |id: u32| drop(blob.is_base(id).then(|| found.entry(id).or_default()));
+    let mut refer = |id: u32| {
+        if blob.is_base(id) {
+            found.entry(id).or_default();
+        }
+    };
     for entry in &blob.entries {
         match entry.kind {
             PTR | TYPEDEF | VOLATILE | CONST | RESTRICT | TYPE_TAG | FUNC | VAR => refer(entry.size_or_type),
