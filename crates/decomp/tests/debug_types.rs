@@ -46,6 +46,9 @@ fn a_member_of_an_unnamed_struct_is_named_without_it() {
     let (c_text, _) = decompiled("unnamed.elf", "sets", "flags");
     assert!(c_text.contains("  flags->state = 9;\n"), "{c_text}");
     assert!(c_text.contains("->kind;\n") && !c_text.contains(").kind"), "{c_text}");
+    // One of a struct in a union, whose pointer is read as one to the struct.
+    let (c_text, _) = decompiled("unnamed.elf", "marks", "packet");
+    assert!(c_text.contains("  packet->sent = 1;\n") && c_text.contains("packet->type"), "{c_text}");
 }
 
 /// Malformed debug information can hold an unnamed union in itself, or the same one twice at each
@@ -81,6 +84,7 @@ fn unnamed_members_without_end_are_followed_so_far() {
         assert!(session.decompile(sums.addr).unwrap().c_text.contains("held->id"));
         let layout = session.type_layout(&name).unwrap();
         assert!(layout.starts_with(&format!("struct {name}, 24 bytes")) && layout.lines().count() < 3000, "{}", &layout[..200]);
+        assert!(layout.ends_with("  ... the members of unnamed structs and unions go on\n"), "{layout}");
     }
 }
 

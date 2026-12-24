@@ -968,7 +968,16 @@ void PrintC::skipUnnamed(const Varnode *&vn,const PcodeOp *&op) const
       field = holder->findTruncation(AddrSpace::addressToByteInt(step->getIn(1)->getOffset(),ptype->getWordSize()),0,step,0,newoff);
     if (field == (const TypeField *)0 || newoff != 0 || !glb->isLeftOut(holder,*field)) return;
     const Datatype *read = vn->getHighTypeReadFacing(op);
-    if (read->getMetatype() != TYPE_PTR || ((const TypePointer *)read)->getPtrTo() != field->type) return;
+    if (read->getMetatype() != TYPE_PTR) return;
+    const Datatype *target = ((const TypePointer *)read)->getPtrTo();
+    if (target != field->type) {
+      // A pointer to a union can be read as one to a member of it, without a PTRSUB in between
+      if (field->type->getMetatype() != TYPE_UNION) return;
+      const ResolvedUnion *res = op->getParent()->getFuncdata()->getUnionField(vn->getHigh()->getType(),op,op->getSlot(vn));
+      if (res == (const ResolvedUnion *)0 || res->getFieldNum() < 0) return;
+      const TypeField *member = ((const TypeUnion *)field->type)->getField(res->getFieldNum());
+      if (member->type != target || !glb->isLeftOut(field->type,*member)) return;
+    }
     vn = base;
     op = step;
   }

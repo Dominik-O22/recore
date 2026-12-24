@@ -339,9 +339,9 @@ fn a_table_of_pointers_is_told_to_its_end() {
 #[test]
 fn a_table_of_stubs_names_the_functions_behind_them() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/unnamed.elf");
-    let table = Client::start().tool("xrefs", json!({ "path": path, "addr": "0x220330" })).unwrap();
-    assert!(table.contains("+0x0 -> 0x210254 function 0x210264(sums) through a stub\n"), "{table}");
-    assert!(table.contains("+0x10 -> 0x210264 function 0x210264(sums)\n"), "{table}");
+    let table = Client::start().tool("xrefs", json!({ "path": path, "addr": "0x220368" })).unwrap();
+    assert!(table.contains("+0x0 -> 0x21026c function 0x21027c(sums) through a stub\n"), "{table}");
+    assert!(table.contains("+0x10 -> 0x21027c function 0x21027c(sums)\n"), "{table}");
 }
 
 #[test]

@@ -31,6 +31,13 @@ struct flags {
         struct { unsigned kind : 3, state : 5; };
     };
 };
+struct packet {
+    int id;
+    union {
+        struct { int length; unsigned type : 3, sent : 1; };
+        struct { int length; unsigned bits; } headers;
+    };
+};
 struct user_or_kernel {
     union { int *kernel; long user; };
     int is_kernel;
@@ -38,5 +45,6 @@ struct user_or_kernel {
 
 __attribute__((noinline)) int sets(struct flags *flags) { flags->state = 9; return flags->kind; }
 __attribute__((noinline)) int reads(struct user_or_kernel from) { return from.is_kernel ? *from.kernel : (int)from.user; }
+__attribute__((noinline)) int marks(struct packet *packet) { packet->sent = 1; return packet->type; }
 
-int start(struct request *request, unsigned which) { return handlers[which](request) + passes(request) + sets((struct flags *)request) + reads((struct user_or_kernel){ { &request->id }, which }); }
+int start(struct request *request, unsigned which) { return handlers[which](request) + passes(request) + sets((struct flags *)request) + reads((struct user_or_kernel){ { &request->id }, which }) + marks((struct packet *)request); }

@@ -2941,13 +2941,15 @@ int rd_type_layout(RdSession *session, const char *name, const char **out, char 
     // The members of an unnamed struct or union follow it, one step further in, each at its offset
     // in the whole: the C names them as members of the whole.
     UnnamedWalk left;
+    bool stopped = false;
     std::function<void(const TypeField &, int4, int4)> field = [&](const TypeField &f, int4 base, int4 depth) {
       s << string(2 * depth, ' ') << "+0x" << hex << base + f.offset << " " << declared(f.type, f.name) << dec << " (" << f.type->getSize() << " bytes)\n";
-      if (is_unnamed(f) && depth <= left.depth)
-        for (const TypeField *inner : members_of(f.type)) {
-          if (--left.members < 0) break;
-          field(*inner, base + f.offset, depth + 1);
-        }
+      if (!is_unnamed(f)) return;
+      for (const TypeField *inner : members_of(f.type)) {
+        stopped |= depth > left.depth || --left.members < 0;
+        if (depth > left.depth || left.members < 0) return;
+        field(*inner, base + f.offset, depth + 1);
+      }
     };
     if (type->getTypedef() != nullptr) {
       header("typedef");
@@ -2972,7 +2974,7 @@ int rd_type_layout(RdSession *session, const char *name, const char **out, char 
     } else {
       header("type");
     }
-    if (left.members < 0) s << "  ... the members of unnamed structs and unions go on\n";
+    if (stopped) s << "  ... the members of unnamed structs and unions go on\n";
     session->text = s.str();
     *out = session->text.c_str();
   });
