@@ -63,6 +63,63 @@ fn answers_queries_and_reports_bad_input_as_tool_errors() {
     assert!(client.tool("summary", json!({ "path": "/dev/null" })).unwrap_err().contains("/dev/null is not a regular file"));
 }
 
+/// Whatever a binary holds, an answer no option asked to be long is one an agent can read, and says
+/// what it leaves out and how to get it.
+#[test]
+fn an_answer_stays_readable_and_tells_how_to_get_the_rest() {
+    const READABLE: usize = 25_000;
+    // The server's own binary: hundreds of classes, functions of tens of thousands of bytes.
+    let mut client = Client::start();
+    for tool in ["strings", "imports", "functions", "unnamed", "classes", "symbols"] {
+        let part = client.tool(tool, json!({})).unwrap();
+        assert!(part.len() < READABLE && part.lines().next().unwrap().contains(" shown; `limit` "), "{tool}: {} characters\n{part}", part.len());
+        let all = part.lines().next().unwrap().split("`limit` ").nth(1).unwrap().split(' ').next().unwrap().parse::<usize>().unwrap();
+        let whole = client.tool(tool, json!({ "limit": all })).unwrap();
+        assert!(whole.len() > part.len() && !whole.lines().next().unwrap().contains(" shown"), "{tool}");
+    }
+    // The function that lists every rule of the decompiler, with thousands of calls and lines of C.
+    let long = "ActionDatabase::universalAction";
+    let function = client.tool("function", json!({ "name": long })).unwrap();
+    assert!(function.len() < READABLE && function.contains("\ncalls (100 of "), "{function}");
+    for pcode in [false, true] {
+        let listing = client.tool("disassemble", json!({ "function": long, "pcode": pcode })).unwrap();
+        assert!(listing.len() < READABLE && listing.lines().last().unwrap().contains(" shown; continue with addr 0x"), "{listing}");
+    }
+    assert!(client.tool("pcode", json!({ "function": long, "timeout": 120.0 })).unwrap().len() < READABLE);
+
+    // The C in parts, the second from where the first says it goes on, is the C as a whole has it.
+    let mut c_lines = |arguments: Value| -> Vec<String> {
+        let text = client.tool("decompile", arguments).unwrap();
+        text.lines().skip(1).map(String::from).collect()
+    };
+    let whole = c_lines(json!({ "functions": [long], "limit": 1_000_000, "timeout": 120.0 }));
+    assert!(whole.iter().map(String::len).sum::<usize>() > 2 * READABLE);
+    let (mut parts, mut from) = (Vec::new(), 1);
+    for _ in 0..2 {
+        let part = c_lines(json!({ "functions": [long], "from": from, "timeout": 120.0 }));
+        assert!(part.iter().map(|line| line.len() + 1).sum::<usize>() < READABLE);
+        let more = part.iter().position(|line| line.starts_with("  ... (")).unwrap();
+        from = part[more].split("`from` ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        parts.extend_from_slice(&part[..more]);
+    }
+    assert_eq!(parts, whole[..from - 1]);
+}
+
+/// One long function among several leaves room for the others.
+#[test]
+fn several_functions_share_an_answer() {
+    let mut client = Client::start();
+    let long = "ActionDatabase::universalAction";
+    let entry = client.entry();
+    let text = client.tool("decompile", json!({ "functions": [long, entry], "timeout": 120.0 })).unwrap();
+    assert!(text.len() < 25_000 && text.contains(" goes on, `limit` "), "{text}");
+    assert!(text.rsplit("\n// ").next().unwrap().starts_with(&entry), "{text}");
+    let listed = client.tool("functions", json!({ "sort": "size", "limit": 2_000 })).unwrap();
+    let many: Vec<&str> = listed.lines().rev().take(60).map(|line| line.split(' ').next().unwrap()).collect();
+    let text = client.tool("decompile", json!({ "functions": many, "timeout": 120.0 })).unwrap();
+    assert!(text.len() < 25_000 && text.trim_end().lines().last().unwrap().contains(" of the 60 functions are left out, for the answer is full. Ask for them again: 0x"), "{text}");
+}
+
 #[test]
 fn decompiling_survives_a_dead_child() {
     let mut client = Client::start();
@@ -325,9 +382,9 @@ fn a_table_of_pointers_is_told_to_its_end() {
     part["limit"] = json!(4);
     let part = client.tool("xrefs", part).unwrap();
     assert!(part.ends_with("+0x18 -> import seq_release\n  ... the table goes on; `xrefs` of 0xffffffffc0000068 reads on\n"), "{part}");
-    // Code refers to the second table by its start, and to nothing inside it.
-    let inside = client.tool("addr", json!({ "path": path, "addr": "0xffffffffc00001c8" })).unwrap();
-    assert!(inside.contains("; nothing refers to this address, so they may be several tables; `xrefs`"), "{inside}");
+    // An address inside a table is told by its slot, not as a table of the slots after it.
+    let inside = client.tool("addr", json!({ "path": path, "addr": "0xffffffffc00000a8" })).unwrap();
+    assert!(inside.ends_with("\nslot 12 (+0x60) of the table at 0xffffffffc0000048, which has 47 slots to the next name, reference or string, at 0xffffffffc00001c0: 2 with a function, 3 with an import; `xrefs` of 0xffffffffc0000048 lists them\n"), "{inside}");
     // Longer than the 256 bytes shown of anything else.
     assert!(client.tool("bytes", table).unwrap().starts_with("376 bytes at"));
     // A slot of the loader's table, which `say` calls `puts` through, is not a table.

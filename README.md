@@ -26,6 +26,7 @@ An agent asks many small questions and cannot click through a GUI. recore is sha
 
 - **One process, stdio, plain text.** `recore-mcp` is an MCP server. Every answer is text sized for a context window, with addresses the next call accepts as they are.
 - **Nothing to wait for.** A binary is analyzed in milliseconds on first touch and kept. Functions are decompiled when asked for.
+- **Answers an agent can read.** Unless a call asks for more, an answer stops at about 24,000 characters, says what it left out and how to get it.
 - **Findings stick.** Names, comments, C structs and function prototypes are saved per binary and change every later answer, the decompiled C included.
 - **A bad function costs one function.** The decompiler runs in a child process with a time limit. A crash or a hang is reported for that function and the session carries on.
 - **The same tools from a shell.** `recore-mcp <tool> <binary>` runs one tool and prints the answer.

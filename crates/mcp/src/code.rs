@@ -13,7 +13,7 @@ use recore_decomp::flow::{Kind, Op};
 use serde_json::json;
 
 use crate::binary::Binary;
-use crate::tools::{addr_arg, cut, describe, options, resolve_function, schema};
+use crate::tools::{ANSWER, addr_arg, cut, describe, options, resolve_function, schema};
 
 /// Instructions shown for a whole function unless the caller sets `count`.
 const FUNCTION_COUNT: usize = 500;
@@ -28,7 +28,7 @@ options! {
     pub struct Disassemble {
         function: Option<String> = schema::function(),
         addr: Option<String> = schema::addr("Where to start; inside a function this snaps to the instruction it is in"),
-        count: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": "Instructions to show (default 500 for a function, 32 from an address)." }),
+        count: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Instructions to show (default 500 for a function, 32 from an address, or as many as {ANSWER} characters hold).") }),
         #[serde(default)]
         pcode: bool = json!({ "type": "boolean", "description": "Also show each instruction's raw p-code: what it does to registers and memory, one operation per line." }),
     }
@@ -115,7 +115,7 @@ pub fn disassemble(binary: &mut Binary, args: Disassemble) -> Result<String> {
         instructions.extend(binary.listing(from, end.min(from + wanted * LONGEST_INSTRUCTION), args.pcode)?);
     }
     let total = graph.as_ref().map(|graph| graph.instructions.len());
-    let more = instructions.get(count).map(|next| next.addr);
+    let mut more = instructions.get(count).map(|next| next.addr);
     instructions.truncate(count);
 
     if let (Some(entry), Some(graph)) = (entry, &graph) {
@@ -125,7 +125,13 @@ pub fn disassemble(binary: &mut Binary, args: Disassemble) -> Result<String> {
     }
     let runs_on = entry.and_then(|entry| binary.program.function(entry)).and_then(|function| function.runs_on);
     let blocks: BTreeMap<u64, &recore::cfg::Block> = graph.iter().flat_map(|graph| &graph.blocks).map(|block| (block.start, block)).collect();
+    let mut listed = 0;
     for instruction in &instructions {
+        if args.count.is_none() && out.len() > ANSWER {
+            more = Some(instruction.addr);
+            break;
+        }
+        listed += 1;
         if let Some(block) = blocks.get(&instruction.addr) {
             let mut leaves: Vec<String> = block.successors.iter().map(|successor| format!("{successor:#x}")).collect();
             leaves.extend(block.exit.map(|exit| {
@@ -153,7 +159,7 @@ pub fn disassemble(binary: &mut Binary, args: Disassemble) -> Result<String> {
     }
     if let Some(next) = more {
         let of = total.map_or_else(String::new, |total| format!(" of {total}"));
-        writeln!(out, "{} instructions{of} shown; continue with addr {next:#x}", instructions.len())?;
+        writeln!(out, "{listed} instructions{of} shown; continue with addr {next:#x}")?;
     }
     Ok(out)
 }
@@ -210,8 +216,8 @@ pub fn pcode(binary: &mut Binary, args: Pcode) -> Result<String> {
         let successors: Vec<String> = block.successors.iter().map(|successor| successor.to_string()).collect();
         writeln!(out, "block {index} {:#x}-{:#x} -> {}", block.start, block.stop, if successors.is_empty() { "exit".into() } else { successors.join(" ") })?;
         for op in flow.ops.iter().filter(|op| op.block == index).filter(visible) {
-            if shown == limit {
-                writeln!(out, "...{}", cut(limit, total, "operations ", &format!("`limit` {total} shows all")))?;
+            if shown == limit || args.limit.is_none() && out.len() > ANSWER {
+                writeln!(out, "...{}", cut(shown, total, "operations ", &format!("`limit` {total} shows all")))?;
                 return Ok(out);
             }
             shown += 1;

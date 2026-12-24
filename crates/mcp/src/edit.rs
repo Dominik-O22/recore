@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::binary::{Binary, QUICK};
-use crate::tools::{DEFAULT_LIMIT, addr_arg, describe, options, resolve_function, schema, shown};
+use crate::tools::{self, ANSWER, DEFAULT_LIMIT, addr_arg, cut, describe, options, resolve_function, schema, shown};
 
 #[derive(Deserialize)]
 struct Naming {
@@ -66,8 +66,8 @@ fn local(binary: &mut Binary, function: &str, var: &str, name: &str) -> Result<N
     ensure!(name.is_empty() || name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit()), "`{name}` is not a C identifier");
     ensure!(name == var || locals.iter().all(|local| local.name != name), "{label} already has a variable `{name}`");
     let Some(found) = locals.iter().find(|local| local.name == var) else {
-        let names: Vec<&str> = locals.iter().map(|local| local.name.as_str()).collect();
-        bail!("{label} has no variable `{var}`; it has {}", names.join(", "));
+        let names: Vec<&str> = locals.iter().take(DEFAULT_LIMIT).map(|local| local.name.as_str()).collect();
+        bail!("{label} has no variable `{var}`; it has {}{}", names.join(", "), cut(DEFAULT_LIMIT, locals.len(), "", "`decompile` shows all"));
     };
     Ok(Named::Local { function, place: found.place.clone(), was: var.to_string() })
 }
@@ -363,11 +363,6 @@ pub fn symbols(binary: &mut Binary, args: Symbols) -> Result<String> {
     rows.extend(program.image.symbol_names.iter().filter(|(addr, _)| program.function(**addr).is_none() && !binary.edits.names.contains_key(addr)).map(|(&addr, name)| (addr, kind(addr), name.clone())));
     rows.retain(|(_, _, name)| matches(name, pattern.as_ref()));
     rows.sort();
-    let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
-    let mut out = String::new();
-    writeln!(out, "{} names{}", rows.len(), shown(rows.len(), limit))?;
-    for (addr, kind, name) in rows.iter().take(limit) {
-        writeln!(out, "{addr:#x} {kind}: {name}")?;
-    }
-    Ok(out)
+    let (listed, count) = tools::rows(&rows, args.limit, ANSWER, |out, (addr, kind, name)| Ok(writeln!(out, "{addr:#x} {kind}: {name}")?))?;
+    Ok(format!("{} names{}\n{listed}", rows.len(), shown(rows.len(), count)))
 }
