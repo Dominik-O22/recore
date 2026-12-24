@@ -120,6 +120,48 @@ fn several_functions_share_an_answer() {
     assert!(text.len() < 25_000 && text.trim_end().lines().last().unwrap().contains(" of the 60 functions are left out, for the answer is full. Ask for them again: 0x"), "{text}");
 }
 
+/// Every tool that takes a `function` takes the same one for the same text: a name, a part of one,
+/// the entry or any address inside.
+#[test]
+fn a_function_is_the_same_one_in_every_tool() {
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data");
+    let (path, later) = (format!("{data}/chain.elf"), format!("{data}/lines.elf"));
+    let mut client = Client::start();
+    client.tool("rename", json!({ "path": path, "function": "0x401032", "name": "tripled_sum" })).unwrap();
+    let label = "0x401030(tripled_sum)";
+    let tools = client.request("tools/list", json!({}))["result"]["tools"].clone();
+    let taking = tools.as_array().unwrap().iter().filter(|tool| !tool["inputSchema"]["properties"]["function"].is_null()).map(|tool| tool["name"].as_str().unwrap());
+    for tool in taking {
+        for text in ["tripled_sum", "tripled", "0x401030", "401032", "0x401036"] {
+            let mut arguments = json!({ "path": path, "function": text });
+            // What else the tool needs, and the start of the line that tells the function it took.
+            let (more, line) = match tool {
+                "function" | "disassemble" | "pcode" => (json!({}), format!("function {label}: ")),
+                "decompile" => (json!({}), format!("// {label} (")),
+                "structs" => (json!({}), format!("{label}: ")),
+                "trace" => (json!({ "returns": true }), format!("where the value {label} returns")),
+                "run" => (json!({ "args": [1] }), format!("{label} returned ")),
+                "xrefs" => (json!({}), format!("0x401030: function {label}")),
+                "rename" => (json!({ "var": "param_1", "name": "param_1" }), format!("param_1 in {label} is now")),
+                // The other program holds no such function, which the error says of the one found.
+                "diff" => (json!({ "to": later }), format!("{label} has no counterpart")),
+                _ => panic!("`{tool}` takes a `function` and is not tested here"),
+            };
+            arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let answer = client.tool(tool, arguments).unwrap_or_else(|error| error);
+            assert!(answer.lines().any(|told| told.starts_with(&line)), "{tool} {text}: {answer}");
+        }
+    }
+    // `run` starts inside the function only where asked to.
+    let run = |client: &mut Client, given: Value| client.tool("run", given).unwrap();
+    assert!(run(&mut client, json!({ "path": path, "function": "0x401035" })).starts_with(&format!("0x401035 is inside {label}, which ran from its entry; `addr` starts")));
+    assert!(run(&mut client, json!({ "path": path, "addr": "0x401035", "steps": 1 })).starts_with("0x401035 did not return in 1 instructions"));
+    // The names this argument had before still work.
+    let function = client.tool("function", json!({ "path": path, "name": "tripled_sum" })).unwrap();
+    assert_eq!(client.tool("function", json!({ "path": path, "addr": "0x401030" })).unwrap(), function);
+    assert!(client.tool("decompile", json!({ "path": path, "functions": ["0x401032"] })).unwrap().starts_with(&format!("// {label} (")));
+}
+
 #[test]
 fn decompiling_survives_a_dead_child() {
     let mut client = Client::start();
@@ -621,8 +663,10 @@ fn a_function_runs_on_the_arguments_it_is_given() {
     // are reported as the memory they landed in.
     let overrun = run(&mut client, "0x1400", json!(["buf:8", 40])).unwrap();
     assert!(overrun.contains("argument 1, a buffer at 0x7ee01000, now: 07 07 07 07 07 07 07 07\nwrote 32 bytes at 0x7ee01008: 07"), "{overrun}");
-    // A lock prefix and a float in an SSE register: 2.5 cuts to 2, and not a number to the lowest integer.
-    assert_eq!(run(&mut client, "0x1416", json!(["hex:0a000000"])).unwrap(), "0x1416 returned RAX = 0xa (10) after 3 instructions\nargument 1, a buffer at 0x7ee01000, now: 0d 00 00 00\n");
+    // The analysis takes this one for a part of the function before it, so `addr` starts it. A lock
+    // prefix and a float in an SSE register: 2.5 cuts to 2, and not a number to the lowest integer.
+    let bumped = client.tool("run", json!({ "path": ORACLE_ELF, "addr": "0x1416", "args": ["hex:0a000000"] })).unwrap();
+    assert_eq!(bumped, "0x1416 returned RAX = 0xa (10) after 3 instructions\nargument 1, a buffer at 0x7ee01000, now: 0d 00 00 00\n");
     let truncate = |client: &mut Client, bits: &str| client.tool("run", json!({ "path": ORACLE_ELF, "function": "0x1420", "set": [format!("XMM0={bits}")], "bits": 32 })).unwrap();
     assert_eq!(truncate(&mut client, "0x4004000000000000"), "0x1420(truncate) returned RAX = 0x2 (2) after 2 instructions\n");
     assert_eq!(truncate(&mut client, "0x7ff8000000000000"), "0x1420(truncate) returned RAX = 0x80000000 (2147483648, -2147483648 signed) after 2 instructions\n");

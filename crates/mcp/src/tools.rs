@@ -201,7 +201,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
         ),
         on_binary("imports", "Imported functions the code calls, each with the functions that call it.", imports),
         on_binary("functions", "Lists functions: address, size in bytes, number of calling functions, and name if the binary carries one.", functions),
-        on_binary("function", "One function: its extent, callers, the calls it makes (imports by name), and the strings and globals it refers to. Give `addr` or `name`.", function),
+        on_binary("function", "One function: its extent, callers, the calls it makes (imports by name), and the strings and globals it refers to.", function),
         on_binary(
             "xrefs",
             "What refers to an address, or with `offset` what uses a field of a structure. For an address: call sites if it is a function or an import slot, and the instructions that read or write it or take its address, with the function each is in. If the address holds pointers, such as a vtable, a table of strings or a struct of functions, lists each slot to the end of the table with its offset and what it points to, empty slots in a row as one line. In a Linux kernel with BTF, a table of functions whose prototypes say which struct it is, such as a `file_operations`, lists each by its member: `.unlocked_ioctl -> binder_ioctl`.",
@@ -596,6 +596,23 @@ pub(crate) fn resolve_function(binary: &Binary, text: &str) -> Result<u64> {
         (Err(_), Some(addr)) if !binary.program.names_function(text) => binary.program.function_at(addr),
         (Err(error), _) => Err(error),
     }
+}
+
+/// As `resolve_function`, but an address of code in no function stands for itself, for a tool that
+/// takes code the analysis did not make a function of.
+pub(crate) fn resolve_code(binary: &Binary, text: &str) -> Result<u64> {
+    match (resolve_function(binary, text), parse_addr(text)) {
+        (Err(_), Some(addr)) if !binary.program.names_function(text) => {
+            ensure!(binary.program.image.is_code(addr), "{addr:#x} is not code");
+            Ok(addr)
+        }
+        (resolved, _) => resolved,
+    }
+}
+
+/// The address `text` gives if it is one inside the function at `entry`, past its first.
+pub(crate) fn inside(binary: &Binary, text: &str, entry: u64) -> Option<u64> {
+    parse_addr(text).filter(|&addr| addr != entry && binary.program.owners(addr).contains(&entry))
 }
 
 /// The names something is listed under in tables of the program's data: for each slot that
@@ -1124,6 +1141,7 @@ enum Sort {
     #[default]
     Address,
     Size,
+    Callers,
 }
 
 options! {
@@ -1131,7 +1149,7 @@ options! {
         pattern: Option<String> = schema::pattern("function name"),
         limit: Option<usize> = schema::limit(),
         #[serde(default)]
-        sort: Sort = json!({ "type": "string", "enum": ["address", "size"], "description": "Ascending address (default) or largest first." }),
+        sort: Sort = json!({ "type": "string", "enum": ["address", "size", "callers"], "description": "Ascending address (default), largest first, or called by the most functions first." }),
     }
 }
 
@@ -1141,12 +1159,14 @@ fn functions(binary: &mut Binary, args: Functions) -> Result<String> {
     // Without a pattern every function is listed; with one, only functions that have a name.
     let pattern = args.pattern.as_deref().map(Pattern::new);
     let mut found: Vec<_> = binary.program.functions().filter(|f| pattern.is_none() || f.name.as_deref().is_some_and(|name| matches(name, pattern.as_ref()))).collect();
-    if let Sort::Size = args.sort {
-        found.sort_by_key(|f| std::cmp::Reverse(size(f.addr)));
+    let callers = |entry: u64| binary.program.users(binary.program.sites_reaching(entry)).len();
+    match args.sort {
+        Sort::Address => {}
+        Sort::Size => found.sort_by_key(|f| std::cmp::Reverse(size(f.addr))),
+        Sort::Callers => found.sort_by_cached_key(|f| std::cmp::Reverse(callers(f.addr))),
     }
     let (listed, count) = rows(&found, args.limit, ANSWER, |out, function| {
-        let callers = binary.program.users(binary.program.sites_reaching(function.addr)).len();
-        writeln!(out, "{:#x} {} {callers} {}", function.addr, size(function.addr), function.name.as_deref().unwrap_or("-"))?;
+        writeln!(out, "{:#x} {} {} {}", function.addr, size(function.addr), callers(function.addr), function.name.as_deref().unwrap_or("-"))?;
         Ok(())
     })?;
     Ok(format!("{} functions{}\naddress size callers name\n{listed}", found.len(), shown(found.len(), count)))
@@ -1154,17 +1174,19 @@ fn functions(binary: &mut Binary, args: Functions) -> Result<String> {
 
 options! {
     struct Function {
-        addr: Option<String> = schema::addr("Any address inside the function"),
-        name: Option<String> = json!({ "type": "string", "description": "The function's name, or a part of it that only one function has." }),
+        function: Option<String> = schema::function(),
+        addr: Option<String> = schema::addr("The same as `function`, by an address inside it"),
+        name: Option<String> = json!({ "type": "string", "description": "The same as `function`, by its name or a part of it that only one function has." }),
         limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most rows of each of its lists (default {DEFAULT_LIMIT}, or as many as fit).") }),
     }
 }
 
 fn function(binary: &mut Binary, args: Function) -> Result<String> {
-    let entry = match (&args.addr, &args.name) {
-        (Some(addr), None) => binary.program.function_at(addr_arg(addr)?)?,
-        (None, Some(name)) => binary.program.function_named(name)?,
-        _ => bail!("`function` needs either `addr` or `name`"),
+    let entry = match (&args.function, &args.addr, &args.name) {
+        (Some(function), None, None) => resolve_function(binary, function)?,
+        (None, Some(addr), None) => binary.program.function_at(addr_arg(addr)?)?,
+        (None, None, Some(name)) => binary.program.function_named(name)?,
+        _ => bail!("`function` needs `function`, a name or an address"),
     };
     /// Characters of one of the lists, of which the calls, the strings and the globals can be long.
     const LIST: usize = ANSWER / 4;
@@ -1175,7 +1197,7 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
     let noreturn = binary.program.function(entry).is_some_and(|f| f.noreturn);
     let size: u64 = body.iter().map(|(start, end)| end - start).sum();
     writeln!(out, "function {}: {size} bytes at {}{}", binary.program.label(entry), some(&extent), if noreturn { ", never returns" } else { "" })?;
-    if let Some(inside) = args.addr.as_deref().and_then(parse_addr).filter(|&addr| addr != entry) {
+    if let Some(inside) = args.function.or(args.addr).and_then(|text| inside(binary, &text, entry)) {
         writeln!(out, "{inside:#x} is inside it, not a function of its own")?;
     }
 
@@ -1255,7 +1277,7 @@ options! {
     struct Xrefs {
         addr: Option<String> = schema::addr("The function entry or data address"),
         offset: Option<String> = schema::addr("Instead of `addr`: the offset of a field in a structure. Lists the functions that read or write memory at that offset from a register, which is how to find who sets or uses a field"),
-        function: Option<String> = json!({ "type": "string", "description": "With `offset`, look in this function only." }),
+        function: Option<String> = json!({ "type": "string", "description": "With `offset`, look in this function only. Alone, the function to list the references to: its name, or a hex address anywhere inside it." }),
         limit: Option<usize> = schema::limit(),
     }
 }
@@ -1338,7 +1360,7 @@ fn xrefs(binary: &mut Binary, args: Xrefs) -> Result<String> {
         (Some(addr), None) => addr_arg(addr)?,
         (None, Some(offset)) => return field_xrefs(binary, addr_arg(offset)?, args.function.as_deref(), args.limit),
         (Some(_), Some(_)) => bail!("`xrefs` takes `addr` or `offset`, not both: `addr` for what refers to an address, `offset` alone for what uses the field at that offset of a structure. For the slot at an offset in a table, give the slot's own address as `addr`"),
-        (None, None) => bail!("`xrefs` needs either `addr` or `offset`"),
+        (None, None) => resolve_function(binary, args.function.as_deref().context("`xrefs` needs either `addr` or `offset`, or a `function`")?)?,
     };
     let program = &binary.program;
     // What refers to it, the fewest and most telling first: pointers in data, which are tables
@@ -1393,6 +1415,7 @@ options! {
     struct Decompile {
         #[serde(default)]
         functions: Vec<String> = json!({ "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Hex addresses (anywhere inside a function) or function names. From a shell, several separated by spaces or commas." }),
+        function: Option<String> = json!({ "type": "string", "description": "The same as `functions` with one." }),
         #[serde(default)]
         addresses: bool = json!({ "type": "boolean", "description": "Print before each line of C the address of the instruction it came from, to match a line with what `xrefs`, `disassemble` and `comment` say about an address." }),
         around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given"),
@@ -1485,24 +1508,15 @@ fn structs(binary: &mut Binary, args: Structs) -> Result<String> {
 
 fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     let near = args.around.as_deref().map(addr_arg).transpose()?;
+    let mut functions = args.functions;
+    functions.extend(args.function);
     // The function an address is in need not be named as well.
-    let functions = match (args.functions.is_empty(), &args.around) {
-        (true, Some(around)) => vec![around.clone()],
-        _ => args.functions,
-    };
+    if functions.is_empty() {
+        functions.extend(args.around.clone());
+    }
     ensure!(!functions.is_empty(), "`decompile` needs at least one function, or `around`");
-    let args = Decompile { functions, ..args };
     let timeout = time_limits(binary, args.timeout, args.deadline)?;
-    // A name first: `add` is a hex number too. An address in no function is decompiled as it
-    // is, for code the analysis did not make a function of.
-    let resolve = |text: &String| match (binary.program.function_named(text), parse_addr(text)) {
-        (Ok(entry), _) => Ok(entry),
-        (Err(error), _) if binary.program.names_function(text) => Err(error),
-        (Err(_), Some(addr)) if binary.program.image.is_code(addr) => Ok(binary.program.function_at(addr).unwrap_or(addr)),
-        (Err(_), Some(addr)) => bail!("{addr:#x} is not code"),
-        (Err(error), None) => Err(error),
-    };
-    let entries: Vec<Result<u64>> = args.functions.iter().map(resolve).collect();
+    let entries: Vec<Result<u64>> = functions.iter().map(|function| resolve_code(binary, function)).collect();
     let from = args.from.unwrap_or(1);
     ensure!(from >= 1, "`from` counts lines from 1");
     ensure!(from == 1 || entries.len() == 1, "`from` is a line of one function, and {} are given", entries.len());
@@ -1512,7 +1526,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     let mut out = String::new();
     let mut failed = 0;
     let (mut left_out, mut why) = (Vec::new(), "");
-    for (index, (asked, entry)) in args.functions.iter().zip(entries).enumerate() {
+    for (index, (asked, entry)) in functions.iter().zip(entries).enumerate() {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
@@ -1546,7 +1560,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
                 ensure!(from <= text.lines().count(), "{label} has {} lines of C, so none at `from` {from}", text.lines().count());
                 // One too long for the room left takes no more of it than its share, so that the
                 // others are shown too.
-                let share = if text.len() <= room { room } else { (room / (args.functions.len() - index)).max(LEAST) };
+                let share = if text.len() <= room { room } else { (room / (functions.len() - index)).max(LEAST) };
                 let text = page(text, from, args.limit, share);
                 writeln!(out, "// {label} ({:.0} ms)", record.ms)?;
                 let asserted = asserted_names(&binary.program, entry);
@@ -1582,10 +1596,10 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
         }
     }
     if !left_out.is_empty() {
-        writeln!(out, "// {} of the {} functions are left out, for {why}. Ask for them again: {}", left_out.len(), args.functions.len(), left_out.join(" "))?;
+        writeln!(out, "// {} of the {} functions are left out, for {why}. Ask for them again: {}", left_out.len(), functions.len(), left_out.join(" "))?;
     }
     // Partial results are results; only a call with nothing to show is an error.
-    ensure!(failed < args.functions.len(), "{}", out.trim());
+    ensure!(failed < functions.len(), "{}", out.trim());
     Ok(out)
 }
 

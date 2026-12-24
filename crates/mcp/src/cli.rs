@@ -31,10 +31,16 @@ pub fn usage() -> String {
 fn arguments(tool: &str, properties: &Map<String, Value>, binary: &str, rest: &[String]) -> Result<Value> {
     let mut named = Map::from_iter([("path".to_string(), json!(binary))]);
     let mut plain = Vec::new();
+    // `run` with its function named takes plain arguments as the function's, after `--args` or not.
+    let of_function = tool == "run" && rest.iter().any(|argument| argument == "--function" || argument == "--addr");
     let mut rest = rest.iter();
     while let Some(argument) = rest.next() {
         let Some(key) = argument.strip_prefix("--") else {
-            plain.push(argument.as_str());
+            if of_function {
+                named.entry("args").or_insert_with(|| json!([])).as_array_mut().expect("a list").push(json!(argument));
+            } else {
+                plain.push(argument.as_str());
+            }
             continue;
         };
         // `path` is the binary, which comes first and plain.
@@ -66,9 +72,9 @@ fn arguments(tool: &str, properties: &Map<String, Value>, binary: &str, rest: &[
         // Separated by spaces or by commas.
         ("decompile", functions) => drop(named.insert("functions".into(), json!(functions.iter().flat_map(|listed| listed.split(',')).filter(|function| !function.is_empty()).collect::<Vec<_>>()))),
         ("strings" | "imports" | "functions" | "classes" | "symbols", [pattern]) => drop(named.insert("pattern".into(), json!(pattern))),
-        ("disassemble" | "pcode" | "trace" | "structs", [function]) => drop(named.insert("function".into(), json!(function))),
+        ("function" | "disassemble" | "pcode" | "trace" | "structs", [function]) => drop(named.insert("function".into(), json!(function))),
         // The function, then its arguments: numbers, or `hex:`, `str:` and `buf:` for memory.
-        ("run", [function, args @ ..]) if !named.contains_key("function") => {
+        ("run", [function, args @ ..]) => {
             named.insert("function".into(), json!(function));
             named.entry("args").or_insert_with(|| json!([])).as_array_mut().expect("a list").extend(args.iter().map(|arg| json!(arg)));
         }
@@ -97,8 +103,8 @@ fn arguments(tool: &str, properties: &Map<String, Value>, binary: &str, rest: &[
             named.insert("type".into(), json!(kind));
         }
         ("type", [name]) => drop(named.insert("name".into(), json!(name))),
-        // `add` is a name and a hex number; a function called that needs `--name add`.
-        ("function", [which]) => drop(named.insert(if parse_addr(which).is_some() { "addr" } else { "name" }.into(), json!(which))),
+        // `add` is a name and a hex number; for a function called that, `--function add`.
+        ("xrefs", [function]) if parse_addr(function).is_none() => drop(named.insert("function".into(), json!(function))),
         ("xrefs" | "addr", [addr]) => drop(named.insert("addr".into(), json!(addr))),
         ("bytes", [addr, len @ ..]) if len.len() <= 1 => {
             named.insert("addr".into(), json!(addr));
@@ -147,6 +153,16 @@ mod tests {
         for given in [&["--names", "0x10", "first", "0x20", "second"][..], &["0x10", "first", "0x20", "second"]] {
             let given: Vec<String> = given.iter().map(|word| word.to_string()).collect();
             assert_eq!(arguments("rename", properties, "bin", &given).unwrap(), pairs);
+        }
+    }
+
+    /// Agents write the arguments of `run` in a row after `--args`, with the function before or after.
+    #[test]
+    fn the_arguments_of_a_run_may_follow_its_named_function() {
+        let described = tools::described("run").unwrap();
+        let properties = described["inputSchema"]["properties"].as_object().unwrap();
+        for given in [["--function", "f", "--args", "2026", "0"], ["--args", "2026", "0", "--function", "f"], ["f", "--args", "2026", "--args", "0"]] {
+            assert_eq!(arguments("run", properties, "bin", &given.map(String::from)).unwrap(), json!({ "path": "bin", "function": "f", "args": ["2026", "0"] }), "{given:?}");
         }
     }
 
