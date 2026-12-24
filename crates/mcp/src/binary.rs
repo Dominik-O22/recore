@@ -17,6 +17,10 @@ use recore_decomp::{Flow, Instruction, Local, StructReport};
 /// How long the decompiler process gets for a request that is not a decompilation.
 pub const QUICK: Duration = Duration::from_secs(30);
 
+/// How long a request goes on beginning decompilations, unless it gives one of them longer. Then
+/// it answers with what it has and says what is missing.
+pub const REQUEST: Duration = Duration::from_secs(60);
+
 /// Binaries kept at once. Each holds its analysis and a decompiler process.
 const KEPT: usize = 8;
 
@@ -148,6 +152,24 @@ impl Binary {
         self.worker.register(name, QUICK).map_err(anyhow::Error::msg)
     }
 
+    /// Lets the request under way go on beginning decompilations for `time` from now.
+    pub fn give(&mut self, time: Duration) {
+        // A time past the end of the clock is no limit.
+        self.worker.until(Instant::now().checked_add(time));
+    }
+
+    /// Whether the request has had its time, and begins no more decompilations.
+    pub fn out_of_time(&self) -> bool {
+        self.worker.out_of_time()
+    }
+
+    /// What to say of the last function decompiled if the request had no time for all the
+    /// functions it calls, which then come first when it is asked for again.
+    pub fn callees_left(&self) -> Option<String> {
+        let left = self.worker.callees_left();
+        (left > 0).then(|| format!("the request ran out of time before {left} of the functions this one calls were decompiled, so a call to one of them may show other arguments than it takes; asked for again, it goes on from there"))
+    }
+
     /// Gives the decompiler process the calls to the function at `addr`, from this binary's
     /// index of them, before it decompiles the function: see [`Worker::callers`].
     fn give_callers(&mut self, addr: u64) {
@@ -241,6 +263,7 @@ impl Cache {
         self.binaries.truncate(KEPT);
         let binary = &mut self.binaries[0];
         binary.refresh()?;
+        binary.give(REQUEST);
         Ok(binary)
     }
 

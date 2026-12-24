@@ -30,7 +30,7 @@ use serde_json::json;
 use recore_lift::pcode::{CONST, Op, REGISTER, Semantics, Space, Spaces, UNIQUE, Userop, Varnode, parse_op};
 
 use crate::binary::Binary;
-use crate::tools::{options, schema};
+use crate::tools::{options, schema, seconds_arg, time_limits};
 
 mod snapshot;
 mod windows;
@@ -1200,7 +1200,7 @@ options! {
         writes: bool = json!({ "type": "boolean", "description": "List every range of memory the run wrote, whole, where the answer otherwise lists the first 16 cut at 64 bytes. For comparing two whole runs." }),
         #[serde(default)]
         entered: bool = json!({ "type": "boolean", "description": "List the entry of every function the run entered, in order of address." }),
-        timeout: Option<f64> = json!({ "type": "number", "description": "Seconds the run may take before it stops, whatever `steps` allows (default 30)." }),
+        timeout: Option<f64> = json!({ "type": "number", "exclusiveMinimum": 0, "description": "Seconds the run may take before it stops, whatever `steps` allows (default 30)." }),
         #[serde(default)]
         skip: Vec<String> = json!({ "type": "array", "items": { "type": "string" }, "description": "Functions that return as soon as they are entered, as FUNCTION:BYTES with the bytes of arguments each takes off the stack, 0 unless it is stdcall: `0x401230:8`. The result register keeps what it held. For a function the run cannot or need not go through, such as one that draws." }),
         ticks: Option<u64> = json!({ "type": "integer", "minimum": 0, "description": "What `GetTickCount` returns, every time it is called, so that a run that reads the clock can be compared with another. Without it a call to GetTickCount stops the run." }),
@@ -1395,7 +1395,13 @@ fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<String> {
     // Mnemonic and why, to how many instructions and the first of them.
     let mut instructions: BTreeMap<(String, String), (usize, u64)> = BTreeMap::new();
     let mut lifted = 0usize;
-    for (start, end) in merged {
+    let ranges = merged.len();
+    let mut unread = 0;
+    for (index, (start, end)) in merged.into_iter().enumerate() {
+        if binary.out_of_time() {
+            unread = ranges - index;
+            break;
+        }
         for instruction in binary.lift(start, end)? {
             let mnemonic = instruction.text.split(' ').next().unwrap_or_default();
             lifted += 1;
@@ -1420,6 +1426,9 @@ fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<String> {
         None => format!("the {} functions of the binary", functions.len()),
     };
     let mut out = String::new();
+    if unread > 0 {
+        writeln!(out, "the request ran out of time with {unread} of {ranges} stretches of code unread, so the instructions below are of the others; a longer `timeout` reads more, and `function` reads less")?;
+    }
     if instructions.is_empty() && imports.is_empty() {
         writeln!(out, "run executes all {lifted} instructions of {scope}, and every import they call has a stand-in")?;
         return Ok(out);
@@ -1453,6 +1462,7 @@ fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<String> {
 /// The `run` tool.
 pub fn run(binary: &mut Binary, args: Run) -> Result<String> {
     if args.coverage {
+        time_limits(binary, args.timeout, None)?;
         return coverage(binary, args.function.as_deref());
     }
     ensure!(args.bits != Some(0), "`bits` is at least 1");
@@ -1475,7 +1485,7 @@ pub fn run(binary: &mut Binary, args: Run) -> Result<String> {
         skip.insert(function_entry(binary, function)?, number(pops)? as u64);
     }
     let timeout = match args.timeout {
-        Some(seconds) => Duration::try_from_secs_f64(seconds).ok().filter(|timeout| !timeout.is_zero()).with_context(|| format!("`timeout` is a number of seconds above 0, not {seconds}"))?,
+        Some(seconds) => seconds_arg("timeout", seconds)?,
         None => TIMEOUT,
     };
     let mut call = Call {

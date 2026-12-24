@@ -79,6 +79,46 @@ fn decompiling_survives_a_dead_child() {
 }
 
 #[test]
+fn a_timeout_of_nothing_is_refused_and_costs_no_decompiler() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/chain.elf");
+    let mut client = Client::start();
+    client.tool("decompile", json!({ "path": path, "functions": ["0x401000"] })).unwrap();
+    let server = client.child.id().to_string();
+    let decompiler = || String::from_utf8(Command::new("pgrep").args(["-P", &server]).output().unwrap().stdout).unwrap();
+    let before = decompiler();
+    assert!(!before.is_empty());
+    for (tool, given) in [("decompile", json!({ "functions": ["0x401000"] })), ("pcode", json!({ "function": "0x401000" })), ("trace", json!({ "function": "0x401000", "returns": true })), ("structs", json!({ "function": "0x401000" })), ("run", json!({ "function": "0x401000" }))] {
+        for seconds in [0.0, -1.0] {
+            let mut given = given.clone();
+            given["path"] = json!(path);
+            given["timeout"] = json!(seconds);
+            assert_eq!(client.tool(tool, given).unwrap_err(), format!("`timeout` is a number of seconds above 0, not {seconds}"), "{tool}");
+        }
+    }
+    assert_eq!(decompiler(), before);
+}
+
+/// A request that runs out of time answers with what it has, says what is missing, and leaves
+/// nothing behind that changes a later answer.
+#[test]
+fn a_request_out_of_time_says_what_is_missing() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/chain.elf");
+    let top = "0x401030";
+    let decompile = |client: &mut Client, more: Value| {
+        let mut arguments = json!({ "path": path, "functions": [top, "0x401000", "0x401000"] });
+        arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let text = client.tool("decompile", arguments).unwrap();
+        // How long each function took differs from call to call.
+        text.lines().map(|line| if line.starts_with("// 0x") { line.split(" (").next().unwrap() } else { line }).collect::<Vec<_>>().join("\n")
+    };
+    let mut client = Client::start();
+    let cut = decompile(&mut client, json!({ "deadline": 1e-9 }));
+    assert!(cut.starts_with(&format!("// {top}\n// the request ran out of time before 1 of the functions this one calls")), "{cut}");
+    assert!(cut.ends_with("// 2 of the 3 functions are left out, for the request ran out of time. Ask for them again: 0x401000 0x401000"), "{cut}");
+    assert_eq!(decompile(&mut client, json!({})), decompile(&mut Client::start(), json!({})));
+}
+
+#[test]
 fn edits_reach_every_view_and_outlive_the_server() {
     let edits = edits_dir();
     let mut client = Client::start_in(&edits);

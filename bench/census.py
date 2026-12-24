@@ -51,7 +51,7 @@ def decompile(recore: str, binary: str, addrs: list[str], edits: str) -> dict[st
     """Each function's C, by address, as one `decompile` call prints them after a `// 0x...` line,
     whose name may hold spaces. A function the decompiler failed on has the reason for its C,
     starting `failed: `."""
-    text = subprocess.run([recore, "decompile", binary, *addrs, "--timeout", "20"], capture_output=True, text=True, env={"RECORE_EDITS_DIR": edits, "PATH": "/usr/bin:/bin"}).stdout
+    text = subprocess.run([recore, "decompile", binary, *addrs, "--timeout", "20", "--deadline", "100000"], capture_output=True, text=True, env={"RECORE_EDITS_DIR": edits, "PATH": "/usr/bin:/bin"}).stdout
     parts = re.split(r"^// (0x[0-9a-f]+)(.*)$", text, flags=re.M)
     found = {}
     for i in range(1, len(parts) - 2, 3):
