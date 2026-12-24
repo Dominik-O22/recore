@@ -117,7 +117,7 @@
 	ret
 	.size switch_mm, . - switch_mm
 
-	.macro protected name, slot
+	.macro protected name, slot, store, local, load
 	function \name
 	sub	sp, sp, #48
 	str	x30, [x18], #8
@@ -126,9 +126,10 @@
 	mrs	x8, SP_EL0
 	ldr	x8, [x8, #1504]
 	str	x8, [sp, #24]
-	add	x0, sp, #8
+	\store
+	add	x0, sp, #\local
 	bl	fill
-	ldr	w0, [sp, #8]
+	\load
 	mrs	x8, SP_EL0
 	ldr	x8, [x8, #1504]
 	ldr	x9, [sp, #\slot]
@@ -142,9 +143,11 @@
 	.size \name, . - \name
 	.endm
 
-	protected with_canary, 24
+	protected with_canary, 24, "", 8, "ldr w0, [sp, #8]"
+	// A value of the canary's size right below it, whose address is taken.
+	protected value_below_canary, 24, "sdiv x1, x1, x2; str x1, [sp, #16]", 16, "ldr x0, [sp, #16]"
 	// What it compares is not what it saved.
-	protected other_slot, 16
+	protected other_slot, 16, "", 8, "ldr w0, [sp, #8]"
 
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps

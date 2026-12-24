@@ -75,6 +75,12 @@ fn a_stack_protector_and_a_shadow_call_stack_leave_nothing_but_the_program() {
 }
 
 #[test]
+fn a_value_below_the_canary_does_not_take_its_slot_for_an_element() {
+    let c = decompiled("value_below_canary");
+    assert!(says(&c, "fill(&") && !says(&c, "[2]") && !says(&c, "__stack_chk_fail"), "{c:#?}");
+}
+
+#[test]
 fn a_check_of_something_else_keeps_its_text() {
     let c = decompiled("other_slot");
     assert!(says(&c, "if (") && says(&c, "__stack_chk_fail();"), "{c:#?}");
