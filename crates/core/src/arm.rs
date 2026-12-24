@@ -766,7 +766,7 @@ impl Arch for Arm {
 
     /// Nothing branches into an `IT` block, so a new place to decode from is outside one.
     fn seek(decoder: &mut Decoder<'_>, offset: usize) {
-        (decoder.offset, decoder.it, decoder.run) = (offset, 0, 0..0);
+        (decoder.offset, decoder.it) = (offset, 0);
     }
 
     fn decode_next<'d>(decoder: &'d mut Decoder<'_>) -> Option<Decoded<&'d Insn>> {
