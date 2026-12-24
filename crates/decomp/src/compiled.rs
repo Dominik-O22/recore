@@ -13,11 +13,17 @@
 //! that could hold either of two parameters gets no name, because a wrong one cannot be told from a
 //! right one, and a type only where both have it.
 //!
+//! From version 1.25 pahole, which makes a kernel's BTF, leaves out a function whose parameters do
+//! not arrive where its prototype says. What it still lists has lost arguments only at its end. The
+//! kernel's embedded configuration has the version. pahole goes by name, so of a name that several
+//! functions have it says nothing of the others.
+//!
 //! A drop from a function that lists more arguments than fit in registers and still reads all
 //! eight is not seen.
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 
 use recore::Image;
 use recore::arguments::{Arguments, Registers, arguments, set_before};
@@ -35,6 +41,22 @@ const REACH: usize = 512;
 
 /// The most calls to a function looked at.
 const CALLERS: usize = 32;
+
+/// The first version of pahole that leaves out functions which take other arguments than their
+/// source lists, as `CONFIG_PAHOLE_VERSION` has it.
+const FILTERS: u32 = 125;
+
+/// The version of pahole that made the BTF of the kernel `image`, from the configuration a kernel
+/// built with `CONFIG_IKCONFIG` holds: a gzip file after `IKCFG_ST`.
+fn pahole_version(image: &Image) -> Option<u32> {
+    /// Larger than any kernel's configuration.
+    const LIMIT: u64 = 4 << 20;
+    let mark = b"IKCFG_ST";
+    let packed = image.sections.iter().find_map(|section| Some(&section.data[memchr::memmem::find(&section.data, mark)? + mark.len()..]))?;
+    let mut config = String::new();
+    flate2::read::GzDecoder::new(packed).take(LIMIT).read_to_string(&mut config).ok()?;
+    config.lines().find_map(|line| line.strip_prefix("CONFIG_PAHOLE_VERSION="))?.parse().ok()
+}
 
 /// The first `count` registers.
 fn first(count: usize) -> Registers {
@@ -71,6 +93,8 @@ pub struct Compiler<'a> {
     read: HashMap<u64, Arguments>,
     /// The first [`CALLERS`] calls to each function, by its entry.
     calls: OnceCell<HashMap<u64, Vec<u64>>>,
+    /// Whether pahole left out the functions that lost an argument before their last.
+    filtered: OnceCell<bool>,
 }
 
 /// A parameter as it is passed.
@@ -186,7 +210,7 @@ impl<'a> Compiler<'a> {
         pieces.sort_unstable();
         let fragments = analysis.functions.iter().filter_map(|function| Some((function.fragment_of?, function)));
         let fragments = fragments.flat_map(|(owner, function)| function.ranges.iter().map(move |&(start, end)| (owner, start, end))).collect();
-        Some(Compiler { image, analysis, fragments, pieces, reached: OnceCell::new(), read: HashMap::new(), calls: OnceCell::new() })
+        Some(Compiler { image, analysis, fragments, pieces, reached: OnceCell::new(), read: HashMap::new(), calls: OnceCell::new(), filtered: OnceCell::new() })
     }
 
     fn body(&self, entry: u64) -> Vec<(u64, u64)> {
@@ -306,6 +330,12 @@ impl<'a> Compiler<'a> {
         (is_alike && self.arguments(caller.addr).handed_on.iter().any(|call| call.site == site && call.registers & all == all)).then_some(caller)
     }
 
+    /// Whether the arguments that `function` lost are the last ones its source lists.
+    fn loses_the_last(&self, types: &Types, function: &Function) -> bool {
+        let is_filtered = || pahole_version(self.image).is_some_and(|version| version >= FILTERS);
+        *self.filtered.get_or_init(is_filtered) && types.functions.iter().filter(|other| other.name == function.name).count() == 1
+    }
+
     /// What the function at `function.addr` takes, whose name has the prototype in the source
     /// that `function` gives.
     pub fn prototype(&mut self, types: &'a Types, function: &'a Function) -> Compiled {
@@ -335,6 +365,18 @@ impl<'a> Compiler<'a> {
             // something else, so what a register holds has to be the same for fewer.
             left = left.max(count(self.calls_to(entry).iter().fold(first(registers), |every, &site| every & set_before(self.image, site))));
         }
+        if self.loses_the_last(types, function) {
+            let mut end = 0;
+            let kept = params.iter().take_while(|param| {
+                let start = end;
+                end += param.registers;
+                end <= left && param.fits(start, &taken)
+            });
+            let kept = kept.count();
+            if params[..kept].iter().map(|param| param.registers).sum::<usize>() == left {
+                return Compiled::As(Prototype { params: declared.params[..kept].to_vec(), ..declared.clone() });
+            }
+        }
         let Some(mut found) = candidates(&params, left, &taken) else { return Compiled::Unknown };
         for fewer in read..left {
             for (found, others) in found.iter_mut().zip(candidates(&params, fewer, &taken).unwrap_or_default()) {
@@ -359,6 +401,8 @@ impl<'a> Compiler<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use recore::image::{Format, Section};
 
     use super::*;
@@ -452,6 +496,29 @@ mod tests {
         // Every caller sets `x2`, for the function or for itself: with one argument `x0` could be
         // `thread`.
         assert_eq!(names(compiled(&POINTERS[..1], THREE, false)), ["", "", ""]);
+    }
+
+    #[test]
+    fn the_last_argument_is_the_lost_one_where_pahole_filtered() {
+        // `ldr x8, [x0]; str w1, [x0]; str x2, [x0]`: `cmd` or `arg`, then `arg` or `thread`.
+        let code = [POINTERS[0], 0xb900_0001, 0xf900_0002];
+        let names = |version: u32, code: &[u32], twice: bool| {
+            let (mut image, mut types) = kernel(code, THREE, false);
+            let mut config = flate2::write::GzEncoder::new(b"IKCFG_ST".to_vec(), flate2::Compression::fast());
+            write!(config, "CONFIG_ARM64=y\nCONFIG_PAHOLE_VERSION={version}\n").unwrap();
+            image.sections.push(Section { name: ".rodata".into(), addr: BASE + 0x1000, data: config.finish().unwrap(), file_offset: None, executable: false, writable: false });
+            if twice {
+                types.functions[0].name = "f".into();
+            }
+            let analysis = recore::analyze(&image);
+            names(Compiler::new(&image, &analysis, &types).unwrap().prototype(&types, types.function_at(ENTRY).unwrap()))
+        };
+        assert_eq!(names(125, &code, false), ["filp", "cmd", "arg"]);
+        assert_eq!(names(123, &code, false), ["filp", "", ""]);
+        // Two functions of the name, and pahole kept the prototype for one of them.
+        assert_eq!(names(125, &code, true), ["filp", "", ""]);
+        // `ldr x9, [x2]` loads from the third, so it is not `arg`.
+        assert_eq!(names(125, &POINTERS, false), ["filp", "", "thread"]);
     }
 
     #[test]
