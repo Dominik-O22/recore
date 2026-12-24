@@ -257,6 +257,12 @@ public:
   /// to be its output. It may mark trials of \e active as active, which then make the output,
   /// and says whether it did.
   virtual bool returnsNoValue(Funcdata &data,ParamActive &active) { return false; }
+  /// recore: called by ActionReturnRecovery once it has judged each trial of \e active at the
+  /// function's returns, before it picks the output from the ones marked active.
+  virtual void judgedReturns(Funcdata &data,ParamActive &active) {}
+  /// recore: called by ActionReturnRecovery once the trials of \e active that make up the function's
+  /// output are marked as used, before the returns are rewritten to pass it.
+  virtual void foundReturn(Funcdata &data,ParamActive &active) {}
   string getScopeDelimiter(void) const { return print->getScopeDelimiter(); }	///< Get the character string separating scope names
 #ifdef OPACTION_DEBUG
   void setDebugStream(ostream *s) { debugstream = s; }	///< Establish the debug console stream

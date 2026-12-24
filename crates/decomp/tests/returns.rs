@@ -1,4 +1,5 @@
-//! Whether a function returns a value, where only the code that calls it shows that it does.
+//! Whether a function returns a value, where only the code that calls it shows that it does, and
+//! which register it returns a double in.
 
 use std::path::Path;
 use std::process::Command;
@@ -6,7 +7,7 @@ use std::time::Duration;
 
 use recore::program::Program;
 use recore_decomp::isolate::{Options, Status, Worker, returning_callers};
-use recore_decomp::{Section, Session, Target, vendored_spec_dir};
+use recore_decomp::{Decompiled, Kind, Section, Session, Shape, Target, vendored_spec_dir};
 
 /// Whether the worker takes the function at 0x1010 of `code`, raw x86-64 code at 0x1000, for one
 /// that returns a value. Execution starts at 0x1000.
@@ -194,4 +195,46 @@ fn a_value_passed_to_a_call_that_never_comes_back_is_not_returned() {
     // A variadic function counts as declared, though the engine still looks for the arguments
     // past `fmt`.
     assert!(!returns_before_a_call_that_never_comes_back(Target::Aarch64, &code, Some(("panic", "extern void panic(char *fmt, ...);"))));
+}
+
+/// The function at 0x1000 of `code`, alone.
+fn alone(target: Target, code: &[u8]) -> Decompiled {
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), target, &[Section { addr: 0x1000, data: code, readonly: true, code: true }]).unwrap();
+    session.decompile(0x1000).unwrap()
+}
+
+const DOUBLE: Shape = Shape { kind: Kind::Float, size: 8 };
+
+/// `push rax; cvtss2sd xmm0, [rdi+4]; pop rax; ret`: `rax` is pushed to align the stack, and the
+/// function comes back with it as it was.
+#[test]
+fn a_double_is_returned_and_not_the_register_that_was_pushed_to_align_the_stack() {
+    let function = alone(Target::X86_64Gcc, &[0x50, 0xf3, 0x0f, 0x5a, 0x47, 0x04, 0x58, 0xc3]);
+    assert!(!function.c_text.contains("in_RAX"), "{}", function.c_text);
+    assert_eq!(function.return_shape, DOUBLE, "{}", function.c_text);
+}
+
+/// Nothing in these calculates with the value, so only the register says it is a double.
+#[test]
+fn a_double_that_is_loaded_or_a_constant_is_returned_as_one() {
+    // movsd xmm0, [rip+1]; ret; and the constant after it.
+    let mut constant = vec![0xf2, 0x0f, 0x10, 0x05, 0x01, 0x00, 0x00, 0x00, 0xc3];
+    constant.extend(504f64.to_le_bytes());
+    let function = alone(Target::X86_64Gcc, &constant);
+    assert!(function.c_text.contains("return 504.0;"), "{}", function.c_text);
+    // ldr d0, [x0, #8]; ret, which clears the upper half of q0.
+    let function = alone(Target::Aarch64, &arm64(&[0xfd40_0400, 0xd65f_03c0]));
+    assert_eq!(function.return_shape, DOUBLE, "{}", function.c_text);
+    // vldr d0, [r0, #8]; bx lr, where d0 is s0 and s1.
+    let function = alone(Target::Arm, &arm64(&[0xed90_0b02, 0xe12f_ff1e]));
+    assert_eq!(function.return_shape, DOUBLE, "{}", function.c_text);
+}
+
+/// `mulsd xmm0, xmm0; movsd [rdi], xmm0; ret` also stores what it returns, which its caller
+/// shows with `addsd xmm0, xmm0`. One that sets `xmm0` first with `xorps xmm0, xmm0` does not.
+#[test]
+fn a_double_the_function_also_stores_is_returned_where_a_caller_reads_it() {
+    let stores = [0xf2, 0x0f, 0x59, 0xc0, 0xf2, 0x0f, 0x11, 0x07, 0xc3];
+    assert!(one_decompilation_returns(&calling(&[0xf2, 0x0f, 0x58, 0xc0, 0xc3], &stores), &[0x1000]));
+    assert!(!one_decompilation_returns(&calling(&[0x0f, 0x57, 0xc0, 0xc3], &stores), &[0x1000]));
 }

@@ -1612,29 +1612,36 @@ void Heritage::guardReturnsOverlapping(const Address &addr,int4 size)
 {
   VarnodeData vData;
   list<PcodeOp *>::const_iterator iter,iterend;
+  Address loc = addr;
+  int4 left = size;
 
-  if (!fd->getFuncProto().getBiggestContainedOutput(addr, size, vData))
-    return;
-  Address truncAddr(vData.space,vData.offset);
-  ParamActive *active = fd->getActiveOutput();
-  active->registerTrial(truncAddr,vData.size);
-  int4 offset = (int4)(vData.offset - addr.getOffset());	// Number of least significant bytes to truncate
-  if (vData.space->isBigEndian())
-    offset = (size - vData.size) - offset;
-  iterend = fd->endOp(CPUI_RETURN);
-  for(iter=fd->beginOp(CPUI_RETURN);iter!=iterend;++iter) {
-    PcodeOp *op = *iter;
-    if (op->isDead()) continue;
-    if (op->getHaltType() != 0) continue; // Special halt points cannot take return values
-    Varnode *invn = fd->newVarnode(size,addr);
-    PcodeOp *subOp = fd->newOp(2,op->getAddr());
-    fd->opSetOpcode(subOp, CPUI_SUBPIECE);
-    fd->opSetInput(subOp,invn,0);
-    fd->opSetInput(subOp,fd->newConstant(4, offset),1);
-    fd->opInsertBefore(subOp, op);
-    Varnode *retVal = fd->newVarnodeOut(vData.size,truncAddr,subOp);
-    invn->setActiveHeritage();
-    fd->opInsertInput(op,retVal,op->numInput());
+  // recore: every output register the range holds, where upstream takes one. 32-bit ARM returns a
+  // double in d0, whose halves s0 and s1 are the registers the convention lists.
+  while(left > 0 && fd->getFuncProto().getBiggestContainedOutput(loc, left, vData)) {
+    Address truncAddr(vData.space,vData.offset);
+    ParamActive *active = fd->getActiveOutput();
+    active->registerTrial(truncAddr,vData.size);
+    int4 offset = (int4)(vData.offset - addr.getOffset());	// Number of least significant bytes to truncate
+    int4 next = offset + vData.size;
+    if (vData.space->isBigEndian())
+      offset = (size - vData.size) - offset;
+    iterend = fd->endOp(CPUI_RETURN);
+    for(iter=fd->beginOp(CPUI_RETURN);iter!=iterend;++iter) {
+      PcodeOp *op = *iter;
+      if (op->isDead()) continue;
+      if (op->getHaltType() != 0) continue; // Special halt points cannot take return values
+      Varnode *invn = fd->newVarnode(size,addr);
+      PcodeOp *subOp = fd->newOp(2,op->getAddr());
+      fd->opSetOpcode(subOp, CPUI_SUBPIECE);
+      fd->opSetInput(subOp,invn,0);
+      fd->opSetInput(subOp,fd->newConstant(4, offset),1);
+      fd->opInsertBefore(subOp, op);
+      Varnode *retVal = fd->newVarnodeOut(vData.size,truncAddr,subOp);
+      invn->setActiveHeritage();
+      fd->opInsertInput(op,retVal,op->numInput());
+    }
+    loc = addr + next;
+    left = size - next;
   }
 }
 

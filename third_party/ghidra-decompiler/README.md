@@ -70,6 +70,17 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   that register's trial active, so the function returns a value in the same decompilation.
   Upstream has no way to take what the callers show. Marked with `recore:` comments.
 
+- `cpp/architecture.hh` and `cpp/coreaction.cc`, `Architecture::judgedReturns` and
+  `Architecture::foundReturn`: virtual methods that `ActionReturnRecovery` calls before and after
+  it picks the output from the registers at a function's returns, and that do nothing in the
+  engine. `crates/decomp` rules out a register the function gives back as it was in the first, and
+  in the second types what is in a float register as a float. Marked with `recore:` comments.
+
+- `cpp/heritage.cc`, `Heritage::guardReturnsOverlapping`: takes every output register that a
+  wider one holds, where upstream takes one. 32-bit ARM returns a double in `d0`, and upstream
+  kept only its lower half, `s0`. `Funcdata::onlyOpUse` in `cpp/funcdata_varnode.cc` counts the
+  other half at the same return as no other use of the value. Marked with `recore:` comments.
+
 - `cpp/funcdata_varnode.cc`, `Funcdata::onlyOpUse`: a value that reaches one of the function's
   returns is still taken for what it returns when a call that never returns, to a function
   whose prototype is not locked, also reads it. Upstream counts any call that reads the value

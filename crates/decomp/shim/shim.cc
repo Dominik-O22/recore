@@ -564,6 +564,9 @@ class SectionArchitecture : public SleighArchitecture {
   bool returnsNoValue(Funcdata &data, ParamActive &active) override {
     return returns_no_value && returns_no_value(data, active);
   }
+
+  void judgedReturns(Funcdata &data, ParamActive &active) override;
+  void foundReturn(Funcdata &data, ParamActive &active) override;
 };
 
 void fail(char *err, size_t errlen, const string &message) {
@@ -626,9 +629,9 @@ struct RdSession {
   set<uint64_t> returns_like;
   // The function rd_callers named and the calls to it it gave, for its next decompilation.
   pair<uint64_t, vector<uint64_t>> callers;
-  // How many bytes of the result register the callers of each function read, of those whose
-  // callers were read: 0 where none reads it.
-  map<uint64_t, int4> read_by_callers;
+  // How many bytes of a result register, by its offset, the callers of each function read, of those
+  // whose callers were read: 0 where none reads it.
+  map<pair<uint64_t, uintb>, int4> read_by_callers;
   // Whether the function being decompiled returns what its callers read, not what its code shows.
   bool result_from_callers = false;
   // The registers rd_keep_registers named for each function.
@@ -2337,12 +2340,12 @@ static int4 bytes_read_after(RdSession *session, uint64_t call, const VarnodeDat
   return 0;
 }
 
-// How many low bytes of `result`, the register the default convention returns an integer in, the
+// How many low bytes of `result`, a register the default convention returns a value in, the
 // callers of the function at `function` read after their calls to it, as `bytes_read_after`
 // decides it for the calls rd_callers gave: 0 if none reads it, or none were given. Reading stops
 // once a caller reads `enough`. Each function's callers are read once a session.
 static int4 bytes_callers_read(RdSession *session, uint64_t function, const VarnodeData &result, int4 enough) {
-  auto known = session->read_by_callers.find(function);
+  auto known = session->read_by_callers.find({function, result.offset});
   if (known != session->read_by_callers.end()) return known->second;
   if (session->callers.first != function) return 0;
   // The callers' code is read whole, as it is outside a decompilation: see SectionImage::hidden.
@@ -2353,23 +2356,25 @@ static int4 bytes_callers_read(RdSession *session, uint64_t function, const Varn
   for (size_t i = 0; i < session->callers.second.size() && bytes < enough; ++i)
     bytes = max(bytes, bytes_read_after(session, session->callers.second[i], result, emit));
   session->image->current = current;
-  session->read_by_callers[function] = bytes;
+  session->read_by_callers[{function, result.offset}] = bytes;
   return bytes;
 }
 
-// The register the default convention returns a pointer-sized integer in, and in `whole` whether
-// it also passes an argument. Where it does, a result narrower than it would have the engine split
-// the argument the function takes there into pieces, and type neither as a pointer.
-static bool result_register(Architecture *arch, VarnodeData &result, bool &whole) {
-  PrototypePieces integer;
-  integer.model = arch->defaultfp;
-  integer.outtype = arch->types->getBase(arch->types->getSizeOfPointer(), TYPE_INT);
-  integer.firstVarArgSlot = -1;
+// The register the default convention returns a pointer-sized integer in, or a double, and in `whole`
+// whether it also passes an argument. Where it does, an integer narrower than it would have the
+// engine split the argument the function takes there into pieces, and type neither as a pointer.
+static bool result_register(Architecture *arch, type_metatype kind, VarnodeData &result, bool &whole) {
+  // 32-bit x86 returns a double in ten bytes of x87, and ARM in two registers.
+  if (kind == TYPE_FLOAT && arch->types->getSizeOfPointer() < 8) return false;
+  PrototypePieces pieces;
+  pieces.model = arch->defaultfp;
+  pieces.outtype = arch->types->getBase(kind == TYPE_FLOAT ? 8 : arch->types->getSizeOfPointer(), kind);
+  pieces.firstVarArgSlot = -1;
   vector<ParameterPieces> storage;
-  arch->defaultfp->assignParameterStorage(integer, storage, true);
+  arch->defaultfp->assignParameterStorage(pieces, storage, true);
   if (storage.empty() || storage[0].addr.isInvalid() || storage[0].addr.getSpace()->getType() != IPTR_PROCESSOR) return false;
-  result = {storage[0].addr.getSpace(), storage[0].addr.getOffset(), (uint4)integer.outtype->getSize()};
-  whole = arch->defaultfp->possibleInputParam(storage[0].addr, result.size);
+  result = {storage[0].addr.getSpace(), storage[0].addr.getOffset(), (uint4)pieces.outtype->getSize()};
+  whole = kind != TYPE_FLOAT && arch->defaultfp->possibleInputParam(storage[0].addr, result.size);
   return true;
 }
 
@@ -2415,16 +2420,140 @@ static bool leaves_as_found(Funcdata &fd, ParamActive &active, int4 index) {
   return true;
 }
 
-// Called where the engine found no value returned in the code of `fd`. If a caller reads the
-// result register after a call to it, makes that register the output: as wide as the widest read,
+// Whether on some path `vn` is what the register at `low` held as the function was entered.
+static bool may_be_entry_value(const Varnode *vn, const Address &low, set<const Varnode *> &seen) {
+  if (!seen.insert(vn).second) return false;
+  if (vn->isInput()) return vn->getAddr() == low;
+  if (!vn->isWritten()) return false;
+  const PcodeOp *op = vn->getDef();
+  switch (op->code()) {
+    case CPUI_INDIRECT:
+    case CPUI_COPY:
+      return may_be_entry_value(op->getIn(0), low, seen);
+    case CPUI_SUBPIECE:
+      return op->getIn(1)->getOffset() == 0 && may_be_entry_value(op->getIn(0), low, seen);
+    case CPUI_MULTIEQUAL:
+      for (int4 i = 0; i < op->numInput(); ++i)
+        if (may_be_entry_value(op->getIn(i), low, seen)) return true;
+      return false;
+    default:
+      return false;
+  }
+}
+
+// A register that passes no argument holds nothing the function's caller put there for it, so a
+// function that comes back with it as it was on one path returns nothing in it on the others.
+// x86-64 code pushes `rax` to align the stack and pops it before it returns a double in `xmm0`.
+void SectionArchitecture::judgedReturns(Funcdata &fd, ParamActive &active) {
+  for (int4 i = 0; i < active.getNumTrials(); ++i) {
+    ParamTrial &trial(active.getTrial(i));
+    if (!trial.isActive() || trial.getAddress().isBigEndian() || defaultfp->possibleInputParam(trial.getAddress(), trial.getSize())) continue;
+    set<const Varnode *> seen;
+    for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op) {
+      if ((*op)->isDead() || (*op)->getHaltType() != 0 || trial.getSlot() >= (*op)->numInput()) continue;
+      if (may_be_entry_value((*op)->getIn(trial.getSlot()), trial.getAddress(), seen)) {
+        trial.markInactive();
+        break;
+      }
+    }
+  }
+}
+
+// Has each return of `fd` pass the low `bytes` of what it held for `trial`, which are at `low`, as
+// the engine's own guard does for storage wider than any output.
+static void narrow_result(Funcdata &fd, ParamTrial &trial, const Address &low, int4 bytes) {
+  for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op) {
+    if ((*op)->isDead() || (*op)->getHaltType() != 0 || trial.getSlot() >= (*op)->numInput()) continue;
+    PcodeOp *piece = fd.newOp(2, (*op)->getAddr());
+    fd.opSetOpcode(piece, CPUI_SUBPIECE);
+    fd.opSetInput(piece, (*op)->getIn(trial.getSlot()), 0);
+    fd.opSetInput(piece, fd.newConstant(4, 0), 1);
+    fd.opInsertBefore(piece, *op);
+    Varnode *out = fd.newVarnodeOut(bytes, low, piece);
+    out->setWriteMask();  // not a write for the SSA to account for
+    fd.opSetInput(*op, out, trial.getSlot());
+  }
+  trial.setAddress(low, bytes);
+}
+
+// How many of the low bytes of `vn` its code can set to anything but zero. 0 for a zero, and for a
+// value met before.
+static int4 bytes_set(const Varnode *vn, set<const Varnode *> &seen) {
+  if (!seen.insert(vn).second) return 0;
+  if (vn->isConstant()) return vn->getOffset() == 0 ? 0 : vn->getOffset() >> 32 == 0 ? 4 : 8;
+  if (!vn->isWritten()) return vn->getSize();
+  const PcodeOp *op = vn->getDef();
+  switch (op->code()) {
+    case CPUI_COPY:
+    case CPUI_INT_ZEXT:
+      return bytes_set(op->getIn(0), seen);
+    case CPUI_SUBPIECE:
+      return op->getIn(1)->getOffset() == 0 ? min(vn->getSize(), bytes_set(op->getIn(0), seen)) : vn->getSize();
+    case CPUI_PIECE: {
+      int4 high = bytes_set(op->getIn(0), seen);
+      return high == 0 ? bytes_set(op->getIn(1), seen) : op->getIn(1)->getSize() + high;
+    }
+    case CPUI_MULTIEQUAL: {
+      int4 most = 0;
+      for (int4 i = 0; i < op->numInput(); ++i) most = max(most, bytes_set(op->getIn(i), seen));
+      return most;
+    }
+    default:
+      return vn->getSize();
+  }
+}
+
+// A value returned in a float register is a float, also where nothing in the function calculates
+// with it, as where it is loaded or a constant. A double or a float in a wider register leaves zeros
+// above it, as every write to `d0` or `s0` does on arm64, and the function returns what is below them.
+void SectionArchitecture::foundReturn(Funcdata &fd, ParamActive &active) {
+  // The pieces of the register, from its low end, each with how many bytes the code can set.
+  vector<pair<ParamTrial *, int4>> pieces;
+  int4 size = 0;
+  for (int4 i = 0; i < active.getNumTrials(); ++i) {
+    ParamTrial &trial(active.getTrial(i));
+    if (!trial.isUsed()) continue;
+    if (trial.getEntry() == nullptr || trial.getEntry()->getType() != TYPECLASS_FLOAT || trial.getAddress().isBigEndian()) return;
+    int4 most = 0;
+    set<const Varnode *> seen;
+    for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op)
+      if (!(*op)->isDead() && (*op)->getHaltType() == 0 && trial.getSlot() < (*op)->numInput()) most = max(most, bytes_set((*op)->getIn(trial.getSlot()), seen));
+    pieces.push_back({&trial, most});
+    size += trial.getSize();
+  }
+  if (pieces.empty()) return;
+  // Nothing but zeros is taken for a double, the more common of the two.
+  bool zero = all_of(pieces.begin(), pieces.end(), [](const pair<ParamTrial *, int4> &piece) { return piece.second == 0; });
+  int4 least = zero ? 8 : 4;
+  while (pieces.size() > 1 && pieces.back().second == 0 && size - pieces.back().first->getSize() >= least) {
+    size -= pieces.back().first->getSize();
+    pieces.back().first->markNoUse();
+    pieces.pop_back();
+  }
+  ParamTrial &first(*pieces[0].first);
+  if (pieces.size() == 1) {
+    int4 bytes = max(least, pieces[0].second <= 4 ? 4 : pieces[0].second <= 8 ? 8 : size);
+    if (bytes < size) narrow_result(fd, first, first.getAddress(), bytes);
+    size = min(size, bytes);
+  }
+  if (size != 4 && size != 8) return;
+  ParameterPieces piece;
+  piece.addr = first.getAddress();
+  piece.type = types->getBase(size, TYPE_FLOAT);
+  piece.flags = 0;
+  fd.getFuncProto().setOutput(piece);
+}
+
+// If a caller of `fd` reads the register that a result of `kind`, an integer or a double, comes back
+// in after a call to it, makes that register the output: as wide as the widest read,
 // or the whole register where it also passes an argument, and no wider than the part of it the
 // function's code holds. It marks the register's trial in `active` and says it did. Where no
 // return could pass the value, it sets the output of the prototype instead.
-static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamActive &active) {
+static bool returns_in_register(RdSession *session, Funcdata &fd, ParamActive &active, type_metatype kind) {
   Architecture *arch = session->arch;
   VarnodeData result;
   bool whole;
-  if (!result_register(arch, result, whole)) return false;
+  if (!result_register(arch, kind, result, whole)) return false;
   bool big = result.space->isBigEndian();
   // The trial that holds the low end of the register, if the function's code touches it.
   int4 index = 0;
@@ -2434,6 +2563,9 @@ static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamAct
     if (at.getSpace() == result.space && (big ? at.getOffset() + trial.getSize() == result.offset + result.size : at.getOffset() == result.offset)) break;
   }
   bool returns = any_of(fd.beginOp(CPUI_RETURN), fd.endOp(CPUI_RETURN), [](PcodeOp *op) { return !op->isDead() && op->getHaltType() == 0; });
+  // Most functions never name a float register, and reading the callers of each would cost more
+  // than the few that pass on a callee's float are worth.
+  if (kind == TYPE_FLOAT && (!returns || index == active.getNumTrials())) return false;
   // A function that leaves the register as it found it returns nothing there, whatever a caller
   // does with it after the call: a compiler that sees the callee knows that, and keeps using its
   // own value. Where the register also passes an argument, this takes a function that returns
@@ -2441,7 +2573,7 @@ static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamAct
   if (returns && leaves_as_found(fd, active, index)) return false;
   int4 bytes = bytes_callers_read(session, session->offset(fd.getAddress()), result, whole ? 1 : (int4)result.size);
   if (bytes == 0) return false;
-  if (whole) bytes = result.size;
+  if (whole || (kind == TYPE_FLOAT && bytes != 4)) bytes = result.size;
   Address low(result.space, big ? result.offset + result.size - bytes : result.offset);
   session->result_from_callers = true;
   if (!returns) {
@@ -2469,24 +2601,15 @@ static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamAct
       if (!(*op)->isDead() && (*op)->getHaltType() == 0 && (*op)->numInput() == slot) fd.opInsertInput(*op, fd.newVarnode(bytes, low), slot);
   }
   ParamTrial &trial(active.getTrial(index));
-  if (trial.getSize() > bytes) {
-    // Each return passes the low bytes of what it held, as the engine's own guard does for
-    // storage wider than any output.
-    for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op) {
-      if ((*op)->isDead() || (*op)->getHaltType() != 0 || trial.getSlot() >= (*op)->numInput()) continue;
-      PcodeOp *piece = fd.newOp(2, (*op)->getAddr());
-      fd.opSetOpcode(piece, CPUI_SUBPIECE);
-      fd.opSetInput(piece, (*op)->getIn(trial.getSlot()), 0);
-      fd.opSetInput(piece, fd.newConstant(4, 0), 1);
-      fd.opInsertBefore(piece, *op);
-      Varnode *out = fd.newVarnodeOut(bytes, low, piece);
-      out->setWriteMask();  // not a write for the SSA to account for
-      fd.opSetInput(*op, out, trial.getSlot());
-    }
-    trial.setAddress(low, bytes);
-  }
+  if (trial.getSize() > bytes) narrow_result(fd, trial, low, bytes);
   trial.markActive();
   return true;
+}
+
+// Called where the engine found no value returned in the code of `fd`: looks for one its callers
+// read, as `returns_in_register` does.
+static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamActive &active) {
+  return returns_in_register(session, fd, active, TYPE_INT) || returns_in_register(session, fd, active, TYPE_FLOAT);
 }
 
 // Gives the calls to the function at `function` from other functions that come back, `count` of
@@ -2501,9 +2624,11 @@ void rd_callers(RdSession *session, uint64_t function, const uint64_t *calls, si
 int rd_callers_read(RdSession *session, uint64_t function) {
   bool read = false;
   guarded(nullptr, 0, [&] {
-    VarnodeData result;
-    bool whole;
-    read = result_register(session->arch, result, whole) && bytes_callers_read(session, function, result, whole ? 1 : (int4)result.size) > 0;
+    for (type_metatype kind : {TYPE_INT, TYPE_FLOAT}) {
+      VarnodeData result;
+      bool whole;
+      read = read || (result_register(session->arch, kind, result, whole) && bytes_callers_read(session, function, result, whole ? 1 : (int4)result.size) > 0);
+    }
   });
   return read;
 }
