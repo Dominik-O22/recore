@@ -150,7 +150,8 @@
 	protected other_slot, 16, "", 8, "ldr w0, [sp, #8]"
 
 	// As GCC has it, which clears the register of the canary before the function returns.
-	function with_gcc_canary
+	.macro protected_by_gcc name, last, load
+	function \name
 	sub	sp, sp, #48
 	mrs	x1, SP_EL0
 	stp	x29, x30, [sp, #32]
@@ -160,18 +161,23 @@
 	mov	x2, #0
 	add	x0, sp, #8
 	bl	fill
+	\last
 	mrs	x0, SP_EL0
 	ldr	x2, [sp, #24]
 	ldr	x1, [x0, #1384]
 	subs	x2, x2, x1
 	mov	x1, #0
 	b.ne	1f
-	ldr	w0, [sp, #8]
+	\load
 	ldp	x29, x30, [sp, #32]
 	add	sp, sp, #48
 	ret
 1:	bl	__stack_chk_fail
-	.size with_gcc_canary, . - with_gcc_canary
+	.size \name, . - \name
+	.endm
+
+	protected_by_gcc with_gcc_canary, "", "ldr w0, [sp, #8]"
+	protected_by_gcc returns_nothing, "bl compare_exchange", ""
 
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps

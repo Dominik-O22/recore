@@ -78,6 +78,7 @@ fn a_stack_protector_and_a_shadow_call_stack_leave_nothing_but_the_program() {
 fn what_a_stack_protector_leaves_in_registers_is_no_argument_and_no_result() {
     let c = decompiled("with_gcc_canary");
     assert_eq!(c[2..], ["undefined4 auStack_28 [4];", "fill(auStack_28);", "return auStack_28[0];", "}"]);
+    assert_eq!(decompiled("returns_nothing")[0], "void returns_nothing(void)");
 }
 
 #[test]

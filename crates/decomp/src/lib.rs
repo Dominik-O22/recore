@@ -750,6 +750,7 @@ impl Session {
                 Fold::AtomicLoad => (ffi::RD_FOLD_ATOMIC_LOAD, 0),
                 Fold::AtomicStore(word) => (ffi::RD_FOLD_ATOMIC_STORE, word),
                 Fold::Canary(word) => (ffi::RD_FOLD_CANARY, word),
+                Fold::CanaryRegister(register) => (ffi::RD_FOLD_CANARY_REGISTER, register),
                 Fold::OpensUserAccess => (ffi::RD_FOLD_OPENS_USER_ACCESS, 0),
                 Fold::ClosesUserAccess => (ffi::RD_FOLD_CLOSES_USER_ACCESS, 0),
             };

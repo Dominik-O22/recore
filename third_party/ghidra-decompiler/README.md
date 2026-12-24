@@ -80,6 +80,11 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   agree, and remove the comparison that notices another processor's write. `PrintC` prints
   `/* atomic */` after the store. Marked with `recore:` comments.
 
+- `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
+  `AncestorRealistic::enterNode`: a register that a stack protector used holds nothing that a
+  call takes or the function returns, once `crates/decomp` has folded the protector away. The
+  virtual method says no in the engine. Marked with `recore:` comments.
+
 - `cpp/funcdata_varnode.cc`, `Funcdata::onlyOpUse`: a value that reaches one of the function's
   returns is still taken for what it returns when a call that never returns, to a function
   whose prototype is not locked, also reads it. Upstream counts any call that reads the value

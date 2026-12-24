@@ -74,6 +74,7 @@ enum : uint32_t {
   RD_FOLD_CANARY,
   RD_FOLD_OPENS_USER_ACCESS,
   RD_FOLD_CLOSES_USER_ACCESS,
+  RD_FOLD_CANARY_REGISTER,
 };
 
 // Pointers stay valid until the next call on the same session.
@@ -235,7 +236,9 @@ class SectionImage : public LoadImage {
   uint4 first_operation = 0;
   // The loads and the stores that atomic operations are made of.
   unordered_set<uint64_t> atomic_loads, atomic_stores;
-  // The instructions of each function's stack protector, all in `reads_as`.
+  // The registers that instructions of a stack protector leave without a value of the program's.
+  unordered_map<uint64_t, uint32_t> left_over;
+  // The instructions of each function's stack protector, in `reads_as` or `left_over`.
   unordered_map<uint64_t, vector<uint64_t>> canaries;
   // The addresses that `reads_as` is decoded at: those of its instructions with this bit turned
   // over, where no image has code. The engine keeps what it decoded by address, and the listing
@@ -375,10 +378,12 @@ class Placed : public PcodeEmit {
   void dump(const Address &, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override { out.dump(at, opc, outvar, vars, isize); }
 };
 
-// The operations an idiom can read as, which come after the processor's own. The last stands
-// before the load of an atomic operation and is not printed: see Heritage::guardAtomicLoads.
-static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "atomic_load"};
-enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, ATOMIC_LOAD };
+// The operations an idiom can read as, which come after the processor's own. The last two are
+// not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
+// The other sets a register that a stack protector leaves without a value of the program's: see
+// AncestorRealistic::enterNode.
+static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "atomic_load", "left_over"};
+enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, ATOMIC_LOAD, LEFT_OVER };
 
 // The translator, which decodes what the image lets the function being decompiled see.
 class SectionSleigh : public Sleigh {
@@ -401,6 +406,13 @@ class SectionSleigh : public Sleigh {
         VarnodeData index = {getConstantSpace(), image.first_operation + operation->second, 4};
         emit.dump(addr, CPUI_CALLOTHER, nullptr, &index, 1);
         if (operation->second != ATOMIC_LOAD) return 4;
+      }
+      auto left = image.left_over.find(at);
+      if (left != image.left_over.end()) {
+        VarnodeData value = getRegister("x" + to_string(left->second));
+        VarnodeData index = {getConstantSpace(), image.first_operation + LEFT_OVER, 4};
+        emit.dump(addr, CPUI_CALLOTHER, &value, &index, 1);
+        return 4;
       }
       if (image.reads_as.count(at) != 0) {
         Placed placed(emit, addr);
@@ -624,6 +636,9 @@ class SectionArchitecture : public SleighArchitecture {
 
   bool isAtomicLoad(const PcodeOp *op) const override {
     return !image->atomic_loads.empty() && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
+  }
+  bool isLeftOver(const PcodeOp *op) const override {
+    return !image->left_over.empty() && image->left_over.count(op->getAddr().getOffset()) != 0;
   }
   bool isAtomicStore(const PcodeOp *op) const override {
     if (image->atomic_stores.empty() || image->atomic_stores.count(op->getAddr().getOffset()) == 0) return false;
@@ -1335,6 +1350,11 @@ static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
     for (auto it = fd->beginOpMain(at); it != fd->endOpMain(at); ++it) {
       PcodeOp *op = it->second;
       if (op->isDead() || op->isMarker()) continue;
+      if (image.left_over.count(part) != 0) {
+        HighVariable *left = op->getOut() == nullptr ? nullptr : op->getOut()->getHigh();
+        hidden.push_back({op, left != nullptr && left->numInstances() == 1 ? left->getSymbol() : nullptr});
+        continue;
+      }
       const Varnode *slot = op->getOut();
       if (slot == nullptr || slot->getSpace()->getType() != IPTR_SPACEBASE || op->code() != CPUI_COPY) return false;
       Symbol *symbol = slot->getHigh()->getSymbol();
@@ -1353,7 +1373,7 @@ static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
   for (const auto &store : hidden) {
     fd->opMarkNonPrinting(store.first);
     // The printer declares no variable without a name.
-    scope->renameSymbol(store.second, "");
+    if (store.second != nullptr) scope->renameSymbol(store.second, "");
   }
   return true;
 }
@@ -1864,6 +1884,10 @@ void rd_fold(RdSession *session, uint64_t function, uint64_t addr, uint32_t kind
     case RD_FOLD_ATOMIC_STORE:
       image.atomic_stores.insert(addr);
       break;
+    case RD_FOLD_CANARY_REGISTER:
+      image.canaries[function].push_back(addr);
+      image.left_over[addr] = word;
+      return;
     case RD_FOLD_CANARY:
       image.canaries[function].push_back(addr);
       break;
@@ -3590,7 +3614,10 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       }
       if (apart == nullptr || !hide_folded(session, addr, fd)) {
         // The slot holds something else too, so the function keeps its text.
-        for (uint64_t part : canary) session->image->reads_as.erase(part);
+        for (uint64_t part : canary) {
+          session->image->reads_as.erase(part);
+          session->image->left_over.erase(part);
+        }
         session->image->canaries.erase(addr);
         if (apart != nullptr) {
           arch->clearAnalysis(fd);
