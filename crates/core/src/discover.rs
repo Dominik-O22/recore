@@ -19,7 +19,7 @@ struct Region<'a> {
     /// Per byte, the length of the decoded instruction that begins there, or zero.
     insn_len: Vec<u8>,
     /// Per byte, what is known about the address: [`FOLLOWS_BREAK`], [`ASKED_AS_START`],
-    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`], [`IN_SYMBOL`], [`TRANSFERS`] and [`PADS`].
+    /// [`REFERENCED`], [`IN_TABLE`], [`MARKED_DATA`], [`IN_SYMBOL`], [`STEERS`] and [`PADS`].
     /// One array, so that looking up a call's target touches one place in memory.
     flags: Vec<u8>,
     /// Per page, the time `insn_len` or a [`FOLLOWS_BREAK`] flag last changed in it, on the
@@ -51,8 +51,9 @@ const MARKED_DATA: u8 = 16;
 /// The address lies strictly inside a function an ELF symbol gives a size, where only what the
 /// file says starts another: a symbol or an unwind frame, or a call from outside the symbol.
 const IN_SYMBOL: u8 = 32;
-/// The instruction decoded here transfers control.
-const TRANSFERS: u8 = 64;
+/// The instruction decoded here transfers control, or may, or decides how others do: see
+/// [`Arch::hangs_on_code_before`].
+const STEERS: u8 = 64;
 /// The instruction decoded here is padding.
 const PADS: u8 = 128;
 
@@ -148,7 +149,7 @@ impl Region<'_> {
     }
 }
 
-/// What discovery decoded of one section: enough to step over an instruction that transfers no
+/// What discovery decoded of one section: enough to step over an instruction that steers no
 /// control without decoding it again.
 pub struct Marks {
     addr: u64,
@@ -162,11 +163,11 @@ impl Marks {
     }
 
     /// The length of the instruction decoded at `addr`, which this covers, and whether it is
-    /// padding, unless it transfers control.
+    /// padding, unless it steers control.
     pub fn plain_insn(&self, addr: u64) -> Option<(u8, bool)> {
         let at = (addr - self.addr) as usize;
         let len = *self.insn_len.get(at)?;
-        (len != 0 && self.flags[at] & TRANSFERS == 0).then(|| (len, self.flags[at] & PADS != 0))
+        (len != 0 && self.flags[at] & STEERS == 0).then(|| (len, self.flags[at] & PADS != 0))
     }
 }
 
@@ -596,10 +597,13 @@ impl<'a, A: Arch> Explorer<'a, A> {
                 if A::CALL_MAY_BE_FAR_JUMP && !speculative && trusted && A::branches_reach_far(insn) {
                     self.branches_reach_far = true;
                 }
-                if !A::FLOW_READS_STATE && A::is_padding(insn) {
-                    self.regions[index].flags[offset] |= PADS;
-                }
                 let Some(flow) = A::flow(insn, &state, self.image) else {
+                    if A::hangs_on_code_before(insn) {
+                        self.regions[index].flags[offset] |= STEERS;
+                    }
+                    if A::is_padding(insn) {
+                        self.regions[index].flags[offset] |= PADS;
+                    }
                     if let Some((base, data)) = A::based_data_address(insn, &state) {
                         let from_image_base = self.image.base != 0 && base == self.image.base;
                         if from_image_base {
@@ -642,7 +646,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     A::step(&mut state, insn);
                     continue;
                 };
-                self.regions[index].flags[offset] |= TRANSFERS;
+                self.regions[index].flags[offset] |= STEERS;
                 // A call or jump through a variable reads it, as an instruction that loads it
                 // does. An import's slot is reported with the call instead.
                 if let Flow::CallIndirect(Some(slot)) | Flow::JumpIndirect(Some(slot)) = flow

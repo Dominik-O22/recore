@@ -92,6 +92,16 @@ impl A32 {
         self.addr + 8
     }
 
+    /// Whether the instruction may go elsewhere than a branch to a label does: what writes PC names
+    /// it as its destination, or in its list of registers, but for UDF.
+    fn may_leave(self) -> bool {
+        match self.word >> 25 & 7 {
+            0b100 => self.word >> PC & 1 != 0,
+            0b101..=0b111 => false,
+            _ => self.rd() == PC || self.word & 0x0FF0_00F0 == 0x07F0_00F0,
+        }
+    }
+
     /// `B`, `BL` and `BLX` to a label, which goes to Thumb code at a halfword.
     pub(crate) fn direct(self) -> Option<(u64, Transfer)> {
         if self.word >> 25 & 7 != 0b101 {
@@ -592,13 +602,7 @@ fn flow_a32(insn: A32, state: &State) -> Option<Flow> {
         });
     }
     let word = insn.word;
-    // What writes PC names it as its destination, or in its list of registers, but for UDF.
-    let may_leave = match word >> 25 & 7 {
-        0b100 => word >> PC & 1 != 0,
-        0b101..=0b111 => false,
-        _ => insn.rd() == PC || word & 0x0FF0_00F0 == 0x07F0_00F0,
-    };
-    if insn.condition() == 15 || !may_leave {
+    if insn.condition() == 15 || !insn.may_leave() {
         return None;
     }
     // UDF, which traps.
@@ -794,6 +798,15 @@ impl Arch for Arm {
             return if calls { Some(Flow::Call(u64::from(value))) } else { (!insn.conditional).then_some(Flow::Jump(u64::from(value))) };
         }
         Thumb::flow(insn, state, image)
+    }
+
+    /// In A32 code, a jump that runs only when a condition holds, which goes through a table
+    /// where a compare before it bounds the index.
+    fn hangs_on_code_before(insn: &Insn) -> bool {
+        match insn {
+            Insn::A32(insn) => insn.conditional() && insn.may_leave(),
+            Insn::Thumb(insn) => insn.in_block(),
+        }
     }
 
     /// A pointer to code: to Thumb code with the Thumb bit, to A32 code at a word without it.

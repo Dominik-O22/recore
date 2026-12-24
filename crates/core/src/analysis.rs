@@ -73,15 +73,14 @@ fn code_pieces(start: u64, end: u64, tables: &[(u64, u64)]) -> impl Iterator<Ite
 
 /// One instruction, or bytes that are none, on the way through a function.
 enum Step<I> {
-    /// One that discovery decoded and that transfers no control, up to `next`.
+    /// One that discovery decoded and that steers no control, up to `next`.
     Plain { next: u64, padding: bool },
     Decoded(Decoded<I>),
 }
 
 /// Goes through `bytes`, which are loaded at `from`, decoding what `marks` does not say is plain.
-/// Where flow depends on what the registers hold, every instruction before has to be seen.
 fn steps<'a, A: Arch>(image: &'a Image, bytes: &'a [u8], from: u64, marks: &'a [Marks]) -> impl Iterator<Item = Step<A::Insn>> + 'a {
-    let marks = marks.iter().find(|marks| !A::FLOW_READS_STATE && marks.covers(from));
+    let marks = marks.iter().find(|marks| marks.covers(from));
     let mut decoder = A::decoder(image, bytes, from);
     let (mut offset, mut moved) = (0, false);
     std::iter::from_fn(move || {
@@ -112,7 +111,9 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
             return function;
         };
         let bytes = &bytes[..bytes.len().min((to - from) as usize)];
-        let mut state = A::State::default();
+        // Where the last control transfer left off. The state only matters for resolving slots, so
+        // a fresh one from there is enough for a linear pass.
+        let mut since = from;
         for step in steps::<A>(image, bytes, from, marks) {
             let decoded = match step {
                 Step::Plain { next, padding } => {
@@ -129,21 +130,21 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
             if !A::is_padding(&insn) {
                 body_end = decoded.next_addr();
             }
-            match A::flow(&insn, &state, image) {
-                Some(flow) => {
-                    let flow = match flow {
-                        Flow::CallIndirect(None) => Flow::CallIndirect(register_calls.get(&decoded.addr).copied()),
-                        flow => flow,
-                    };
-                    function.controls.push(Control { addr: decoded.addr, next: decoded.next_addr(), flow });
-                    // The state only matters for resolving slots, so a fresh one after any control
-                    // transfer is enough for a linear pass.
-                    if A::FLOW_READS_STATE {
-                        state = A::State::default();
-                    }
-                }
-                None if A::FLOW_READS_STATE => A::step(&mut state, &insn),
-                None => {}
+            let mut flow = A::flow(&insn, &A::State::default(), image);
+            // Few read the state, and what they read is worked out for them alone.
+            if A::FLOW_READS_STATE && (matches!(flow, Some(Flow::CallIndirect(None) | Flow::JumpIndirect(None))) || A::hangs_on_code_before(&insn)) {
+                let mut state = A::State::default();
+                let before = A::decode(image, &bytes[(since - from) as usize..], since).take_while(|before| before.addr < decoded.addr);
+                before.filter_map(|before| before.insn).for_each(|before| A::step(&mut state, &before));
+                flow = A::flow(&insn, &state, image);
+            }
+            if let Some(flow) = flow {
+                let flow = match flow {
+                    Flow::CallIndirect(None) => Flow::CallIndirect(register_calls.get(&decoded.addr).copied()),
+                    flow => flow,
+                };
+                function.controls.push(Control { addr: decoded.addr, next: decoded.next_addr(), flow });
+                since = decoded.next_addr();
             }
         }
     }

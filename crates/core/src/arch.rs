@@ -154,6 +154,12 @@ pub trait Arch: 'static {
     /// track registers where it cannot.
     const FLOW_READS_STATE: bool = true;
 
+    /// Whether `insn` may transfer control or not by what the instructions before it did, or says
+    /// so of those after it: a pass that classifies control flow steps over neither.
+    fn hangs_on_code_before(_insn: &Self::Insn) -> bool {
+        false
+    }
+
     /// Decodes consecutive instructions from `bytes` of `image`, which are loaded at `addr`.
     /// The image says what the bytes are where a machine has more than one instruction set.
     fn decode<'a>(image: &'a Image, bytes: &'a [u8], addr: u64) -> impl Iterator<Item = Decoded<Self::Insn>> + 'a;

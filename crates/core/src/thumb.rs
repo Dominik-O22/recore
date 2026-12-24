@@ -97,6 +97,11 @@ impl Insn {
         }
     }
 
+    /// Whether it is an `IT` that makes others conditional, or one of those.
+    pub(crate) fn in_block(self) -> bool {
+        self.conditional || !self.wide() && self.hw1 & 0xFF00 == 0xBF00 && self.hw1 & 15 != 0
+    }
+
     /// The target of a direct branch, and whether it calls: `B`, `B<c>`, `CBZ`, `CBNZ` and `BL`.
     pub(crate) fn direct(self) -> Option<(u64, Transfer)> {
         let next = self.addr + 4;
@@ -1002,6 +1007,10 @@ impl Arch for Thumb {
             return None;
         };
         (!insn.conditional).then_some(leaves)
+    }
+
+    fn hangs_on_code_before(insn: &Insn) -> bool {
+        insn.in_block()
     }
 
     /// A pointer to code: one with the Thumb bit.
