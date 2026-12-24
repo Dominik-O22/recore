@@ -227,8 +227,9 @@ impl Program<'_> {
 /// unresolved indirect jump counts as possibly returning.
 ///
 /// `reached` is told each straight-line stretch of code that is reached, as `[start, end)`, in
-/// no order. A stretch may lie outside the function's own extent.
-fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut reached: impl FnMut(u64, u64)) -> Walk {
+/// no order. A stretch may lie outside the function's own extent. With `only_whether_returns`
+/// it stops at the first path that does, and what else it found is of the code passed until then.
+fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, only_whether_returns: bool, mut reached: impl FnMut(u64, u64)) -> Walk {
     let controls = &program.controls;
     let imports = program.imports;
     let in_extent = |addr: u64| addr >= function.start && addr < function.end;
@@ -263,6 +264,9 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut r
         // The last control passed.
         let mut before: Option<Flow> = None;
         loop {
+            if only_whether_returns && result.may_return {
+                return result;
+            }
             let Some(control) = controls.get(index).filter(|c| c.addr < boundary) else {
                 // Ran off the end of a function, which only code that never returns does, or
                 // into code that no function's extent covers, such as a linker veneer. The
@@ -729,7 +733,8 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         // the calls and jumps it passes and at the entry it runs on into. So after the first
         // round only the functions that can pass a call or jump to one that has just joined, or
         // run on into it, are walked again: those with one in their extent, and those that
-        // leave their extent, which may pass any.
+        // leave their extent, which may pass any. A walk that stopped at a return hangs on what
+        // the path there passed alone, so it need not have seen the rest.
         let mut noreturn: FxHashSet<u64> = terminal_callees.into_iter().filter(|&target| starts.at(target).is_some()).collect();
         // What only the call sites needed, which would otherwise last the round.
         drop((sites, contested, jumped_to, goes_on));
@@ -740,7 +745,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             .collect();
         loop {
             open.par_iter_mut().filter(|open| open.due).for_each(|open| {
-                let walk = walk(open.function, &noreturn, &program, |_, _| {});
+                let walk = walk(open.function, &noreturn, &program, true, |_, _| {});
                 (open.may_return, open.left_extent) = (walk.may_return, walk.left_extent);
             });
             let added: FxHashSet<u64> = open.iter().filter(|open| !open.may_return).map(|open| open.function.start).collect();
@@ -791,7 +796,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             .par_iter()
             .filter(|f| !frame_end.contains_key(&f.start) && !image.data_in_code)
             .filter_map(|f| {
-                let reached = walk(f, &noreturn, &program, |_, _| {});
+                let reached = walk(f, &noreturn, &program, false, |_, _| {});
                 // A function a call started inside a symbol is bounded by that symbol too.
                 let symbol = symbol_end.get(&f.start).copied().or_else(|| symbol_holding(&symbols, f.start).map(|(_, end)| end));
                 let from = symbol.map_or(reached.reach_end, |end| end.max(reached.reach_end));
@@ -824,7 +829,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             .par_iter()
             .filter_map(|f| {
                 let mut outside: Vec<(u64, u64)> = Vec::new();
-                walk(f, &noreturn, &program, |start, end| {
+                walk(f, &noreturn, &program, false, |start, end| {
                     if end > start && (start < f.start || start >= f.end) {
                         outside.push((start, end));
                     }
