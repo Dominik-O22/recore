@@ -356,7 +356,7 @@ impl Insn {
 }
 
 /// Decodes the A32 word at `offset` into `bytes`, which are loaded at `base`. Inlined into
-/// [`Decoder::next`] whatever else calls it: out of line, analyzing A32 code executes 5% more
+/// [`Decoder::advance`] whatever else calls it: out of line, analyzing A32 code executes 5% more
 /// instructions.
 #[inline(always)]
 pub(crate) fn decode_a32(bytes: &[u8], base: u64, offset: usize) -> Option<Decoded<Insn>> {
@@ -392,21 +392,26 @@ pub struct Decoder<'a> {
 }
 
 impl Decoder<'_> {
-    fn next(&mut self) -> Option<Decoded<Insn>> {
+    /// Decodes the instruction it is at into `insn`, where it can be read without copying it
+    /// again, and moves past it. Gives the length, and whether it is an instruction.
+    fn advance(&mut self) -> Option<(u8, bool)> {
         let addr = self.base + self.offset as u64;
         if !self.run.contains(&addr) {
             (self.set, self.run) = self.image.instruction_set(addr);
             self.it = 0;
         }
-        let decoded = match self.set {
-            InstructionSet::A32 => decode_a32(self.bytes, self.base, self.offset)?,
+        let (len, found) = match self.set {
+            InstructionSet::A32 => {
+                let Decoded { len, insn, .. } = decode_a32(self.bytes, self.base, self.offset)?;
+                (len, insn.map(|insn| self.insn = insn).is_some())
+            }
             InstructionSet::Thumb => {
-                let decoded = thumb::decode_at(self.bytes, self.base, self.offset, &mut self.it, true)?;
-                Decoded { addr: decoded.addr, len: decoded.len, insn: decoded.insn.map(Insn::Thumb) }
+                let Decoded { len, insn, .. } = thumb::decode_at(self.bytes, self.base, self.offset, &mut self.it, true)?;
+                (len, insn.map(|insn| self.insn = Insn::Thumb(insn)).is_some())
             }
         };
-        self.offset += usize::from(decoded.len);
-        Some(decoded)
+        self.offset += usize::from(len);
+        Some((len, found))
     }
 }
 
@@ -758,7 +763,10 @@ impl Arch for Arm {
 
     fn decode<'a>(image: &'a Image, bytes: &'a [u8], addr: u64) -> impl Iterator<Item = Decoded<Insn>> + 'a {
         let mut decoder = Self::decoder(image, bytes, addr);
-        std::iter::from_fn(move || decoder.next())
+        std::iter::from_fn(move || {
+            let Decoded { addr, len, insn } = Self::decode_next(&mut decoder)?;
+            Some(Decoded { addr, len, insn: insn.copied() })
+        })
     }
 
     type Decoder<'a> = Decoder<'a>;
@@ -774,9 +782,9 @@ impl Arch for Arm {
     }
 
     fn decode_next<'d>(decoder: &'d mut Decoder<'_>) -> Option<Decoded<&'d Insn>> {
-        let decoded = decoder.next()?;
-        let insn = &mut decoder.insn;
-        Some(Decoded { addr: decoded.addr, len: decoded.len, insn: decoded.insn.map(|decoded| &*{ *insn = decoded; insn }) })
+        let addr = decoder.base + decoder.offset as u64;
+        let (len, found) = decoder.advance()?;
+        Some(Decoded { addr, len, insn: found.then_some(&decoder.insn) })
     }
 
     fn flow(insn: &Insn, state: &State, image: &Image) -> Option<Flow> {
