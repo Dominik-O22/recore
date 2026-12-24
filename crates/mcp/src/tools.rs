@@ -1,5 +1,6 @@
 //! The tools: what each takes, and the text it answers with.
 
+use std::borrow::Cow;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -640,7 +641,15 @@ pub(crate) fn table_names(program: &Program, entry: u64) -> Vec<(u64, String)> {
     const FIELDS: u64 = 8;
     let image = &program.image;
     let pointer = image.machine.pointer_size();
-    let target_of = |slot: u64| image.relative_targets.iter().find(|&&(at, _)| at == slot).map(|&(_, target)| target);
+    // A name takes as many lookups as its table has slots before it. A file need not list them in order.
+    let by_slot = LazyCell::new(|| {
+        let mut slots = Cow::Borrowed(&image.relative_targets);
+        if !slots.is_sorted_by_key(|&(slot, _)| slot) {
+            slots.to_mut().sort_by_key(|&(slot, _)| slot);
+        }
+        slots
+    });
+    let target_of = |slot: u64| by_slot.get(by_slot.partition_point(|&(at, _)| at < slot)).filter(|&&(at, _)| at == slot).map(|&(_, target)| target);
     let name_at = |slot: u64| short_text(image, target_of(slot)?);
     let named = |slot: u64| name_at(slot).is_some();
     let partner = |slot: u64| {
@@ -1417,9 +1426,10 @@ fn xrefs(binary: &mut Binary, args: Xrefs) -> Result<String> {
     // What refers to it, the fewest and most telling first: pointers in data, which are tables
     // of strings, of functions, of methods, then calls, then the instructions that use it.
     let mut lines = Vec::new();
+    let names: LazyCell<FxHashMap<u64, String>, _> = LazyCell::new(|| table_names(program, addr).into_iter().collect());
     for &(slot, _) in program.image.relative_targets.iter().filter(|&&(_, target)| target == addr) {
         if let Some(section) = program.image.section_at(slot).filter(|section| !section.executable) {
-            let named = table_names(program, addr).into_iter().find(|listed| listed.0 == slot).map_or_else(String::new, |(_, name)| format!(", paired with the name {name:?}"));
+            let named = names.get(&slot).map_or_else(String::new, |name| format!(", paired with the name {name:?}"));
             lines.push(format!("{slot:#x} in {} holds a pointer to it{named}", section.name));
         }
     }
@@ -1855,6 +1865,22 @@ mod tests {
         assert_eq!(error.to_string(), "`functions` has no option `limt` (did you mean `limit`?), `patern` (did you mean `pattern`?). Its options: `from`, `limit`, `path`, `pattern`, `sort`.");
         let error = call(&mut cache, "diff", json!({ "path": "/nonexistent/binary", "to": "/nonexistent/other", "context": 3 })).unwrap().unwrap_err();
         assert_eq!(error.to_string(), "`diff` has no option `context`. Its options: `from`, `function`, `limit`, `path`, `timeout`, `to`.");
+    }
+
+    /// A file may list its relocations in any order, and one slot twice, of which the first counts.
+    #[test]
+    fn the_names_of_a_table_do_not_depend_on_the_order_of_its_relocations() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/tables.elf");
+        let image = recore::Image::load(std::path::Path::new(path)).unwrap();
+        let analysis = recore::analyze(&image);
+        let mut program = Program::new(image, analysis);
+        let slots = program.image.relative_targets.clone();
+        let names = |program: &Program| slots.iter().map(|&(_, target)| table_names(program, target).into_iter().collect()).collect::<Vec<BTreeSet<_>>>();
+        let listed = names(&program);
+        assert!(listed.iter().any(|names| !names.is_empty()));
+        program.image.relative_targets.reverse();
+        program.image.relative_targets.extend(slots.iter().map(|&(slot, _)| (slot, 0)));
+        assert_eq!(names(&program), listed);
     }
 
     /// A recovered struct is named after the function it was recovered in. In a later build
