@@ -150,21 +150,21 @@
 	protected other_slot, 16, "", 8, "ldr w0, [sp, #8]"
 
 	// As GCC has it, which clears the register of the canary before the function returns.
-	.macro protected_by_gcc name, last, load
+	.macro protected_by_gcc name, last, load, place="mrs x0, SP_EL0", offset=1384
 	function \name
 	sub	sp, sp, #48
-	mrs	x1, SP_EL0
+	\place
 	stp	x29, x30, [sp, #32]
 	add	x29, sp, #32
-	ldr	x2, [x1, #1384]
+	ldr	x2, [x0, #\offset]
 	str	x2, [sp, #24]
 	mov	x2, #0
 	add	x0, sp, #8
 	bl	fill
 	\last
-	mrs	x0, SP_EL0
+	\place
 	ldr	x2, [sp, #24]
-	ldr	x1, [x0, #1384]
+	ldr	x1, [x0, #\offset]
 	subs	x2, x2, x1
 	mov	x1, #0
 	b.ne	1f
@@ -179,6 +179,8 @@
 
 	protected_by_gcc with_gcc_canary, "", "ldr w0, [sp, #8]"
 	protected_by_gcc returns_nothing, "bl compare_exchange", ""
+	// Outside a kernel the canary is a variable, whose address the global offset table holds.
+	protected_by_gcc returns_nothing_either, "bl compare_exchange", "", "adrp x0, table; ldr x0, [x0, :lo12:table]", 0
 
 	// The zero that clears the register is also what the function returns.
 	function returns_the_zero
@@ -215,6 +217,11 @@
 cpu_hwcaps:
 	.xword 0
 	.size cpu_hwcaps, 8
+
+table:
+	.xword guard
+guard:
+	.xword 0
 
 	.globl users
 	.type users, %object

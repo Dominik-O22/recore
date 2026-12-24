@@ -74,7 +74,8 @@ enum : uint32_t {
   RD_FOLD_CANARY,
   RD_FOLD_OPENS_USER_ACCESS,
   RD_FOLD_CLOSES_USER_ACCESS,
-  RD_FOLD_CANARY_REGISTER,
+  RD_FOLD_LEFT_OVER,
+  RD_FOLD_CANARY_LEFT_OVER,
 };
 
 // Pointers stay valid until the next call on the same session.
@@ -236,7 +237,7 @@ class SectionImage : public LoadImage {
   uint4 first_operation = 0;
   // The loads and the stores that atomic operations are made of.
   unordered_set<uint64_t> atomic_loads, atomic_stores;
-  // The registers that instructions of a stack protector leave without a value of the program's.
+  // The registers that instructions of an idiom leave without a value of the program's.
   unordered_map<uint64_t, uint32_t> left_over;
   // The instructions of each function's stack protector, in `reads_as` or `left_over`.
   unordered_map<uint64_t, vector<uint64_t>> canaries;
@@ -380,7 +381,7 @@ class Placed : public PcodeEmit {
 
 // The operations an idiom can read as, which come after the processor's own. The last two are
 // not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
-// The other sets a register that a stack protector leaves without a value of the program's: see
+// The other sets a register that an idiom leaves without a value of the program's: see
 // AncestorRealistic::enterNode.
 static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "atomic_load", "left_over"};
 enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, ATOMIC_LOAD, LEFT_OVER };
@@ -1337,9 +1338,15 @@ static Symbol *local_at(Funcdata *fd, const string &place) {
 // slot, if it is not a variable that only the stack protector uses.
 static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
   const SectionImage &image = *session->image;
-  if (!image.atomic_loads.empty()) {
-    for (auto it = fd->beginOp(CPUI_CALLOTHER); it != fd->endOp(CPUI_CALLOTHER); ++it)
-      if ((*it)->getIn(0)->getOffset() == image.first_operation + ATOMIC_LOAD) fd->opMarkNonPrinting(*it);
+  if (!image.atomic_loads.empty() || !image.left_over.empty()) {
+    for (auto it = fd->beginOp(CPUI_CALLOTHER); it != fd->endOp(CPUI_CALLOTHER); ++it) {
+      PcodeOp *op = *it;
+      uintb operation = op->getIn(0)->getOffset();
+      if (operation != image.first_operation + ATOMIC_LOAD && operation != image.first_operation + LEFT_OVER) continue;
+      fd->opMarkNonPrinting(op);
+      HighVariable *left = op->getOut() == nullptr ? nullptr : op->getOut()->getHigh();
+      if (left != nullptr && left->numInstances() == 1 && left->getSymbol() != nullptr) fd->getScopeLocal()->renameSymbol(left->getSymbol(), "");
+    }
   }
   auto canary = image.canaries.find(addr);
   if (canary == image.canaries.end()) return true;
@@ -1350,11 +1357,7 @@ static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
     for (auto it = fd->beginOpMain(at); it != fd->endOpMain(at); ++it) {
       PcodeOp *op = it->second;
       if (op->isDead() || op->isMarker()) continue;
-      if (image.left_over.count(part) != 0) {
-        HighVariable *left = op->getOut() == nullptr ? nullptr : op->getOut()->getHigh();
-        hidden.push_back({op, left != nullptr && left->numInstances() == 1 ? left->getSymbol() : nullptr});
-        continue;
-      }
+      if (image.left_over.count(part) != 0) continue;
       const Varnode *slot = op->getOut();
       if (slot == nullptr || slot->getSpace()->getType() != IPTR_SPACEBASE || op->code() != CPUI_COPY) return false;
       Symbol *symbol = slot->getHigh()->getSymbol();
@@ -1373,7 +1376,7 @@ static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
   for (const auto &store : hidden) {
     fd->opMarkNonPrinting(store.first);
     // The printer declares no variable without a name.
-    if (store.second != nullptr) scope->renameSymbol(store.second, "");
+    scope->renameSymbol(store.second, "");
   }
   return true;
 }
@@ -1884,8 +1887,11 @@ void rd_fold(RdSession *session, uint64_t function, uint64_t addr, uint32_t kind
     case RD_FOLD_ATOMIC_STORE:
       image.atomic_stores.insert(addr);
       break;
-    case RD_FOLD_CANARY_REGISTER:
+    case RD_FOLD_CANARY_LEFT_OVER:
       image.canaries[function].push_back(addr);
+      image.left_over[addr] = word;
+      return;
+    case RD_FOLD_LEFT_OVER:
       image.left_over[addr] = word;
       return;
     case RD_FOLD_CANARY:

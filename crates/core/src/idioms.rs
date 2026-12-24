@@ -22,9 +22,10 @@ pub enum Fold {
     /// This instruction, which is part of the stack protector: a store of zero into the slot of
     /// the canary, which holds its place in the frame, or nothing.
     Canary(u32),
-    /// Nothing, but that this register, which passes arguments and results, no longer holds one:
-    /// the stack protector used it.
-    CanaryRegister(u32),
+    /// Nothing, but that this register, which passes arguments and results, no longer holds one.
+    LeftOver(u32),
+    /// The same, where the stack protector used the register.
+    CanaryLeftOver(u32),
     /// Nothing, but that the kernel can reach user memory from here on: `uaccess_ttbr0_enable`.
     OpensUserAccess,
     /// Nothing, but that the kernel can no longer reach user memory: `uaccess_ttbr0_disable`.
@@ -173,7 +174,12 @@ fn atomic(insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
     }
     let (value, second, address) = (low(store), store.word >> 10 & 31, base(store));
     let plain = if pair { (store.word & 0x4000_0000) << 1 | 0x2900_0000 | second << 10 } else { store.word & 0xC000_0000 | 0x3900_0000 } | address << 5 | value;
-    let mut found = vec![(load.addr, Fold::AtomicLoad), (store.addr, Fold::AtomicStore(plain)), (retry.addr, Fold::Reads(if is_unread(insns, at + 2, status, &|_| false) { NOP } else { MOVE_ZERO | status }))];
+    let after = match is_unread(insns, at + 2, status, &calls) {
+        true if status < 8 => Fold::LeftOver(status),
+        true => Fold::Reads(NOP),
+        false => Fold::Reads(MOVE_ZERO | status),
+    };
+    let mut found = vec![(load.addr, Fold::AtomicLoad), (store.addr, Fold::AtomicStore(plain)), (retry.addr, after)];
     // `prfm pstl1strm, [xn]`.
     if let Some(prefetch) = start.checked_sub(1).map(|before| insns[before]).filter(|prefetch| prefetch.word == 0xF980_0011 | address << 5) {
         found.push((prefetch.addr, Fold::Reads(NOP)));
@@ -380,35 +386,37 @@ fn leads_to_failure(insns: &[Insn], target: u64, fails: &dyn Fn(u64) -> bool) ->
 
 /// What an instruction of the stack protector that sets `register` reads as.
 fn leaves(register: u32) -> Fold {
-    if register < 8 { Fold::CanaryRegister(register) } else { Fold::Canary(NOP) }
+    if register < 8 { Fold::CanaryLeftOver(register) } else { Fold::Canary(NOP) }
 }
 
 /// The load of the canary at `load`, which the instruction at `reader` alone reads, as nothing,
-/// and with it the read of the task's address if that serves nothing else. Both are the stack
-/// protector's own, so past an instruction that `ends` accepts nothing takes what they leave.
+/// and with it what finds the task or the variable that holds the canary, if that serves nothing
+/// else. They are the stack protector's own, so past an instruction that `ends` accepts nothing
+/// takes what they leave.
 fn canary_load(insns: &[Insn], landings: &FxHashSet<u64>, load: usize, reader: usize, ends: &dyn Fn(Insn) -> bool) -> Option<Vec<(u64, Fold)>> {
-    let (value, task) = (low(insns[load]), base(insns[load]));
+    let (value, place) = (low(insns[load]), base(insns[load]));
     if !only_reader(insns, load, reader, value, ends) {
         return None;
     }
     let mut found = vec![(insns[load].addr, leaves(value))];
-    let (mut task, mut reader) = (task, load);
-    while let Some(index) = setter(insns, landings, reader, task).filter(|&index| only_reader(insns, index, reader, task, ends)) {
+    let mut next = Some((place, load));
+    while let Some((register, reader)) = next {
+        let Some(index) = setter(insns, landings, reader, register).filter(|&index| only_reader(insns, index, reader, register, ends)) else { break };
         let insn = insns[index];
-        // `mov xd, xm`.
-        let copies = insn.word & 0xFFE0_FFE0 == 0xAA00_03E0;
-        if !copies && insn.word != READ_SP_EL0 | task {
-            break;
-        }
-        found.push((insn.addr, leaves(task)));
-        if !copies {
-            return Some(found);
-        }
-        (task, reader) = (insn.word >> 16 & 31, index);
+        next = match insn.word {
+            word if word == READ_SP_EL0 | register => None,
+            // `adrp`, and `ldr` from a literal.
+            _ if insn.pc_relative().is_some_and(|(is_page, _)| is_page) || insn.word & 0xFF00_0000 == 0x5800_0000 => None,
+            // `mov xd, xm`.
+            _ if insn.word & 0xFFE0_FFE0 == 0xAA00_03E0 => Some((insn.word >> 16 & 31, index)),
+            // `ldr` from the global offset table.
+            _ if canary_offset(insn).is_some() => Some((base(insn), index)),
+            _ => break,
+        };
+        found.push((insn.addr, leaves(register)));
     }
-    // What the load finds the canary by serves something else too.
-    found.truncate(1);
-    Some(found)
+    // What is left in a register that passes results would seem to be one.
+    (place >= 8 || found.len() > 1).then_some(found)
 }
 
 /// The instruction at `at` as nothing, where it is `mov register, #0` and nothing reads the zero.

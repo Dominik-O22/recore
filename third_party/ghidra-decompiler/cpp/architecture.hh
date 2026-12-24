@@ -262,8 +262,8 @@ public:
   virtual bool isAtomicLoad(const PcodeOp *op) const { return false; }
   /// recore: whether \e op is the store of an atomic operation, which PrintC says of its statement.
   virtual bool isAtomicStore(const PcodeOp *op) const { return false; }
-  /// recore: whether \e op is a CALLOTHER that stands for a stack protector's use of a register,
-  /// which leaves it without a value of the program's.
+  /// recore: whether \e op is a CALLOTHER that stands for the use of a register by an idiom that was
+  /// folded away, which leaves it without a value of the program's.
   virtual bool isLeftOver(const PcodeOp *op) const { return false; }
   string getScopeDelimiter(void) const { return print->getScopeDelimiter(); }	///< Get the character string separating scope names
 #ifdef OPACTION_DEBUG

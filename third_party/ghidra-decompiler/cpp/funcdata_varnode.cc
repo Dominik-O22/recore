@@ -2212,7 +2212,7 @@ int4 AncestorRealistic::enterNode(void)
     return pop_solid;	// treat the COPY as a solid movement
   }
   case CPUI_CALLOTHER:
-    // recore: what a stack protector leaves in a register is passed to nothing.
+    // recore: what a folded idiom leaves in a register is passed to nothing.
     if (op->getParent()->getFuncdata()->getArch()->isLeftOver(op)) return pop_failkill;
     return pop_solid;
   case CPUI_MULTIEQUAL:
