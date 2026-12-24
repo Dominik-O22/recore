@@ -355,7 +355,9 @@ impl<'a> Compiler<'a> {
         if self.is_reached(entry, &function.name) {
             return Compiled::AsDeclared;
         }
-        let Some(taken) = self.taken(types, entry, registers, if types.is_unknown(declared.returns) { 1 } else { types.size(declared.returns) }) else { return Compiled::AsDeclared };
+        // Of a value of no known type, no more than that there is one.
+        let returned = if types.is_unknown(declared.returns) { 1 } else { types.size(declared.returns) };
+        let Some(taken) = self.taken(types, entry, registers, returned) else { return Compiled::AsDeclared };
         let read = count(taken.read);
         let mut left = read;
         if left == registers {

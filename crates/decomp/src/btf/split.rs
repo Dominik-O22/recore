@@ -8,6 +8,8 @@
 //! is there for something. Every first id that would let a type refer to one of the module's is
 //! held against all of that, and one that is not the only one to pass settles nothing.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 /// The id of a module's first type and the offset of its first string. A kernel's own are 1
@@ -102,10 +104,12 @@ fn first_type(blob: &Blob) -> Option<u32> {
         return None;
     }
     let highest = [&*functions, chains, values].into_iter().filter_map(|ids| ids.first().copied()).max()?;
+    // Every id of the module's own is a number too, whichever is the first.
+    let types = u32::try_from(blob.entries.len()).ok().filter(|&types| highest.checked_add(types).is_some())?;
     let has = |ids: &[u32], id: u32| ids.binary_search_by(|probe| id.cmp(probe)).is_ok();
     let mut looked_at = 0;
     let mut found = None;
-    for first in (highest + 1).saturating_sub(blob.entries.len() as u32).max(1)..=highest {
+    for first in (highest + 1).saturating_sub(types).max(1)..=highest {
         // Whether every one of `ids` that is the module's own is of a kind `may` takes.
         let mut all = |ids: &[u32], may: fn(u8) -> bool| {
             ids.iter().take_while(|&&id| id >= first).inspect(|_| looked_at += 1).all(|&id| blob.entries.get((id - first) as usize).is_some_and(|entry| may(entry.kind)))
@@ -114,7 +118,7 @@ fn first_type(blob: &Blob) -> Option<u32> {
             && all(chains, |kind| !matches!(kind, FUNC | VAR | DATASEC | DECL_TAG))
             && all(values, |kind| !matches!(kind, FUNC | FUNC_PROTO | VAR | DATASEC | DECL_TAG))
             && !has(circular, first)
-            && prototypes.iter().inspect(|_| looked_at += 1).all(|&index| first.checked_add(index).is_some_and(|id| has(functions, id) || has(chains, id)));
+            && prototypes.iter().inspect(|_| looked_at += 1).all(|&index| has(functions, first + index) || has(chains, first + index));
         if looked_at > LOOKED_AT || fits && found.replace(first).is_some() {
             return None;
         }
@@ -125,8 +129,8 @@ fn first_type(blob: &Blob) -> Option<u32> {
 /// Every type of the kernel the module refers to, with the most bytes it can have, by what the
 /// module says around each of its uses: a member ends where the next one starts or its struct
 /// does. `None` for one that is no member.
-pub(super) fn base_types(blob: &Blob) -> HashMap<u32, Option<u64>> {
-    let mut found: HashMap<u32, Option<u64>> = HashMap::new();
+pub(super) fn base_types(blob: &Blob) -> BTreeMap<u32, Option<u64>> {
+    let mut found: BTreeMap<u32, Option<u64>> = BTreeMap::new();
     let mut refer = |id: u32| drop(blob.is_base(id).then(|| found.entry(id).or_default()));
     for entry in &blob.entries {
         match entry.kind {

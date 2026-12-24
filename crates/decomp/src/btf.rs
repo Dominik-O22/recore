@@ -687,9 +687,54 @@ mod tests {
         assert!(objects(&image(), &read(&ops(true), 8, functions()).unwrap()).objects.is_empty());
     }
 
+    /// The module of a kernel of 99 types and 1000 bytes of names. It has `struct own { T a; T b;
+    /// U c; }` of the kernel's types 7 and 8, and `own_set(struct own *o, T t)`, whose second name is
+    /// one of the kernel's. `prototype` is the id `own_set` has as that of its prototype.
+    fn module(prototype: u32) -> Vec<u8> {
+        // Names: 1000 own, 1004 a, 1006 b, 1008 c, 1010 own_set, 1018 o.
+        let mut module = blob(
+            &[
+                &[1000, info(STRUCT, 3), 16, 1004, 7, 0, 1006, 7, 32, 1008, 8, 64],
+                &[0, info(PTR, 0), 100],
+                &[0, info(FUNC_PROTO, 2), 7, 1018, 101, 40, 7],
+                &[1010, info(FUNC, 1), prototype],
+            ],
+            "own\0a\0b\0c\0own_set\0o\0",
+        );
+        // A module's strings do not start with the empty one, which its kernel has.
+        let start = HEADER + word(&module, 12).unwrap() as usize;
+        module.remove(start);
+        let strings = word(&module, 20).unwrap() - 1;
+        module[20..24].copy_from_slice(&strings.to_le_bytes());
+        module
+    }
+
+    #[test]
+    fn a_module_says_what_it_can_of_its_kernels_types() {
+        let types = read_module(&module(102), 8, [(0x1000, "own_set".to_string())]).unwrap();
+        let Type::Function(prototype) = types.get(types.functions[0].prototype) else { panic!("no prototype") };
+        assert_eq!(prototype.params.iter().map(|param| param.0.as_str()).collect::<Vec<_>>(), ["o", ""]);
+        let Type::Pointer(own) = types.get(prototype.params[0].1) else { panic!("not a pointer") };
+        let Type::Composite { name, size, fields, .. } = types.get(*own) else { panic!("not a struct") };
+        assert_eq!((name.as_str(), *size), ("own", 16));
+        // `a` ends where `b` starts, so no value of its type is larger, `own_set`'s neither.
+        let members: Vec<_> = fields.iter().map(|field| (field.name.as_str(), field.offset, types.get(field.kind).clone())).collect();
+        let unknown = |size| Type::Base { base: Base::Unknown, size };
+        assert_eq!(members, [("a", 0, unknown(4)), ("b", 4, unknown(4)), ("c", 8, unknown(8))]);
+        assert_eq!(*types.get(prototype.params[1].1), unknown(4));
+    }
+
+    #[test]
+    fn a_module_that_does_not_say_where_its_types_begin_is_refused() {
+        // The function's prototype is the kernel's, so nothing refers to the module's own.
+        assert_eq!(read_module(&module(50), 8, []).err(), Some(Refused::Base));
+        // It has no prototype at all.
+        assert_eq!(read_module(&blob(&[&[1, info(FUNC, 1), 40]], "f\0"), 8, []).err(), Some(Refused::Base));
+    }
+
     #[test]
     fn a_name_past_the_strings_is_empty() {
         let types = read(&blob(&[&[1 << 30, info(STRUCT, 0), 4]], ""), 8, []).unwrap();
-        assert!(matches!(types.types.last(), Some(Type::Composite { name, .. }) if name.starts_with("anon_struct")));
+        assert!(types.types.iter().any(|kind| matches!(kind, Type::Composite { name, .. } if name.starts_with("anon_struct"))));
     }
 }
