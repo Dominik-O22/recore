@@ -941,6 +941,22 @@ mod tests {
     }
 
     #[test]
+    fn the_jump_of_a_marked_stub_reaches_a_function_and_one_into_a_loop_does_not() {
+        let words = [
+            // 0x4000, which passes the stub on in a call that code follows: adr x0, 0x4008; blr x1.
+            0x1000_0040, 0xD63F_0020,
+            // 0x4008, the stub: bti c; b 0x4024.
+            0xD503_245F, 0x1400_0006,
+            // 0x4010, which enters its loop at the test: bti c; b 0x401c; sub w0, w0, #1;
+            // cbnz w0, 0x4018; ret.
+            0xD503_245F, 0x1400_0002, 0x5100_0400, 0x35FF_FFE0, 0xD65F_03C0,
+            // 0x4024: paciasp; mov w0, #1; ret.
+            0xD503_233F, 0x5280_0020, 0xD65F_03C0,
+        ];
+        assert_eq!(starts(&analyze(&words, &[0x4010])), [0x4000, 0x4008, 0x4010, 0x4024]);
+    }
+
+    #[test]
     fn the_address_of_code_that_runs_on_into_the_taker_starts_no_function() {
         let words = [
             // 0x4000, as clang builds `_THIS_IP_`: stp x29, x30, [sp, #-16]!; bl 0x4020;

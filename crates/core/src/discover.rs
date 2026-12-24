@@ -385,6 +385,16 @@ impl<'a, A: Arch> Explorer<'a, A> {
         self.image.bytes_from(addr).and_then(|bytes| A::decode(self.image, bytes, addr).next()?.insn).is_some_and(|insn| A::is_padding(&insn))
     }
 
+    /// Whether the jump at `jump` to `target` makes a function with the entry marker before it, as
+    /// in `bti c; b f`, and lands on another. A function that jumps from there into its own loop
+    /// lands on none.
+    fn is_marked_stub(&self, jump: u64, target: u64) -> bool {
+        const MARKER_LEN: u64 = 4;
+        let start = jump.wrapping_sub(MARKER_LEN);
+        let marked = |addr: u64| self.image.bytes_from(addr).and_then(|bytes| A::decode(self.image, bytes, addr).next()?.insn).is_some_and(|insn| A::is_entry_marker(&insn));
+        self.starts.contains_key(&start) && marked(start) && marked(target)
+    }
+
     fn is_data(&self, addr: u64) -> bool {
         let index = self.data_sections.partition_point(|&(start, _)| start <= addr);
         index > 0 && addr < self.data_sections[index - 1].1
@@ -648,7 +658,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     // for patches lands on the filler after it. Nor inside a sized symbol,
                     // where it goes on in that function.
                     Flow::Jump(target)
-                        if decoded.addr == start && self.starts.contains_key(&start) && !self.is_padding_at(target) && !self.in_symbol(target) =>
+                        if (decoded.addr == start && self.starts.contains_key(&start) || self.is_marked_stub(decoded.addr, target))
+                            && !self.is_padding_at(target)
+                            && !self.in_symbol(target) =>
                     {
                         self.add_start(target, Origin::Thunk, None);
                         true
