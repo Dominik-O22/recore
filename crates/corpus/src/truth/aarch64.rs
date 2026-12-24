@@ -1,7 +1,7 @@
 //! AArch64 function scan, decoded with yaxpeax-arm so that truth shares no decoder with the
 //! analysis core.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
 use yaxpeax_arch::{Decoder, U8Reader};
@@ -125,6 +125,62 @@ pub fn cfi_jump_table(section: &object::Section, functions: impl Iterator<Item =
         at += size.max(1);
     }
     entries
+}
+
+/// `brk #0x800`, the trap of the kernel's `BUG()` and `WARN()`.
+const BUG_BRK: u32 = 0xd421_0000;
+
+/// The traps of a kernel module's `BUG()`s: those `__bug_table` lists without the flag of a
+/// `WARN()`, after whose trap the kernel goes on. An entry is the trap's offset from it, the file
+/// name's, the line and the flags, as `CONFIG_DEBUG_BUGVERBOSE` builds it.
+pub fn bugs(binary: &object::File) -> HashSet<u64> {
+    let Some((table, Ok(data))) = binary.section_by_name("__bug_table").map(|s| (s.address(), s.data())) else { return HashSet::new() };
+    let entries = data.as_chunks::<12>().0.iter().enumerate();
+    entries
+        .filter(|(_, entry)| entry[10] & 1 == 0)
+        .map(|(index, entry)| (table + 12 * index as u64).wrapping_add_signed(i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]).into()))
+        .collect()
+}
+
+/// The places control can go from the function whose body is `bytes`: where it branches to outside
+/// itself, and what it calls last. The function never returns if none of them does. None where it
+/// may return by itself or the body does not say: it holds a `ret`, an indirect jump, data or a
+/// word that does not decode, or its last instruction goes on past its end. Every word counts,
+/// whether or not a path to it is seen, since the kernel patches jumps in at run time.
+pub fn ways_out(bytes: &[u8], addr: u64, data: &[(u64, u64)], bugs: &HashSet<u64>) -> Option<Vec<u64>> {
+    let end = addr + bytes.len() as u64;
+    let (words, rest) = bytes.as_chunks::<4>();
+    if !rest.is_empty() || data.iter().any(|&(from, to)| from < end && addr < to) {
+        return None;
+    }
+    let last = words.iter().rposition(|word| *word != NOP.to_le_bytes())?;
+    let mut out = Vec::new();
+    for (index, word) in words[..=last].iter().enumerate() {
+        let at = addr + 4 * index as u64;
+        let instr = decode(word)?;
+        let target = instr.operands.iter().find_map(|operand| match operand {
+            Operand::PCOffset(offset) => Some(at.wrapping_add_signed(*offset)),
+            _ => None,
+        });
+        match instr.opcode {
+            Opcode::RET | Opcode::RETAA | Opcode::RETAB | Opcode::ERET | Opcode::ERETAA | Opcode::ERETAB | Opcode::DRPS => return None,
+            Opcode::BR | Opcode::BRAA | Opcode::BRAAZ | Opcode::BRAB | Opcode::BRABZ => return None,
+            Opcode::B | Opcode::Bcc(_) | Opcode::BCcc(_) | Opcode::CBZ | Opcode::CBNZ | Opcode::TBZ | Opcode::TBNZ => {
+                out.extend(target.filter(|target| !(addr..end).contains(target)));
+            }
+            Opcode::BL if index == last => out.extend(target),
+            _ => {}
+        }
+        let goes_on = match instr.opcode {
+            Opcode::B | Opcode::BL => false,
+            Opcode::BRK => *word == BUG_BRK.to_le_bytes() && !bugs.contains(&at),
+            _ => true,
+        };
+        if index == last && goes_on {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// What a register holds while following an `adrp`/`ldr` pair to an indirect call.

@@ -403,7 +403,6 @@ fn elf(binary_path: &Path, binary: &object::File, debug: &object::File) -> Resul
             by_addr.entry(addr).or_insert(Function { addr, size, name, fragment: true, noreturn: false, thunk: true });
         }
     }
-    let noreturn_addrs: HashSet<u64> = by_addr.values().filter(|f| f.noreturn).map(|f| f.addr).collect();
 
     let slots = import_slots(binary);
     // A kernel module imports the kernel's functions, and objtool's list says which of them never
@@ -418,13 +417,39 @@ fn elf(binary_path: &Path, binary: &object::File, debug: &object::File) -> Resul
         _ if kernel_module => (x86::plt_stubs(binary), Vec::new()),
         _ => Default::default(),
     };
-    let scans = by_addr.values().filter_map(|function| {
+    let is_noreturn_import = |name: &str| {
+        !is_conditionally_noreturn(name)
+            && (noreturn.declared.contains(name) || is_runtime_noreturn(name) || (listed && recore::noreturn::KERNEL_NAMES.contains(&name)))
+    };
+    let body = |function: &Function| {
         let section = exec_sections
             .iter()
             .find(|s| function.addr >= s.address() && function.addr + function.size <= s.address() + s.size())?;
-        let section_data = section.data().ok()?;
         let offset = (function.addr - section.address()) as usize;
-        let bytes = &section_data[offset..offset + function.size as usize];
+        Some(&section.data().ok()?[offset..offset + function.size as usize])
+    };
+    let mut noreturn_addrs: HashSet<u64> = by_addr.values().filter(|f| f.noreturn).map(|f| f.addr).collect();
+    // Nothing says which of such a module's own functions never return either, but the code of one
+    // does where it has no way out. Each one found can show that a function that ends in it has none.
+    if listed && architecture == Architecture::Aarch64 {
+        let bugs = aarch64::bugs(binary);
+        let mut open: Vec<(u64, Vec<u64>)> =
+            by_addr.values().filter_map(|f| Some((f.addr, aarch64::ways_out(body(f)?, f.addr, &data, &bugs)?))).collect();
+        loop {
+            let ends = |target: &u64| {
+                noreturn_addrs.contains(target) || stubs.get(target).and_then(|slot| slots.get(slot)).is_some_and(|name| is_noreturn_import(name))
+            };
+            let (found, left): (Vec<_>, Vec<_>) = open.into_iter().partition(|(_, ways_out)| ways_out.iter().all(ends));
+            if found.is_empty() {
+                break;
+            }
+            noreturn_addrs.extend(found.iter().map(|&(addr, _)| addr));
+            open = left;
+        }
+        by_addr.values_mut().for_each(|f| f.noreturn = noreturn_addrs.contains(&f.addr));
+    }
+    let scans = by_addr.values().filter_map(|function| {
+        let bytes = body(function)?;
         Some(match architecture {
             Architecture::Aarch64 => aarch64::scan(bytes, function.addr, &data),
             _ => x86::scan(bytes, function.addr, 64),
@@ -434,10 +459,7 @@ fn elf(binary_path: &Path, binary: &object::File, debug: &object::File) -> Resul
         noreturn_addrs: &noreturn_addrs,
         stubs: &stubs,
         slots: &slots,
-        is_noreturn_import: &|name| {
-            !is_conditionally_noreturn(name)
-                && (noreturn.declared.contains(name) || is_runtime_noreturn(name) || (listed && recore::noreturn::KERNEL_NAMES.contains(&name)))
-        },
+        is_noreturn_import: &is_noreturn_import,
         widen_slots: false,
     };
     let calls = classify(scans, &callees);
@@ -621,6 +643,55 @@ mod tests {
         let truth = elf(Path::new("module-dwarf-arm64.o"), &file, &file).unwrap();
         assert!(truth.functions.iter().any(|function| function.name == "checked"));
         assert_eq!((truth.noreturn_calls.len(), truth.noreturn_imports), (0, Vec::<String>::new()));
+    }
+
+    /// Each function of a module without DWARF, named for what its code does.
+    #[test]
+    fn a_modules_function_with_no_way_out_never_returns_where_no_dwarf_says_so() {
+        const BUG: u32 = 0xd421_0000; // brk #0x800
+        const TRAP: u32 = 0xd420_0020; // brk #1
+        const RET: u32 = 0xd65f_03c0;
+        const CBZ_NEXT_BUT_ONE: u32 = 0xb400_0040; // cbz x0, +8
+        const NOP: u32 = 0xd503_201f;
+        let functions: [(&str, &[u32]); 15] = [
+            ("calls_bug", &[0x9400_0004, NOP]),            // bl bug
+            ("jumps_to_bug", &[0xb400_0040, 0x1400_0002]), // cbz x0, bug; b spins
+            ("bug", &[BUG]),
+            ("spins", &[0x1400_0000]), // b .
+            ("traps", &[CBZ_NEXT_BUT_ONE, NOP, TRAP]),
+            ("warns", &[BUG]),
+            ("bug_unlisted", &[BUG]),
+            ("may_return", &[CBZ_NEXT_BUT_ONE, RET, TRAP]),
+            ("returns", &[RET]),
+            ("calls_returns", &[0x97ff_ffff]), // bl returns
+            ("jumps_to_returns", &[0x17ff_fffe]), // b returns
+            ("tests_a_bit", &[0x3607_ffa0, TRAP]), // tbz w0, #0, returns
+            ("tests_a_flag", &[0x54ff_ff60, TRAP]), // b.eq returns
+            ("jumps_through_a_register", &[0xd61f_0200, TRAP]), // br x16
+            ("runs_off_its_end", &[0xd280_0000]), // mov x0, #0
+        ];
+        let mut code = Vec::new();
+        let mut symbols = Vec::new();
+        for (name, words) in functions {
+            symbols.push((name, code.len() as u64, 4 * words.len() as u64));
+            code.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+        }
+        let at = |name: &str| symbols.iter().find(|symbol| symbol.0 == name).unwrap().1;
+        // The table sits at 0, as the code does.
+        let entry = |index: u8, trap: u64, flags: u8| [trap as u8 - 12 * index, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags, 0];
+        let bug_table = [entry(0, at("bug"), 0), entry(1, at("warns"), 1)].concat();
+        let never = |sections: &[(&str, &[u8])]| {
+            let bytes = fixture::elf(Architecture::Aarch64, &code, &symbols, sections);
+            let file = object::File::parse(&*bytes).unwrap();
+            let truth = elf(Path::new("t"), &file, &file).unwrap();
+            (truth.functions.into_iter().filter(|f| f.noreturn).map(|f| f.name).collect::<Vec<_>>(), truth.noreturn_calls)
+        };
+        let module: [(&str, &[u8]); 2] = [(".modinfo", b"license=GPL\0"), ("__bug_table", &bug_table)];
+        let names = ["calls_bug", "jumps_to_bug", "bug", "spins", "traps"].map(String::from).to_vec();
+        assert_eq!(never(&module), (names, vec![at("calls_bug")]));
+        // In a program, and in a module whose DWARF can say it, the code has no say.
+        assert_eq!(never(&module[1..]), (vec![], vec![]));
+        assert_eq!(never(&[module[0], module[1], (".debug_info", &[0; 4])]), (vec![], vec![]));
     }
 
     #[test]
