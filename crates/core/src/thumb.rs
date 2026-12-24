@@ -669,6 +669,10 @@ impl CaseHelper {
     /// The helper whose code is at `addr`, if any.
     fn at(image: &Image, addr: u64) -> Option<&'static CaseHelper> {
         let bytes = image.bytes_from(addr)?;
+        // Each opens with a PUSH of R1, or of R0 and R1. Every call asks, and few go to one.
+        if !matches!(bytes, [0x02 | 0x03, 0xB4, ..]) {
+            return None;
+        }
         let is = |helper: &CaseHelper| bytes.len() >= 2 * helper.code.len() && helper.code.iter().zip(bytes.as_chunks::<2>().0.iter()).all(|(&half, bytes)| half.to_le_bytes() == *bytes);
         Self::ALL.iter().find(|helper| is(helper))
     }
