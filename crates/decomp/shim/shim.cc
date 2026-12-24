@@ -2492,6 +2492,15 @@ static bool may_be_entry_value(const Funcdata &fd, const Varnode *vn, const Addr
   }
 }
 
+// Whether a return of `fd` passes, on some path, what the register of `trial` held as the function
+// was entered.
+static bool may_be_as_entered(const Funcdata &fd, const ParamTrial &trial) {
+  set<const Varnode *> seen;
+  return any_of(fd.beginOp(CPUI_RETURN), fd.endOp(CPUI_RETURN), [&](const PcodeOp *op) {
+    return !op->isDead() && op->getHaltType() == 0 && trial.getSlot() < op->numInput() && may_be_entry_value(fd, op->getIn(trial.getSlot()), trial.getAddress(), seen);
+  });
+}
+
 // How many of the low bytes of `vn` its code can set to anything but zero. 0 for a zero, and for a
 // value met before. 0 too, if `upper`, for what a call left in the register: a function that passes
 // on a call's result says nothing of the registers above it.
@@ -2554,10 +2563,25 @@ static bool upper_result_register(Architecture *arch, VarnodeData &upper) {
   return true;
 }
 
+// Whether the code clears the register `low` is in with the instruction right before the one that
+// clears that of `high`, on each path.
+static bool cleared_in_turn(const Funcdata &fd, const Varnode *low, const Varnode *high, set<const Varnode *> &seen) {
+  if (!seen.insert(low).second) return true;
+  if (!low->isWritten() || !high->isWritten()) return false;
+  const PcodeOp *first = low->getDef(), *second = high->getDef();
+  if (first->code() == CPUI_MULTIEQUAL && second->code() == CPUI_MULTIEQUAL && first->getParent() == second->getParent()) {
+    for (int4 i = 0; i < first->numInput(); ++i)
+      if (!cleared_in_turn(fd, first->getIn(i), second->getIn(i), seen)) return false;
+    return true;
+  }
+  return second->getAddr() == first->getAddr() + fd.getArch()->translate->instructionLength(first->getAddr());
+}
+
 // Code built with -fzero-call-used-regs, as Debian's OpenSSH is, clears each register it used that
-// holds no result before it returns. So a zero in the upper result register at every return, or what a
-// call left there, is no half of a result, unless a caller reads it. A zero in the lower one too is no result either:
-// `returnsNoValue` finds the function that returns zero from its callers.
+// holds no result before it returns, and gcc's check of the stack canary clears the one it used. So a
+// zero in the upper result register at every return, or what a call left there, is no half of a
+// result, unless a caller reads it. The lower register holds none either where it is cleared in turn
+// with it: `returnsNoValue` finds from its callers a function that returns zero there.
 static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) {
   VarnodeData lower, upper;
   bool whole;
@@ -2572,7 +2596,20 @@ static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) 
   if (high == nullptr || bytes_returned(fd, *high, true) != 0) return;
   if (bytes_callers_read(session, session->offset(fd.getAddress()), upper, 1) != 0) return;
   high->markInactive();
-  if (low != nullptr && bytes_returned(fd, *low, false) == 0) low->markInactive();
+  if (low == nullptr || bytes_returned(fd, *low, false) != 0) return;
+  for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op) {
+    set<const Varnode *> seen;
+    if (!(*op)->isDead() && (*op)->getHaltType() == 0 && !cleared_in_turn(fd, (*op)->getIn(low->getSlot()), (*op)->getIn(high->getSlot()), seen)) return;
+  }
+  low->markInactive();
+  // Nor does the float register hold one where the function sets it to zero, as to clear memory, or
+  // not at all.
+  VarnodeData number;
+  if (!result_register(session->arch, TYPE_FLOAT, number, whole)) return;
+  for (int4 i = 0; i < active.getNumTrials(); ++i) {
+    ParamTrial &trial(active.getTrial(i));
+    if (trial.getAddress() == Address(number.space, number.offset) && (bytes_returned(fd, trial, true) == 0 || may_be_as_entered(fd, trial))) trial.markInactive();
+  }
 }
 
 // A register that passes no argument holds nothing the function's caller put there for it, so a
@@ -2583,14 +2620,7 @@ void SectionArchitecture::judgedReturns(Funcdata &fd, ParamActive &active) {
   for (int4 i = 0; i < active.getNumTrials(); ++i) {
     ParamTrial &trial(active.getTrial(i));
     if (!trial.isActive() || trial.getAddress().isBigEndian() || defaultfp->possibleInputParam(trial.getAddress(), trial.getSize())) continue;
-    set<const Varnode *> seen;
-    for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op) {
-      if ((*op)->isDead() || (*op)->getHaltType() != 0 || trial.getSlot() >= (*op)->numInput()) continue;
-      if (may_be_entry_value(fd, (*op)->getIn(trial.getSlot()), trial.getAddress(), seen)) {
-        trial.markInactive();
-        break;
-      }
-    }
+    if (may_be_as_entered(fd, trial)) trial.markInactive();
   }
 }
 

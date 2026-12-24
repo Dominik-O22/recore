@@ -259,6 +259,9 @@ fn a_register_cleared_before_the_return_is_no_half_of_a_result() {
     // ldr x0, [x0]; mov x1, #0; ret
     let function = alone(Target::Aarch64, &arm64(&[0xf940_0000, 0xd280_0001, 0xd65f_03c0]));
     assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+    // str w2, [x0]; mov x1, #0; mov w0, #0; ret, as gcc has it where it checks the stack canary in x1
+    let function = alone(Target::Aarch64, &arm64(&[0xb900_0002, 0xd280_0001, 0x5280_0000, 0xd65f_03c0]));
+    assert!(function.c_text.contains("return 0;"), "{}", function.c_text);
     // Clears x1 on one path, and passes on the result of the function at 0x1020 on the other:
     // stp x29, x30, [sp, #-16]!; cbz w0, 0x1010; bl 0x1020; b 0x1018; ldr x0, [x1]; mov x1, #0;
     // ldp x29, x30, [sp], #16; ret; and ldr x0, [x0]; ret

@@ -73,8 +73,8 @@ SLEIGH compiler. The `.sla` format version must match the engine.
 - `cpp/architecture.hh` and `cpp/coreaction.cc`, `Architecture::judgedReturns` and
   `Architecture::foundReturn`: virtual methods that `ActionReturnRecovery` calls before and after
   it picks the output from the registers at a function's returns, and that do nothing in the
-  engine. `crates/decomp` rules out a register the function gives back as it was in the first, and
-  in the second types what is in a float register as a float. Marked with `recore:` comments.
+  engine. `crates/decomp` rules out a register the function gives back as it was, or clears before it
+  returns, in the first, and in the second types what is in a float register as a float. Marked with `recore:` comments.
 
 - `cpp/heritage.cc`, `Heritage::guardReturnsOverlapping`: takes every output register that a
   wider one holds, where upstream takes one. 32-bit ARM returns a double in `d0`, and upstream
