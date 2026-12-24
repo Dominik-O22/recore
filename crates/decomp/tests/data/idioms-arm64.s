@@ -149,6 +149,30 @@
 	// What it compares is not what it saved.
 	protected other_slot, 16, "", 8, "ldr w0, [sp, #8]"
 
+	// As GCC has it, which clears the register of the canary before the function returns.
+	function with_gcc_canary
+	sub	sp, sp, #48
+	mrs	x1, SP_EL0
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	ldr	x2, [x1, #1384]
+	str	x2, [sp, #24]
+	mov	x2, #0
+	add	x0, sp, #8
+	bl	fill
+	mrs	x0, SP_EL0
+	ldr	x2, [sp, #24]
+	ldr	x1, [x0, #1384]
+	subs	x2, x2, x1
+	mov	x1, #0
+	b.ne	1f
+	ldr	w0, [sp, #8]
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size with_gcc_canary, . - with_gcc_canary
+
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps
 	.type cpu_hwcaps, %object

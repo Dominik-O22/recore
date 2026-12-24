@@ -75,6 +75,12 @@ fn a_stack_protector_and_a_shadow_call_stack_leave_nothing_but_the_program() {
 }
 
 #[test]
+fn what_a_stack_protector_leaves_in_registers_is_no_argument_and_no_result() {
+    let c = decompiled("with_gcc_canary");
+    assert_eq!(c[2..], ["undefined4 auStack_28 [4];", "fill(auStack_28);", "return auStack_28[0];", "}"]);
+}
+
+#[test]
 fn a_value_below_the_canary_does_not_take_its_slot_for_an_element() {
     let c = decompiled("value_below_canary");
     assert!(says(&c, "fill(&") && !says(&c, "[2]") && !says(&c, "__stack_chk_fail"), "{c:#?}");

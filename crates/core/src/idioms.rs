@@ -32,6 +32,8 @@ const NOP: u32 = 0xD503_201F;
 const ISB: u32 = 0xD503_3FDF;
 /// `mov w0, #0`.
 const MOVE_ZERO: u32 = 0x5280_0000;
+/// `mov x0, #0`.
+const CLEAR: u32 = 0xD280_0000;
 /// `msr DAIFSet, #3` and `#0xf`.
 const MASK_INTERRUPTS: [u32; 2] = [0xD503_43DF, 0xD503_4FDF];
 /// The system registers of `mrs` and `msr`, with the register moved in bits 0 to 4 left 0.
@@ -64,7 +66,7 @@ pub fn folds(image: &Image, body: &[(u64, u64)], fails: &dyn Fn(u64) -> bool) ->
         .iter()
         .map(|&(start, end)| {
             let bytes = image.bytes_from(start).unwrap_or(&[]);
-            let words = bytes.chunks_exact(4).map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+            let words = bytes.as_chunks().0.iter().map(|&word| u32::from_le_bytes(word));
             words.zip((start..end).step_by(4)).map(|(word, addr)| Insn { word, addr }).collect()
         })
         .collect();
@@ -106,6 +108,15 @@ fn computes(insn: Insn) -> bool {
 /// `br`, `blr`, `ret` and their like.
 fn branches_through_register(insn: Insn) -> bool {
     insn.word & 0xFE00_0000 == 0xD600_0000
+}
+
+fn returns(insn: Insn) -> bool {
+    branches_through_register(insn) && insn.word >> 21 & 7 == 2
+}
+
+/// `bl` and `blr`.
+fn calls(insn: Insn) -> bool {
+    insn.direct().is_some_and(|(calls, _)| calls) || branches_through_register(insn) && insn.word >> 21 & 7 == 1
 }
 
 /// What the instruction reads and writes, the condition flags included.
@@ -159,7 +170,7 @@ fn atomic(insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
     }
     let (value, second, address) = (low(store), store.word >> 10 & 31, base(store));
     let plain = if pair { (store.word & 0x4000_0000) << 1 | 0x2900_0000 | second << 10 } else { store.word & 0xC000_0000 | 0x3900_0000 } | address << 5 | value;
-    let mut found = vec![(load.addr, Fold::AtomicLoad), (store.addr, Fold::AtomicStore(plain)), (retry.addr, Fold::Reads(if is_unread(insns, at + 2, status) { NOP } else { MOVE_ZERO | status }))];
+    let mut found = vec![(load.addr, Fold::AtomicLoad), (store.addr, Fold::AtomicStore(plain)), (retry.addr, Fold::Reads(if is_unread(insns, at + 2, status, &|_| false) { NOP } else { MOVE_ZERO | status }))];
     // `prfm pstl1strm, [xn]`.
     if let Some(prefetch) = start.checked_sub(1).map(|before| insns[before]).filter(|prefetch| prefetch.word == 0xF980_0011 | address << 5) {
         found.push((prefetch.addr, Fold::Reads(NOP)));
@@ -230,7 +241,7 @@ fn user_access(insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
     };
     // What it computes is left out too, but for a value that is read later: a register that is
     // set and never read would pass for an argument of the next call.
-    let mut live = (0..31).filter(|&register| written >> register & 1 == 1 && !is_unread(insns, end + 1, register)).fold(0, |live, register| live | 1 << register);
+    let mut live = (0..31).filter(|&register| written >> register & 1 == 1 && !is_unread(insns, end + 1, register, &|_| false)).fold(0, |live, register| live | 1 << register);
     let mut found = Vec::new();
     for (index, insn) in insns.iter().enumerate().take(end).skip(at).rev() {
         let (read, written) = uses(*insn);
@@ -248,8 +259,9 @@ fn user_access(insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
 }
 
 /// Whether nothing reads `register` from the instruction at `at` on, wherever the function goes,
-/// as far as [`LONGEST_LOOK`] instructions show it.
-fn is_unread(insns: &[Insn], at: usize, register: u32) -> bool {
+/// as far as [`LONGEST_LOOK`] instructions show it. A register that a call does not keep is dead
+/// past an instruction that `ends` accepts.
+fn is_unread(insns: &[Insn], at: usize, register: u32, ends: &dyn Fn(Insn) -> bool) -> bool {
     let mut seen = FxHashSet::default();
     let mut pending = vec![at];
     while let Some(at) = pending.pop() {
@@ -261,15 +273,13 @@ fn is_unread(insns: &[Insn], at: usize, register: u32) -> bool {
         if registers.read >> register & 1 == 1 {
             return false;
         }
-        if registers.written >> register & 1 == 1 {
+        if registers.written >> register & 1 == 1 || register < 18 && ends(insn) {
             continue;
         }
         let jumps = insn.direct().filter(|(calls, _)| !calls);
         let through_register = branches_through_register(insn);
-        // `blr` and `ret`.
-        let calls_or_returns = insn.direct().is_some_and(|(calls, _)| calls) || matches!(insn.word >> 21 & 7, 1 | 2) && through_register;
-        if calls_or_returns && (8..18).contains(&register) {
-            // Neither handed to a function nor kept across it.
+        // Neither handed to a function nor kept across it, and no part of a result.
+        if calls(insn) && (8..18).contains(&register) || returns(insn) && (2..18).contains(&register) {
             continue;
         }
         // `svc`, `hvc` and `smc` read what the other side takes.
@@ -345,10 +355,10 @@ fn setter(insns: &[Insn], landings: &FxHashSet<u64>, at: usize, register: u32) -
 }
 
 /// Whether the instruction at `reader` is the only one to read what the one at `setter` gave
-/// `register`.
-fn only_reader(insns: &[Insn], setter: usize, reader: usize, register: u32) -> bool {
+/// `register`, where nothing reads it past an instruction that `ends` accepts.
+fn only_reader(insns: &[Insn], setter: usize, reader: usize, register: u32, ends: &dyn Fn(Insn) -> bool) -> bool {
     insns[setter + 1..reader].iter().all(|insn| insn.registers().read >> register & 1 == 0)
-        && (insns[reader].registers().written >> register & 1 == 1 || is_unread(insns, reader + 1, register))
+        && (insns[reader].registers().written >> register & 1 == 1 || is_unread(insns, reader + 1, register, ends))
 }
 
 /// The offset at which a load finds the canary, in the task or in the kernel's one variable.
@@ -357,20 +367,31 @@ fn canary_offset(load: Insn) -> Option<u32> {
 }
 
 /// The load of the canary at `load`, which the instruction at `reader` alone reads, as nothing,
-/// and with it the read of the task's address if that serves nothing else.
-fn canary_load(insns: &[Insn], landings: &FxHashSet<u64>, load: usize, reader: usize) -> Option<Vec<(u64, u32)>> {
+/// and with it the read of the task's address if that serves nothing else, which `ends` helps
+/// [`is_unread`] to tell.
+fn canary_load(insns: &[Insn], landings: &FxHashSet<u64>, load: usize, reader: usize, ends: &dyn Fn(Insn) -> bool) -> Option<Vec<(u64, u32)>> {
     let (value, task) = (low(insns[load]), base(insns[load]));
-    if !only_reader(insns, load, reader, value) {
+    // No function returns the canary: what its register holds at a `ret` is left over.
+    if !only_reader(insns, load, reader, value, &|insn| ends(insn) || returns(insn)) {
         return None;
     }
-    let task = setter(insns, landings, load, task).filter(|&index| insns[index].word == READ_SP_EL0 | task && only_reader(insns, index, load, task));
+    let task = setter(insns, landings, load, task).filter(|&index| insns[index].word == READ_SP_EL0 | task && only_reader(insns, index, load, task, ends));
     Some(std::iter::once(load).chain(task).map(|index| (insns[index].addr, NOP)).collect())
+}
+
+/// The instruction at `at` as nothing, where it is `mov register, #0`.
+fn clear(insns: &[Insn], at: usize, register: u32) -> Option<(u64, u32)> {
+    insns.get(at).filter(|insn| insn.word == CLEAR | register).map(|insn| (insn.addr, NOP))
 }
 
 /// The stack protector: the store of the canary into the frame, and each comparison of the two
 /// that leads to a call at an address `fails` accepts.
 fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, u32)>> {
     let mut landings: Option<FxHashSet<u64>> = None;
+    // GCC's own sequence compares with `subs`, reads `sp_el0` for nothing else, and ends by
+    // clearing the register of the canary. A call or a `ret` would seem to take what it leaves.
+    let mut by_gcc = false;
+    let ends = |by_gcc: bool| move |insn: Insn| fails(insn.addr) || by_gcc && (calls(insn) || returns(insn));
     // The slot of the canary and where it is loaded from, the same at every check.
     let mut place = None;
     let mut found = Vec::new();
@@ -381,8 +402,13 @@ fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, u
                 continue;
             }
             let landings = landings.get_or_insert_with(|| code.iter().flatten().filter_map(|insn| insn.conditional().or_else(|| Some(insn.direct()?.1))).collect());
-            // `cmp xn, xm`.
-            let compare = (at.saturating_sub(4)..at).rev().find(|&index| uses(insns[index]).1 & FLAGS != 0).filter(|&index| insns[index].word & 0xFFE0_FC1F == 0xEB00_001F)?;
+            // `cmp xn, xm` or `subs`.
+            let compare = (at.saturating_sub(4)..at).rev().find(|&index| uses(insns[index]).1 & FLAGS != 0).filter(|&index| insns[index].word & 0xFFE0_FC00 == 0xEB00_0000)?;
+            let difference = low(insns[compare]);
+            by_gcc = difference != 31;
+            if by_gcc && !is_unread(insns, compare + 1, difference, &ends(true)) {
+                return None;
+            }
             let load = |register| setter(insns, landings, compare, register);
             let loads = [load(base(insns[compare]))?, load(insns[compare].word >> 16 & 31)?];
             let slot = loads.iter().find_map(|&load| frame_slot(insns[load]).filter(|_| is_load(insns[load])))?;
@@ -390,8 +416,9 @@ fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, u
             if *place.get_or_insert((slot, offset)) != (slot, offset) {
                 return None;
             }
-            found.extend(canary_load(insns, landings, canary, compare)?);
+            found.extend(canary_load(insns, landings, canary, compare, &ends(by_gcc))?);
             found.push((branch.addr, NOP));
+            found.extend(clear(insns, compare + 1, low(insns[canary])).filter(|_| by_gcc));
         }
     }
     let (slot, offset) = place?;
@@ -402,7 +429,8 @@ fn canary(code: &[Vec<Insn>], fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, u
     if stores.next().is_some() || canary_offset(insns[load])? != offset {
         return None;
     }
-    found.extend(canary_load(insns, &landings, load, at)?);
+    found.extend(canary_load(insns, &landings, load, at, &ends(by_gcc))?);
+    found.extend(clear(insns, at + 1, low(insns[at])).filter(|_| by_gcc));
     found.push((insns[at].addr, insns[at].word | 31));
     Some(found)
 }
