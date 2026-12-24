@@ -439,9 +439,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
         self.image.bytes_from(addr).and_then(|bytes| A::decode(self.image, bytes, addr).next()?.insn).is_some_and(|insn| A::is_padding(&insn))
     }
 
-    /// Whether the jump at `offset` of region `index` to `target` makes a function with the entry marker before it, as
-    /// in `bti c; b f`, and lands on another. A function that jumps from there into its own loop
-    /// lands on none.
+    /// Whether the jump at `offset` of region `index` to `target` makes a function with the entry
+    /// marker before it, as in `bti c; b f`, and lands on another. A function that jumps from
+    /// there into its own loop lands on none.
     fn is_marked_stub(&self, index: usize, offset: usize, target: u64) -> bool {
         const MARKER_LEN: usize = 4;
         let region = &self.regions[index];
