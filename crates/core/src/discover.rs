@@ -1141,20 +1141,21 @@ impl<'a, A: Arch> Explorer<'a, A> {
         let heads: Vec<u64> = self
             .jumps
             .iter()
-            .filter(|&&(from, to)| from > to && self.starts.get(&to) == Some(&Origin::GapAligned) && self.starts.range(to + 1..=from).next().is_none())
+            .filter(|&&(from, to)| from > to && self.asked_by_layout(to) && self.starts.get(&to) == Some(&Origin::GapAligned) && self.starts.range(to + 1..=from).next().is_none())
             .map(|&(_, to)| to)
             .collect::<BTreeSet<u64>>()
             .into_iter()
-            .filter(|&head| !self.is_referenced(head) && self.call_before(head).is_some())
+            .filter(|&head| self.call_before(head).is_some())
             .collect();
         for head in heads {
             self.demote_run_into(head);
         }
     }
 
-    /// Whether something calls `addr`, takes it, exports it or points to it from data.
-    fn is_referenced(&self, addr: u64) -> bool {
-        self.region_index(addr).is_some_and(|index| self.regions[index].flags[(addr - self.regions[index].section.addr) as usize] & REFERENCED != 0)
+    /// Whether `addr` was asked about as an entry point, and nothing calls it, takes it, exports it
+    /// or points to it from data: told without a search of the entry points.
+    fn asked_by_layout(&self, addr: u64) -> bool {
+        self.region_index(addr).is_some_and(|index| self.regions[index].flags[(addr - self.regions[index].section.addr) as usize] & (ASKED_AS_START | REFERENCED) == ASKED_AS_START)
     }
 
     /// Removes the entry points that only calls reach which are jumps within a function: in code
