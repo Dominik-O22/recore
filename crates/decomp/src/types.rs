@@ -123,10 +123,9 @@ pub struct Types {
     names: HashMap<String, (TypeId, Named, u64)>,
 }
 
-/// The entries every table starts with: `void`, and eight and four bytes of which nothing is known.
+/// The entries every table starts with: `void`, and eight bytes of which nothing is known.
 pub const VOID: TypeId = 0;
 pub const UNKNOWN: TypeId = 1;
-pub const UNKNOWN_WORD: TypeId = 2;
 
 /// The size recorded for a name the engine has from the start, which no type may take.
 const TAKEN: u64 = u64::MAX;
@@ -137,7 +136,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }, Type::Base { base: Base::Unknown, size: 4 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, elsewhere: HashSet::new(), pointer, names }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, elsewhere: HashSet::new(), pointer, names }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
