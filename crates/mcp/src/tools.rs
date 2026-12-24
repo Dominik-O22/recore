@@ -436,7 +436,7 @@ fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, limit: Opti
     };
     writeln!(out, "{}", lines[..kept].join("\n"))?;
     if kept < lines.len() {
-        writeln!(out, "  ...{}", cut(kept, lines.len(), "lines ", &format!("`limit` {} shows all", lines.len())))?;
+        writeln!(out, "  ...{}", cut(kept, lines.len(), "lines ", format_args!("`limit` {} shows all", lines.len())))?;
     }
     Ok(out)
 }
@@ -507,7 +507,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
                 let listed: Vec<&str> = here.iter().filter(|(key, _)| !there.contains_key(*key)).map(|(_, shown)| shown.as_str()).collect();
                 if !listed.is_empty() {
                     let most = if args.limit.is_some() { listed.len() } else { USERS_SHOWN.min(listed.len()) };
-                    writeln!(out, "    {sign} {what} {}{}", listed[..most].join(", "), cut(most, listed.len(), "", &format!("`function` {:#x} shows the C", pair.old)))?;
+                    writeln!(out, "    {sign} {what} {}{}", listed[..most].join(", "), cut(most, listed.len(), "", format_args!("`function` {:#x} shows the C", pair.old)))?;
                 }
             }
         }
@@ -517,7 +517,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
             }
             match lines.len() {
                 0 => writeln!(out, "    the C reads the same")?,
-                more if more > LINES => writeln!(out, "    ...{}", cut(LINES, more, "differing lines ", &format!("`function` {:#x} shows all", pair.old)))?,
+                more if more > LINES => writeln!(out, "    ...{}", cut(LINES, more, "differing lines ", format_args!("`function` {:#x} shows all", pair.old)))?,
                 _ => {}
             }
         }
@@ -538,7 +538,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
             let (before, after) = (numbers(old, &old_slots, pair.old), numbers(new, &new_slots, pair.new));
             let differ: Vec<String> = if before.len() == after.len() { before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, b)| format!("{a:#x} -> {b:#x}")).collect() } else { Vec::new() };
             let listed = differ.iter().take(NUMBERS).cloned().collect::<Vec<_>>().join(", ");
-            Ok(writeln!(out, "{} -> {}  {listed}{}", old.label(pair.old), new.label(pair.new), cut(NUMBERS, differ.len(), "", &format!("`diff` with `function` {:#x} shows the C", pair.old)))?)
+            Ok(writeln!(out, "{} -> {}  {listed}{}", old.label(pair.old), new.label(pair.new), cut(NUMBERS, differ.len(), "", format_args!("`diff` with `function` {:#x} shows the C", pair.old)))?)
         })?;
         writeln!(out, "\nchanged in numbers only, {}{}: the same instructions with other constants or offsets, as when a structure gained a field or an assertion moved to another line of the source; after each, the numbers that differ, before -> after", renumbered.len(), shown(renumbered.len(), count))?;
         out += &rows;
@@ -628,13 +628,13 @@ pub(crate) fn asserted_names(program: &Program, entry: u64) -> BTreeSet<String> 
 
 /// The end of a listing's first line when it has more rows than it shows.
 pub(crate) fn shown(found: usize, limit: usize) -> String {
-    cut(limit, found, "", &format!("`limit` {found} shows all"))
+    cut(limit, found, "", format_args!("`limit` {found} shows all"))
 }
 
 /// What an answer says wherever it leaves something out, so that a part is never taken for
 /// the whole: how many of how many it shows, and what to ask to get the rest. Every tool that
 /// shortens its answer says so through this. Empty when nothing is left out.
-pub(crate) fn cut(shown: usize, total: usize, what: &str, rest: &str) -> String {
+pub(crate) fn cut(shown: usize, total: usize, what: &str, rest: impl std::fmt::Display) -> String {
     if total > shown { format!(" ({shown} of {total} {what}shown; {rest})") } else { String::new() }
 }
 
@@ -673,7 +673,7 @@ fn fitting<'a>(lines: impl Iterator<Item = &'a str>, room: usize) -> impl Iterat
 }
 
 /// The first `limit` of `items` on one line, and a count of the rest. `rest` says what lists all.
-pub(crate) fn few(items: &[String], limit: usize, rest: &str) -> String {
+pub(crate) fn few(items: &[String], limit: usize, rest: impl std::fmt::Display) -> String {
     items[..items.len().min(limit)].join(" ") + &cut(limit, items.len(), "", rest)
 }
 
@@ -687,7 +687,7 @@ fn quoted(text: &str) -> String {
 
 /// Function labels on one line, the first few and a count of the rest.
 /// `rest` says what lists them all.
-fn labels(binary: &Binary, entries: &BTreeSet<u64>, rest: &str) -> String {
+fn labels(binary: &Binary, entries: &BTreeSet<u64>, rest: impl std::fmt::Display) -> String {
     if entries.is_empty() {
         return "none".into();
     }
@@ -984,7 +984,7 @@ fn unnamed(binary: &mut Binary, args: Unnamed) -> Result<String> {
     };
     let (listed, count) = rows(&found, args.limit, ANSWER, |out, accessed| {
         let place = recore::hardware::place(&program.image, accessed.addr);
-        writeln!(out, "{:#x} {place}: {} reads, {} writes, in {} functions: {}", accessed.addr, accessed.reads, accessed.writes, accessed.functions.len(), labels(binary, &accessed.functions, &format!("xrefs {:#x}", accessed.addr)))?;
+        writeln!(out, "{:#x} {place}: {} reads, {} writes, in {} functions: {}", accessed.addr, accessed.reads, accessed.writes, accessed.functions.len(), labels(binary, &accessed.functions, format_args!("xrefs {:#x}", accessed.addr)))?;
         Ok(())
     })?;
     Ok(format!("{} data addresses without a name{within}{}\n{listed}", found.len(), shown(found.len(), count)))
@@ -1071,7 +1071,7 @@ fn strings(binary: &mut Binary, args: Strings) -> Result<String> {
         let users = binary.program.users(binary.program.refs_to(string.addr).map(|r| r.from));
         // A string no instruction refers to is reached through a pointer in data, which `xrefs` shows.
         let text = if args.full { format!("{:?}", string.text) } else { quoted(&string.text) };
-        writeln!(out, "{:#x} {text}{} used by: {}", string.addr, if string.wide { " (UTF-16)" } else { "" }, labels(binary, &users, &format!("`xrefs` of {:#x} lists all", string.addr)))?;
+        writeln!(out, "{:#x} {text}{} used by: {}", string.addr, if string.wide { " (UTF-16)" } else { "" }, labels(binary, &users, format_args!("`xrefs` of {:#x} lists all", string.addr)))?;
         Ok(())
     })?;
     Ok(format!("{} strings{}\n{listed}", found.len(), shown(found.len(), count)))
@@ -1089,7 +1089,7 @@ fn imports(binary: &mut Binary, args: Imports) -> Result<String> {
     let found: Vec<_> = binary.program.analysis.imports.iter().filter(|i| matches(&i.name, pattern.as_ref())).collect();
     let (listed, count) = rows(&found, args.limit, ANSWER, |out, import| {
         let callers = binary.program.users(binary.program.calls_to(import.slot).map(|call| call.at));
-        writeln!(out, "{} (slot {:#x}){} called by: {}", import.name, import.slot, if import.noreturn { ", never returns" } else { "" }, labels(binary, &callers, &format!("`xrefs` of {:#x} lists all", import.slot)))?;
+        writeln!(out, "{} (slot {:#x}){} called by: {}", import.name, import.slot, if import.noreturn { ", never returns" } else { "" }, labels(binary, &callers, format_args!("`xrefs` of {:#x} lists all", import.slot)))?;
         Ok(())
     })?;
     Ok(format!("{} imports{}\n{listed}", found.len(), shown(found.len(), count)))
@@ -1145,7 +1145,7 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
     };
     /// Characters of one of the lists, of which the calls, the strings and the globals can be long.
     const LIST: usize = ANSWER / 4;
-    let some = |items: &[String]| few(items, args.limit.unwrap_or(USERS_SHOWN), &format!("`limit` {} shows all", items.len()));
+    let some = |items: &[String]| few(items, args.limit.unwrap_or(USERS_SHOWN), format_args!("`limit` {} shows all", items.len()));
     let body = binary.program.body(entry);
     let mut out = String::new();
     let extent: Vec<String> = body.iter().map(|(start, end)| format!("{start:#x}-{end:#x}")).collect();
@@ -1166,7 +1166,7 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
         writeln!(out, "{place}")?;
     }
     if places.len() > most {
-        writeln!(out, "...{}", cut(most, places.len(), "tables ", &format!("`limit` {} shows all", places.len())))?;
+        writeln!(out, "...{}", cut(most, places.len(), "tables ", format_args!("`limit` {} shows all", places.len())))?;
     }
     let asserted = asserted_names(&binary.program, entry);
     if !asserted.is_empty() {
@@ -1180,7 +1180,7 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
     let callers = binary.program.users(binary.program.sites_reaching(entry));
     let by_message = binary.program.sends_to(entry).count();
     let how = if by_message == 0 { String::new() } else { format!(", {by_message} of the call sites by message send") };
-    writeln!(out, "called by ({}{how}): {}", callers.len(), labels(binary, &callers, &format!("`xrefs` of {entry:#x} lists all")))?;
+    writeln!(out, "called by ({}{how}): {}", callers.len(), labels(binary, &callers, format_args!("`xrefs` of {entry:#x} lists all")))?;
 
     let unresolved = graph.unresolved_calls.iter().map(|&site| (site, None));
     let calls: Vec<_> = unresolved.chain(body.iter().flat_map(|&(start, end)| binary.program.calls_in(start, end)).map(|call| (call.at, Some(call)))).collect();
@@ -1252,7 +1252,7 @@ fn field_xrefs(binary: &Binary, offset: u64, function: Option<&str>, limit: Opti
     // One function asked for is listed whole.
     let most = if only.is_some() { usize::MAX } else { USERS_SHOWN };
     let (listed, count) = rows(&found, limit, ANSWER, |out, (entry, uses)| {
-        let by = |wanted: FieldUse| few(&uses.iter().filter(|used| used.1 == wanted).map(|used| format!("{:#x}", used.0)).collect::<Vec<_>>(), most, &format!("with `function` {entry:#x} all are listed"));
+        let by = |wanted: FieldUse| few(&uses.iter().filter(|used| used.1 == wanted).map(|used| format!("{:#x}", used.0)).collect::<Vec<_>>(), most, format_args!("with `function` {entry:#x} all are listed"));
         let parts: Vec<String> = [("writes at", FieldUse::Write), ("reads at", FieldUse::Read), ("takes its address at", FieldUse::Address)].into_iter().filter(|(_, wanted)| uses.iter().any(|used| used.1 == *wanted)).map(|(how, wanted)| format!("{how} {}", by(wanted))).collect();
         Ok(writeln!(out, "{} {}", program.label(*entry), parts.join("; "))?)
     })?;
@@ -1402,6 +1402,9 @@ fn around(c_text: &str, addr: u64) -> String {
 /// The lines of a function's C from the line `from` on, which counts from 1: `limit` of them, or
 /// without one as many as `room` characters hold, and where to go on.
 fn page(c_text: &str, from: usize, limit: Option<usize>, room: usize) -> String {
+    if from == 1 && limit.is_none() && c_text.len() <= room {
+        return c_text.to_string();
+    }
     let total = c_text.lines().count();
     let rest = c_text.lines().skip(from - 1);
     let kept: Vec<&str> = match limit {
@@ -1409,7 +1412,7 @@ fn page(c_text: &str, from: usize, limit: Option<usize>, room: usize) -> String 
         None => fitting(rest, room).collect(),
     };
     let next = from + kept.len();
-    let more = if next > total { String::new() } else { format!("\n  ...{}", cut(kept.len(), total, "lines ", &format!("`from` {next} goes on, `limit` {total} shows all"))) };
+    let more = if next > total { String::new() } else { format!("\n  ...{}", cut(kept.len(), total, "lines ", format_args!("`from` {next} goes on, `limit` {total} shows all"))) };
     kept.join("\n") + &more
 }
 
@@ -1514,7 +1517,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
         match (record.status, c_text) {
             (Status::Ok, Some(text)) => {
                 let text = text.trim_matches('\n');
-                ensure!(from <= text.lines().count(), "{label} has {} lines of C, so none at `from` {from}", text.lines().count());
+                ensure!(from == 1 || from <= text.lines().count(), "{label} has {} lines of C, so none at `from` {from}", text.lines().count());
                 // One too long for the room left takes no more of it than its share, so that the
                 // others are shown too.
                 let share = if text.len() <= room { room } else { (room / (args.functions.len() - index)).max(LEAST) };
