@@ -152,6 +152,8 @@ impl Region<'_> {
 /// What discovery decoded of one section: enough to step over an instruction that steers no
 /// control without decoding it again.
 pub struct Marks {
+    /// The section's place in [`Image::sections`], and where it begins.
+    section: usize,
     addr: u64,
     /// Per byte, the length of the instruction that begins there, with [`PADS`], or zero where
     /// none does or it steers control.
@@ -159,20 +161,23 @@ pub struct Marks {
 }
 
 impl Marks {
-    fn new(region: Region) -> Marks {
+    fn new(image: &Image, region: Region) -> Marks {
         let mut plain = region.insn_len;
         for (len, flags) in plain.iter_mut().zip(region.flags) {
             *len = if *len == 0 || flags & STEERS != 0 { 0 } else { *len | flags & PADS };
         }
-        Marks { addr: region.section.addr, plain }
+        let section = image.sections.iter().position(|section| std::ptr::eq(section, region.section)).expect("a region is of a section");
+        Marks { section, addr: region.section.addr, plain }
     }
 
-    pub fn covers(&self, addr: u64) -> bool {
-        addr >= self.addr && addr - self.addr < self.plain.len() as u64
+    /// Whether these are of the section that [`Image::bytes_from`] reads `addr` from, and not of
+    /// one that overlaps it with other bytes.
+    pub fn are_of_bytes_from(&self, image: &Image, addr: u64) -> bool {
+        image.section_at(addr).is_some_and(|section| std::ptr::eq(section, &image.sections[self.section]))
     }
 
-    /// The length of the instruction decoded at `addr`, which this covers, and whether it is
-    /// padding, unless it steers control.
+    /// The length of the instruction decoded at `addr` of the section, and whether it is padding,
+    /// unless it steers control.
     pub fn plain_insn(&self, addr: u64) -> Option<(u8, bool)> {
         let mark = *self.plain.get((addr - self.addr) as usize)?;
         (mark != 0).then_some((mark & !PADS, mark & PADS != 0))
@@ -1816,7 +1821,7 @@ pub fn discover<A: Arch>(image: &Image, frames: &[(u64, u64)], symbols: &[(u64, 
     let frame_ends = std::mem::take(&mut explorer.frame_ends);
     let register_calls = std::mem::take(&mut explorer.register_calls);
     let jump_tables = explorer.jump_tables();
-    let marks = explorer.regions.into_iter().map(Marks::new).collect();
+    let marks = explorer.regions.into_iter().map(|region| Marks::new(image, region)).collect();
     Discovery { starts, jump_tables, referenced: explorer.referenced, data_refs, uncertain_refs, code, inline_tables, after_calls, frame_ends, register_calls, marks }
 }
 

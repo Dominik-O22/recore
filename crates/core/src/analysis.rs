@@ -78,9 +78,10 @@ enum Step<I> {
     Decoded(Decoded<I>),
 }
 
-/// Goes through `bytes`, which are loaded at `from`, decoding what `marks` does not say is plain.
+/// Goes through `bytes`, which [`Image::bytes_from`] gives for `from`, decoding what `marks` does
+/// not say is plain.
 fn steps<'a, A: Arch>(image: &'a Image, bytes: &'a [u8], from: u64, marks: &'a [Marks]) -> impl Iterator<Item = Step<A::Insn>> + 'a {
-    let marks = marks.iter().find(|marks| marks.covers(from));
+    let marks = marks.iter().find(|marks| marks.are_of_bytes_from(image, from));
     let mut decoder = A::decoder(image, bytes, from);
     let (mut offset, mut moved) = (0, false);
     std::iter::from_fn(move || {
@@ -133,8 +134,14 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
             }
             let mut flow = A::flow(&insn, &A::State::default(), image);
             if A::FLOW_READS_STATE && (matches!(flow, Some(Flow::CallIndirect(None) | Flow::JumpIndirect(None))) || A::jumps_by_state(&insn)) {
-                let before = A::decode(image, &bytes[(since - from) as usize..], since).take_while(|before| before.addr < decoded.addr);
-                before.filter_map(|before| before.insn).for_each(|before| A::step(&mut state, &before));
+                // Over all the bytes, as a literal may lie before `since`.
+                let mut decoder = A::decoder(image, bytes, from);
+                A::seek(&mut decoder, (since - from) as usize);
+                while let Some(before) = A::decode_next(&mut decoder).filter(|before| before.addr < decoded.addr) {
+                    if let Some(before) = before.insn {
+                        A::step(&mut state, before);
+                    }
+                }
                 flow = A::flow(&insn, &state, image);
                 A::step(&mut state, &insn);
                 since = decoded.next_addr();
