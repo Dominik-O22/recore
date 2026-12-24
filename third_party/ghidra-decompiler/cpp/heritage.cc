@@ -1573,6 +1573,9 @@ void Heritage::guardStores(const Address &addr,int4 size,vector<Varnode *> &writ
 void Heritage::guardAtomicLoads(const Address &addr,int4 size,const vector<Varnode *> &read,vector<Varnode *> &write)
 
 {
+  // The registers the load reads are its own
+  AddrSpace *spc = addr.getSpace();
+  if (spc != fd->getArch()->getDefaultDataSpace() && spc->getType() != IPTR_SPACEBASE) return;
   for(int4 i=0;i<read.size();++i) {
     PcodeOp *op = read[i]->loneDescend();
     if (op == (PcodeOp *)0 || !fd->getArch()->isAtomicLoad(op)) continue;

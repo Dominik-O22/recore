@@ -1358,6 +1358,18 @@ static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
   return true;
 }
 
+// Where the frame holds the canary whose instructions are at `parts`, or nowhere.
+static Address canary_slot(RdSession *session, const vector<uint64_t> &parts, Funcdata *fd) {
+  for (uint64_t part : parts) {
+    Address at = session->address(part);
+    for (auto it = fd->beginOpMain(at); it != fd->endOpMain(at); ++it) {
+      const Varnode *slot = it->second->getOut();
+      if (!it->second->isDead() && slot != nullptr && slot->getSpace()->getType() == IPTR_SPACEBASE && slot->getSize() == 8) return slot->getAddr();
+    }
+  }
+  return Address();
+}
+
 // Gives the variables of a decompiled function the names rd_name_local recorded, then lists
 // every variable under the name it now has.
 static string name_locals(RdSession *session, uint64_t addr, Funcdata *fd) {
@@ -3564,13 +3576,30 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       fd->warningHeader("Decompiled again without recovered structs the code reaches past the end of: " + names);
     }
     if (!hide_folded(session, addr, fd)) {
-      // The slot of the canary holds something else too, so the function keeps its text.
-      for (uint64_t part : session->image->canaries[addr]) session->image->reads_as.erase(part);
-      session->image->canaries.erase(addr);
+      vector<uint64_t> &canary = session->image->canaries[addr];
+      Address slot = canary_slot(session, canary, fd);
       arch->clearAnalysis(fd);
-      root->reset(*fd);
-      if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
-      hide_folded(session, addr, fd);
+      Symbol *apart = nullptr;
+      if (!slot.isInvalid()) {
+        // An array below the slot took it in. A type that is set keeps the slot out of it.
+        ScopeLocal *scope = fd->getScopeLocal();
+        apart = scope->addSymbol("", arch->types->getBase(8, TYPE_UNKNOWN), slot, Address())->getSymbol();
+        scope->setAttribute(apart, Varnode::typelock);
+        root->reset(*fd);
+        if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
+      }
+      if (apart == nullptr || !hide_folded(session, addr, fd)) {
+        // The slot holds something else too, so the function keeps its text.
+        for (uint64_t part : canary) session->image->reads_as.erase(part);
+        session->image->canaries.erase(addr);
+        if (apart != nullptr) {
+          arch->clearAnalysis(fd);
+          fd->getScopeLocal()->removeSymbol(apart);
+        }
+        root->reset(*fd);
+        if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
+        hide_folded(session, addr, fd);
+      }
     }
     session->locals = name_locals(session, addr, fd);
     ostringstream text;
