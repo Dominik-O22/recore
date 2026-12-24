@@ -484,51 +484,52 @@ fn apply_a32(state: &mut State, insn: A32) {
         return;
     }
     // Data processing, and what shares its encoding.
-    let processes = word >> 26 & 3 == 0;
-    if processes && let Some((register, address)) = insn.adr() {
-        state.set(register, Value::Const(address as u32));
-        return;
-    }
-    if processes && let Some((register, other)) = insn.adds_pc() {
-        let value = match state.registers[other] {
-            Value::Const(offset) => Value::Const(offset.wrapping_add(insn.pc() as u32)),
-            _ => Value::Unknown,
-        };
-        state.set(register, value);
-        return;
-    }
-    if processes && let Some((register, half, top)) = insn.move_half() {
-        let value = match (top, state.registers[register]) {
-            (false, _) => Value::Const(half),
-            (true, Value::Const(low)) => Value::Const(half << 16 | low & 0xFFFF),
-            (true, _) => Value::Unknown,
-        };
-        state.set(register, value);
-        return;
+    if word >> 26 & 3 == 0 {
+        if let Some((register, address)) = insn.adr() {
+            state.set(register, Value::Const(address as u32));
+            return;
+        }
+        if let Some((register, other)) = insn.adds_pc() {
+            let value = match state.registers[other] {
+                Value::Const(offset) => Value::Const(offset.wrapping_add(insn.pc() as u32)),
+                _ => Value::Unknown,
+            };
+            state.set(register, value);
+            return;
+        }
+        if let Some((register, half, top)) = insn.move_half() {
+            let value = match (top, state.registers[register]) {
+                (false, _) => Value::Const(half),
+                (true, Value::Const(low)) => Value::Const(half << 16 | low & 0xFFFF),
+                (true, _) => Value::Unknown,
+            };
+            state.set(register, value);
+            return;
+        }
+        if let Some((_, true)) = insn.exchange() {
+            state.clobber(CALLER_SAVED);
+            return;
+        }
+        if let Some((opcode, _, rn, rd, operand)) = insn.data_processing() {
+            // TST, TEQ, CMP and CMN write nothing.
+            if (8..=11).contains(&opcode) || rd == PC {
+                return;
+            }
+            let value = match (opcode, operand) {
+                // MOV and MVN of a number, MOV of a register and LSL.
+                (13, Operand::Immediate(value)) => Value::Const(value),
+                (15, Operand::Immediate(value)) => Value::Const(!value),
+                (13, Operand::Shifted { rm, left }) => state.registers[rm].shifted(left),
+                // ADD Rd, Rn, Rn: the index doubled, on its way to a table of halfwords.
+                (4, Operand::Shifted { rm, left: 0 }) if rm == rn => state.registers[rn].shifted(1),
+                _ => Value::Unknown,
+            };
+            state.set(rd, value);
+            return;
+        }
     }
     if let Some((_, Transfer::Call)) = insn.direct() {
         state.clobber(CALLER_SAVED);
-        return;
-    }
-    if processes && let Some((_, true)) = insn.exchange() {
-        state.clobber(CALLER_SAVED);
-        return;
-    }
-    if processes && let Some((opcode, _, rn, rd, operand)) = insn.data_processing() {
-        // TST, TEQ, CMP and CMN write nothing.
-        if (8..=11).contains(&opcode) || rd == PC {
-            return;
-        }
-        let value = match (opcode, operand) {
-            // MOV and MVN of a number, MOV of a register and LSL.
-            (13, Operand::Immediate(value)) => Value::Const(value),
-            (15, Operand::Immediate(value)) => Value::Const(!value),
-            (13, Operand::Shifted { rm, left }) => state.registers[rm].shifted(left),
-            // ADD Rd, Rn, Rn: the index doubled, on its way to a table of halfwords.
-            (4, Operand::Shifted { rm, left: 0 }) if rm == rn => state.registers[rn].shifted(1),
-            _ => Value::Unknown,
-        };
-        state.set(rd, value);
         return;
     }
     if let Some(transfer) = insn.transfer() {
