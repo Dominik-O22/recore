@@ -135,16 +135,14 @@ struct Imports<'a> {
     image: &'a Image,
     /// PLT stub address to the slot it jumps through.
     stubs: FxHashMap<u64, u64>,
+    /// The slots of the imports that never return, which takes comparing each name with a list.
+    noreturn: FxHashSet<u64>,
 }
 
 impl<'a> Imports<'a> {
     fn new<A: Arch>(image: &'a Image) -> Self {
-        Imports { image, stubs: A::plt_stubs(image) }
-    }
-
-    /// The import behind a slot address, if the slot is one.
-    fn slot(&self, slot: Option<u64>) -> Option<&'a str> {
-        self.image.import_slots.get(&slot?).map(String::as_str)
+        let noreturn = image.import_slots.iter().filter(|(_, name)| is_noreturn_import(image, name)).map(|(&slot, _)| slot).collect();
+        Imports { image, stubs: A::plt_stubs(image), noreturn }
     }
 
     /// The slot a PLT stub at `addr` jumps through.
@@ -152,9 +150,9 @@ impl<'a> Imports<'a> {
         self.stubs.get(&addr).copied()
     }
 
-    /// The import a PLT stub at `addr` reaches.
-    fn stub(&self, addr: u64) -> Option<&'a str> {
-        self.slot(self.stub_slot(addr))
+    /// The slot of the import a PLT stub at `addr` reaches.
+    fn stub(&self, addr: u64) -> Option<u64> {
+        self.stub_slot(addr).filter(|slot| self.image.import_slots.contains_key(slot))
     }
 }
 
@@ -242,16 +240,16 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut r
         false => seen_outside.insert(index),
     };
     let target_returns = |target: u64| match imports.stub(target) {
-        Some(name) => !is_noreturn_import(imports.image, name),
+        Some(slot) => !imports.noreturn.contains(&slot),
         None => !noreturn.contains(&target),
     };
 
     // What a call or jump through a slot reaches: an import, a local function through a
     // relocated pointer, or something unknown that is assumed to return.
-    let slot_returns = |slot: Option<u64>| match (imports.slot(slot), slot.and_then(|s| program.pointer_slots.get(&s))) {
-        (Some(name), _) => !is_noreturn_import(imports.image, name),
-        (None, Some(&target)) => !noreturn.contains(&target),
-        (None, None) => true,
+    let slot_returns = |slot: Option<u64>| match slot {
+        Some(slot) if imports.image.import_slots.contains_key(&slot) => !imports.noreturn.contains(&slot),
+        Some(slot) => program.pointer_slots.get(&slot).is_none_or(|target| !noreturn.contains(target)),
+        None => true,
     };
 
     let mut result = Walk { may_return: false, reach_end: function.start, complete: true, left_extent: false };
@@ -895,7 +893,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
                         .then(|| (CallTarget::Function(target), noreturn.contains(&target), tail))
                 };
                 let import = |slot: u64, tail: bool| {
-                    imports.slot(Some(slot)).map(|name| (CallTarget::Import(slot), is_noreturn_import(image, name), tail))
+                    image.import_slots.contains_key(&slot).then(|| (CallTarget::Import(slot), imports.noreturn.contains(&slot), tail))
                 };
                 // A slot holds either an import or a relocated pointer to a local function.
                 let through_slot =
@@ -928,7 +926,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         .into_iter()
         .map(|slot| {
             let name = image.import_slots[&slot].clone();
-            Import { slot, noreturn: is_noreturn_import(image, &name), name }
+            Import { slot, noreturn: imports.noreturn.contains(&slot), name }
         })
         .collect();
     import_list.sort_unstable_by_key(|import| import.slot);
