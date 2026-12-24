@@ -267,12 +267,14 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut r
         // function's entry comes first.
         let mut index = first_control_from(addr);
         let boundary = next_start(addr);
+        // A jump can land outside known code, and the next control after it is not its own.
+        let covered = in_extent(addr) || program.is_covered(addr);
         let mut run_start = addr;
         // Whether the last control passed was a call, and whether it was a direct one to a
         // function with a return in it.
         let (mut after_call, mut called) = (false, false);
         loop {
-            let Some(control) = controls.get(index).filter(|c| c.addr < boundary) else {
+            let Some(control) = controls.get(index).filter(|c| covered && c.addr < boundary) else {
                 // Ran off the end of a function, which only code that never returns does, or
                 // into code that no function's extent covers, such as a linker veneer. The
                 // second kind carries on somewhere this walk cannot see, so it may return.
@@ -283,9 +285,7 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, mut r
                     // A block a call goes on into, which runs on into a routine it shares.
                     reached(run_start, boundary);
                 }
-                // `run_start == addr` means nothing was decoded on the way: the jump itself
-                // landed outside known code.
-                if run_start == addr && !program.is_covered(addr) {
+                if !covered {
                     result.may_return = true;
                 }
                 // Running on into the next function is a tail call of it, when code leads
@@ -599,7 +599,13 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             let covered: Vec<(u64, u64)> = functions.iter().map(|f| (f.start, f.end)).collect();
             uncovered(&discovery.code, &covered).into_iter().map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls)).collect()
         } else {
-            Vec::new()
+            // Elsewhere an extent reaches as far as the next entry, which leaves the code of a
+            // section before its first: the cold parts at the top of a module's `.text.unlikely`.
+            let before_first = image.sections.iter().filter(|section| is_function_section(section)).filter_map(|section| {
+                let first = starts.get(starts.partition_point(|&start| start < section.addr)).map_or(section.end(), |&start| start.min(section.end()));
+                (first > section.addr).then_some((section.addr, first))
+            });
+            intersect(&discovery.code, &before_first.collect::<Vec<_>>()).into_iter().map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls)).collect()
         };
 
         // A chunk that several functions jump to the top of is a function they all tail-call,
