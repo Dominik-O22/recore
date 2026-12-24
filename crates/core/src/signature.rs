@@ -325,6 +325,8 @@ fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, numbers
                 found(value);
             }
         }
+        // A shape does not say which instruction moves a constant, since the constant decides it.
+        let word = if !numbers && moves_constant(word) { word & 0x8000_001F | MOVZ } else { word };
         let word = match inside {
             Some((field, ordinal)) => u64::from(word & !(field | blank)) ^ u64::from(ordinal) << 32,
             None => u64::from(word & !blank),
@@ -332,6 +334,15 @@ fn aarch64(bytes: &[u8], start: u64, end: u64, min_words: Option<usize>, numbers
         feed(&mut hash, word);
     }
     Some(hash)
+}
+
+/// `movz` of nothing into `w0`.
+const MOVZ: u32 = 0x5280_0000;
+
+/// Whether an AArch64 instruction sets a register to a constant: `movz`, `movn`, or `orr` of a
+/// mask with the zero register.
+fn moves_constant(word: u32) -> bool {
+    matches!(word & 0x7F80_0000, MOVZ | 0x1280_0000) || word & 0x7F80_03E0 == 0x3200_03E0
 }
 
 /// The number an AArch64 instruction holds: the bits it takes, and the number as the instruction
@@ -497,11 +508,12 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
             }
     };
 
-    // The halves of the pairs that form an address: each `MOVT` with the nearest `MOVW` of its
-    // register before it, and each `MOVW` with the nearest `MOVT` after it, in either direction
-    // up to one of its own kind that sets the register whatever the condition. A pair under
-    // each of two conditions is then two pairs.
-    let moves: Vec<Option<(usize, u32, bool)>> = decoded.iter().map(|one| one.insn.and_then(arm::Insn::move_half)).collect();
+    // The halves of the pairs that form an address: each `MOVT` with the nearest move of a
+    // constant into its register before it, a `MOVW` or a `MOV` where the low half is one it
+    // can hold, and each such move with the nearest `MOVT` after it, in either direction up to
+    // one of its own kind that sets the register whatever the condition. A pair under each of
+    // two conditions is then two pairs.
+    let moves: Vec<Option<(usize, u32, bool)>> = decoded.iter().map(|one| one.insn.and_then(|insn| insn.move_half().or_else(|| insn.constant().map(|(register, value)| (register, value, false))))).collect();
     let partner = |index: usize, register: usize, top: bool| {
         let step = |other: usize| match moves[other] {
             Some((with, value, other_top)) if with == register && other_top != top => Some(Some((other, value))),
@@ -517,7 +529,7 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
         if !top && partner(other, register, true).is_some_and(|(low, _)| low == index) {
             return None;
         }
-        let whole = if top { value << 16 | paired } else { paired << 16 | value };
+        let whole = if top { value << 16 | paired & 0xFFFF } else { paired << 16 | value & 0xFFFF };
         Some((!is_address(whole, index.max(other), register)).then_some(i128::from(whole)))
     };
 
@@ -528,13 +540,14 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
             Some(arm::Insn::Thumb(insn)) => (u32::from(insn.hw1) | u32::from(insn.hw2) << 16, thumb_held(insn)),
             None => (image.bytes_from(one.addr)?.iter().take(usize::from(one.len)).fold(0, |word, &byte| word << 8 | u32::from(byte)), Held::Nothing),
         };
-        let field = match held {
-            Held::Nothing => 0,
+        let kept = |field: u32| u64::from(bits & !field) | u64::from(one.len) << 32;
+        let kept = match held {
+            Held::Nothing => kept(0),
             Held::Place { field, target, call } => {
                 if !call && !leaves(one.addr, target) {
                     feed(&mut shape, decoded.partition_point(|one| one.addr < target) as u64);
                 }
-                field
+                kept(field)
             }
             // What a literal load reads: a number, or an address.
             Held::Literal { field, at: (at, to), register } => {
@@ -542,17 +555,21 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
                 let value = loaded.map(|loaded| loaded.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte)));
                 let address = |value: u64| register.is_some_and(|register| pointer_slots.contains_key(&at) || is_address(value as u32, index, register));
                 found(value.filter(|&value| !address(value)).map(i128::from));
-                field
+                kept(field)
             }
             Held::Number { field, value } => {
                 match moves[index] {
                     Some((register, value, top)) => half(index, register, value, top).into_iter().for_each(&mut *found),
                     None => found(Some(value)),
                 }
-                field
+                kept(field)
+            }
+            Held::Move { operation, register, value } => {
+                half(index, register, value, false).into_iter().for_each(&mut *found);
+                operation.into()
             }
         };
-        feed(&mut shape, u64::from(bits & !field) | u64::from(one.len) << 32);
+        feed(&mut shape, kept);
     }
     Some(shape)
 }
@@ -568,6 +585,9 @@ enum Held {
     Literal { field: u32, at: (u64, u64), register: Option<usize> },
     /// A constant or the offset of a load or store, as the instruction uses it.
     Number { field: u32, value: i128 },
+    /// A constant moved into a register. The constant decides which instruction can move it, so
+    /// `operation` is one for them all.
+    Move { operation: u32, register: usize, value: u32 },
 }
 
 /// The bits a field of a register covers.
@@ -594,6 +614,10 @@ fn a32_held(insn: A32) -> Held {
     if let Some((_, target)) = insn.adr() {
         // The offset and whether it is added or taken away.
         return Held::Place { field: 0x01E0_0FFF, target, call: false };
+    }
+    if let Some((register, value)) = insn.constant() {
+        // The condition, whether it sets the flags, and the register, in a `MOV`.
+        return Held::Move { operation: word & 0xF010_F000 | 0x03A0_0000, register, value };
     }
     if let Some((_, value, _)) = insn.move_half() {
         return Held::Number { field: 0x000F_0FFF, value: value.into() };
@@ -647,6 +671,10 @@ fn thumb_held(insn: thumb::Insn) -> Held {
     if let Some((_, target)) = insn.adr() {
         return Held::Place { field: if insn.wide() { both(0x04A0, 0x70FF) } else { 0x00FF }, target, call: false };
     }
+    if let Some((register, value)) = insn.constant() {
+        // The 16-bit `MOVS`, with room for the high registers.
+        return Held::Move { operation: 0x2000 | (register as u32) << 16, register, value };
+    }
     if let Some((_, value, _)) = insn.move_half() {
         return Held::Number { field: both(0x040F, 0x70FF), value: value.into() };
     }
@@ -660,8 +688,8 @@ fn thumb_held(insn: thumb::Insn) -> Held {
             0b00000..=0b00010 if five != 0 => (0x07C0, five.into()),
             // ADD and SUB of three bits.
             0b00011 if hw1 & 0x0400 != 0 => (0x01C0, (five & 7).into()),
-            // MOV, CMP, ADD and SUB of eight bits.
-            0b00100..=0b00111 => (0x00FF, eight.into()),
+            // CMP, ADD and SUB of eight bits.
+            0b00101..=0b00111 => (0x00FF, eight.into()),
             // Loads and stores at five bits of offset: of a word, a byte, a halfword.
             0b01100 | 0b01101 => (0x07C0, (five * 4).into()),
             0b01110 | 0b01111 => (0x07C0, five.into()),
@@ -1115,6 +1143,32 @@ mod tests {
         };
         assert_eq!(numbers_of(Machine::Arm, code(0x1234_5678, 0x1_0001)), [Some(0x1_0001), Some(0x1234_5678)]);
         assert_eq!(numbers_of(Machine::Arm, code(0x40_0004, 0x40_0008)), [None, None]);
+    }
+
+    #[test]
+    fn a_constant_moved_by_another_instruction_is_a_change_of_a_number() {
+        let hashes = |machine, code: Vec<u8>| arm_hashes(machine, code, 0x40_0000, 0x50_0000, None);
+        let a32 = |word: u32| hashes(Machine::Arm, [word, 0xE12F_FF1E].into_iter().flat_map(u32::to_le_bytes).collect());
+        // cbz r0 past what moves the constant, which is one halfword long or two; bx lr.
+        let thumb = |halfwords: &[u16]| {
+            let branch = if halfwords.len() == 1 { 0xB100 } else { 0xB108 };
+            hashes(Machine::Thumb, [branch].iter().chain(halfwords).chain([&0x4770]).flat_map(|half| half.to_le_bytes()).collect())
+        };
+        let aarch64 = |word: u32| hashes(Machine::Aarch64, [word, 0xD65F_03C0].into_iter().flat_map(u32::to_le_bytes).collect());
+        let moves = [
+            [a32(0xE3A0_1F8E), a32(0xE300_1239), a32(0xE3E0_1001)], // mov r1, #568; movw r1, #569; mvn r1, #1
+            [thumb(&[0x2139]), thumb(&[0xF44F, 0x710E]), thumb(&[0xF240, 0x2139])], // movs r1, #57; mov.w r1, #568; movw r1, #569
+            [aarch64(0x5280_4701), aarch64(0x3208_9FE1), aarch64(0x1280_0021)], // mov w1, #568; #0xff00ff00; #-2
+        ];
+        for [one, two, three] in moves {
+            assert_eq!([one.1, one.1], [two.1, three.1]);
+            assert!(one.0 != two.0 && two.0 != three.0 && one.0 != three.0);
+        }
+        // The same constant in another encoding changes nothing: mov r1, #56 and movw r1, #56.
+        assert_eq!(a32(0xE3A0_1038), a32(0xE300_1038));
+        // add r1, r4, #1424 is another instruction, and so is the move into another register.
+        assert_ne!(a32(0xE300_1239).1, a32(0xE284_1E59).1);
+        assert_ne!(a32(0xE300_1239).1, a32(0xE300_2239).1);
     }
 
     #[test]

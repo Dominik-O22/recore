@@ -147,6 +147,16 @@ impl A32 {
         (self.condition() != 15).then(|| (self.rd(), self.word >> 4 & 0xF000 | self.word & 0xFFF, top))
     }
 
+    /// `MOV`, `MVN` and `MOVW` of a constant: the register and the constant it gets.
+    pub(crate) fn constant(self) -> Option<(usize, u32)> {
+        match (self.move_half(), self.data_processing()) {
+            (Some((register, value, false)), _) => Some((register, value)),
+            (_, Some((13, _, _, rd, Operand::Immediate(value)))) => Some((rd, value)),
+            (_, Some((15, _, _, rd, Operand::Immediate(value)))) => Some((rd, !value)),
+            _ => None,
+        }
+    }
+
     /// A load or store of one register, of a byte, a halfword, a word or two words. Inlined
     /// wherever it is called, so each caller computes only the fields it reads: out of line,
     /// analyzing A32 code executes 20 to 30% more instructions.
@@ -309,6 +319,14 @@ impl Insn {
         match self {
             Insn::A32(insn) => insn.move_half(),
             Insn::Thumb(insn) => insn.move_half(),
+        }
+    }
+
+    /// `MOV`, `MVN` and `MOVW` of a constant: the register and the constant it gets.
+    pub(crate) fn constant(self) -> Option<(usize, u32)> {
+        match self {
+            Insn::A32(insn) => insn.constant(),
+            Insn::Thumb(insn) => insn.constant(),
         }
     }
 

@@ -228,6 +228,18 @@ impl Insn {
         Some((self.rd(), value, top))
     }
 
+    /// `MOVS`, `MOV.W`, `MVN` and `MOVW` of a constant: the register and the constant it gets.
+    pub(crate) fn constant(self) -> Option<(usize, u32)> {
+        if !self.wide() {
+            return (self.hw1 >> 11 == 0b00100).then(|| (self.low_register(8), u32::from(self.hw1 & 0xFF)));
+        }
+        match self.hw1 & 0xFBEF {
+            0xF04F if self.hw2 & 0x8000 == 0 => Some((self.rd(), self.immediate())),
+            0xF06F if self.hw2 & 0x8000 == 0 => Some((self.rd(), !self.immediate())),
+            _ => self.move_half().filter(|&(.., top)| !top).map(|(register, value, _)| (register, value)),
+        }
+    }
+
     /// `TBB [Rn, Rm]` or `TBH [Rn, Rm, LSL #1]`: `(Rn, Rm, entry size)`.
     pub(crate) fn table_branch(self) -> Option<(usize, usize, u64)> {
         (self.wide() && self.hw1 & 0xFFF0 == 0xE8D0 && self.hw2 & 0xFFE0 == 0xF000).then(|| (self.rn(), usize::from(self.hw2 & 15), if self.hw2 & 0x10 != 0 { 2 } else { 1 }))
