@@ -774,12 +774,12 @@ void Merge::mergeOp(PcodeOp *op)
       }
   }
 				// Now test if a merge violates cover restrictions
-  if (!mergeTestOp(op,max,clash)) {	// If there are cover restrictions
+  if (!mergeTestOp(op,max,clash)) {	// recore: see mergeTestOp.  If there are cover restrictions
     nexttrim = 0;
     while(nexttrim < max) {
       trimOpInput(op,nexttrim); // Trim one of the branches
 				// Try the merge restriction test again
-      if (mergeTestOp(op,max,clash)) break; // We successfully test merged everything
+      if (mergeTestOp(op,max,clash)) break; // recore: see mergeTestOp.  We successfully test merged everything
       nexttrim += 1;
     }
     if (nexttrim == max)	// One last trim we can try

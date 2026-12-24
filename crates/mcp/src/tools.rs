@@ -1624,6 +1624,22 @@ mod tests {
         assert_eq!(error.to_string(), "`diff` has no option `context`. Its options: `function`, `limit`, `path`, `timeout`, `to`.");
     }
 
+    /// A file may list its relocations in any order, and one slot twice, of which the first counts.
+    #[test]
+    fn the_names_of_a_table_do_not_depend_on_the_order_of_its_relocations() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/tables.elf");
+        let image = recore::Image::load(std::path::Path::new(path)).unwrap();
+        let analysis = recore::analyze(&image);
+        let mut program = Program::new(image, analysis);
+        let slots = program.image.relative_targets.clone();
+        let names = |program: &Program| slots.iter().map(|&(_, target)| table_names(program, target).into_iter().collect()).collect::<Vec<BTreeSet<_>>>();
+        let listed = names(&program);
+        assert!(listed.iter().any(|names| !names.is_empty()));
+        program.image.relative_targets.reverse();
+        program.image.relative_targets.extend(slots.iter().map(|&(slot, _)| (slot, 0)));
+        assert_eq!(names(&program), listed);
+    }
+
     /// A recovered struct is named after the function it was recovered in. In a later build
     /// where that function moved, the line that names it is the same line.
     #[test]
