@@ -642,6 +642,20 @@ void PrintC::opCall(const PcodeOp *op)
   if (count > 0) {
     for(int4 i=0;i<count-1;++i)
       pushOp(&comma,op);
+    // recore: an argument with a name is printed as /*name*/value. The hidden token prints the
+    // comma before the name, and keeps the name on the line of the value.
+    vector<string> names = glb->argumentNames(*fc);
+    if (!names.empty()) {
+      for(int4 i=1;i<op->numInput();++i) {
+	if (i <= names.size() && !names[i-1].empty()) {
+	  pushOp(&hidden,op);
+	  emit->print("/*" + names[i-1] + "*/",EmitMarkup::comment_color);
+	}
+	pushVn(op->getIn(i),op,mods);
+	recurse();
+      }
+      return;
+    }
     // implied vn's pushed on in reverse order for efficiency
     // see PrintLanguage::pushVnImplied
     for(int4 i=op->numInput()-1;i>=1;--i) {

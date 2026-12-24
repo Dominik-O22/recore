@@ -90,8 +90,6 @@ struct RdDecompiled {
   size_t global_count;
   // What the C names at each load and store, if rd_set_members asked for it: see `dump_members`.
   const char *members;
-  // The prototypes that say which argument of a call is which: see `telling_prototypes`.
-  const char *prototypes;
 };
 
 // What struct recovery hands to recore and gets back: see `recover_structs`, and
@@ -564,6 +562,12 @@ class SectionArchitecture : public SleighArchitecture {
   bool returnsNoValue(Funcdata &data, ParamActive &active) override {
     return returns_no_value && returns_no_value(data, active);
   }
+
+  // The names to print in front of a call's arguments: see `argument_names`.
+  std::function<vector<string>(const FuncCallSpecs &)> argument_names;
+  vector<string> argumentNames(const FuncCallSpecs &call) override {
+    return argument_names ? argument_names(call) : vector<string>();
+  }
 };
 
 void fail(char *err, size_t errlen, const string &message) {
@@ -616,6 +620,8 @@ struct RdSession {
   // Functions rd_saves_argument_registers named: those that save their argument registers
   // where va_arg reads them, whose prototypes are kept as the least a call passes.
   set<uint64_t> variadic;
+  // Functions rd_leave_unexplained named, whose arguments are printed without their names.
+  set<string> unexplained;
   // Calls whose arguments rd_format_call settled before their function was decompiled.
   set<pair<uint64_t, uint64_t>> format_calls;
   // Names given to variables, per function: the variable's place and its name.
@@ -641,7 +647,7 @@ struct RdSession {
   map<const Datatype *, bool> recovered;
 
   // Backing storage for the last RdDecompiled, listing and type layout.
-  string c_text, return_type, flow, locals, members, prototypes, text;
+  string c_text, return_type, flow, locals, members, text;
   vector<string> strings;
   vector<RdParam> params;
   vector<RdGlobal> globals;
@@ -1322,42 +1328,27 @@ static vector<RdGlobal> globals_of(const RdSession *session, const Funcdata *fd)
   return out;
 }
 
-// The functions `fd` calls with a constant that could be one of several parameters, such as the
-// flags or the size of an allocation: a line each, of the name, a tab, and the prototype with its
-// parameter names. Two parameters can be taken for each other when both are numbers, and a
-// prototype tells them apart only if it was given names, not the engine's own `param_1`.
-static string telling_prototypes(const Funcdata *fd) {
-  string out;
-  set<const Funcdata *> told;
-  const auto named = [](const ProtoParameter *param) { return param->isNameLocked() && param->getName().compare(0, 6, "param_") != 0; };
-  const auto declared = [](const Datatype *type, const string &name) {
-    const string text = type_name(type);
-    return text + (name.empty() || text.back() == '*' ? "" : " ") + name;
-  };
-  for (int4 i = 0; i < fd->numCalls(); ++i) {
-    const FuncCallSpecs *call = fd->getCallSpecs(i);
-    const Funcdata *callee = call->getFuncdata();
-    if (callee == nullptr) continue;
-    const FuncProto &proto = callee->getFuncProto();
-    const PcodeOp *op = call->getOp();
-    int4 numbers = 0;
-    bool constant = false;
-    for (int4 j = 0; j < proto.numParams(); ++j) {
-      const ProtoParameter *param = proto.getParam(j);
-      const uint32_t kind = kind_of(param->getType());
-      if ((kind != RD_KIND_INT && kind != RD_KIND_FLOAT) || !named(param)) continue;
-      ++numbers;
-      constant |= j + 1 < op->numInput() && op->getIn(j + 1)->isConstant();
-    }
-    if (numbers < 2 || !constant || !told.insert(callee).second) continue;
-    out += call->getName() + '\t' + declared(proto.getOutputType(), call->getName()) + '(';
-    for (int4 j = 0; j < proto.numParams(); ++j) {
-      const ProtoParameter *param = proto.getParam(j);
-      out += (j == 0 ? "" : ", ") + declared(param->getType(), named(param) ? param->getName() : "");
-    }
-    out += proto.isDotdotdot() ? ", ...)\n" : ")\n";
+// A name for each number `call` passes to a function that takes several, such as the flags and the
+// size of an allocation, if one of them is a constant: a reader takes such parameters for each
+// other. None unless the prototype was given names, not the engine's own `param_1`.
+static vector<string> argument_names(const RdSession *session, const FuncCallSpecs &call) {
+  const Funcdata *callee = call.getFuncdata();
+  if (callee == nullptr || session->unexplained.count(call.getName()) != 0) return {};
+  const FuncProto &proto = callee->getFuncProto();
+  const PcodeOp *op = call.getOp();
+  vector<string> names(proto.numParams());
+  int4 numbers = 0;
+  bool constant = false;
+  for (int4 i = 0; i < proto.numParams(); ++i) {
+    const ProtoParameter *param = proto.getParam(i);
+    const uint32_t kind = kind_of(param->getType());
+    if ((kind != RD_KIND_INT && kind != RD_KIND_FLOAT) || !param->isNameLocked() || param->getName().compare(0, 6, "param_") == 0) continue;
+    names[i] = param->getName();
+    ++numbers;
+    constant |= i + 1 < op->numInput() && op->getIn(i + 1)->isConstant();
   }
-  return out;
+  if (numbers < 2 || !constant) names.clear();
+  return names;
 }
 
 // The decompiler's name for an operation. The four that only exist after analysis share their
@@ -1626,6 +1617,7 @@ RdSession *rd_session_new(const char *spec_dir, const char *language, const RdSe
     session->arch->init(session->store);
     session->arch->start_types = [session](Funcdata &fd) { recover_structs(session, fd); };
     session->arch->returns_no_value = [session](Funcdata &fd, ParamActive &active) { return returns_what_callers_read(session, fd, active); };
+    session->arch->argument_names = [session](const FuncCallSpecs &call) { return argument_names(session, call); };
     // Use the contents of read-only memory as constants, as Ghidra does by default. This is
     // what turns a call through a pointer table into a call to a known function.
     session->arch->readonlypropagate = true;
@@ -1806,6 +1798,9 @@ int rd_open_return(RdSession *session, const char *name, char *err, size_t errle
     fd->getFuncProto().setOutputLock(false);
   });
 }
+
+// Prints calls to the function `name` without the names of its arguments.
+void rd_leave_unexplained(RdSession *session, const char *name) { session->unexplained.insert(name); }
 
 // Declares that the code at `addr` only forwards to the import behind `slot`: a PLT stub or an
 // import thunk. It gets the import's name and, if one was declared, its prototype, so calls
@@ -3447,7 +3442,6 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     ostringstream members;
     if (session->want_members) dump_members(session, fd, members);
     session->members = members.str();
-    session->prototypes = session->print_c ? telling_prototypes(fd) : "";
 
     const FuncProto &proto = fd->getFuncProto();
     session->return_type = type_name(proto.getOutputType());
@@ -3511,7 +3505,6 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     }
     out->flow = session->flow.c_str();
     out->members = session->members.c_str();
-    out->prototypes = session->prototypes.c_str();
     out->locals = session->locals.c_str();
     spills = spills_a_register_param(fd);
     out->flags = (fd->hasBadData() ? RD_BAD_DATA : 0) |

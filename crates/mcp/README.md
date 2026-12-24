@@ -31,7 +31,7 @@ Every tool takes `path`, the binary to analyze, and answers with text. Addresses
 | `type` | `name`? | Size, alignment and fields with offsets of a struct or union, or the values of an enum. A struct kept with `rename` also lists the functions passed a pointer to it. Without `name`, what `declare` and `rename` have recorded. |
 | `structs` | `function`, `refused`?, `timeout`? | The structs a function's pointer parameters got, and the pointers their fields hold. With `refused`, also each pointer read through that got none, and why. |
 
-Under a function's C, `decompile` lists the prototypes that tell its arguments apart, such as `// void *kmalloc_trace(void *s, uint4 gfpflags, size_t size)` for a call that reads `kmalloc_trace(cache,0xdc0,0x168)`. A callee gets a line when it is passed a constant for a number and takes at least two numbers whose names are known. The best known functions of the C library, such as `memset`, get none, and neither does a kernel function whose prototype is not known for the kernel version the module was built for, which its `vermagic` says.
+`decompile` prints the name of a parameter in front of its argument where a reader could take one number for another, as in `kmalloc_trace(cache,/*gfpflags*/0xdc0,/*size*/0x168)`. A call gets the names of its numbers when one of them is a constant and the callee takes at least two whose names are known. Calls to the best known functions of the C library, such as `memset`, get none, and neither does a call to a kernel function whose prototype is not known for the kernel version the module was built for, which its `vermagic` says.
 
 The decompiler prints unnamed functions as `func_0x10001000`. Every address argument accepts that form.
 

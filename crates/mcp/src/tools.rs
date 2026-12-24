@@ -204,7 +204,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
             "What refers to an address, or with `offset` what uses a field of a structure. For an address: call sites if it is a function or an import slot, and the instructions that read or write it or take its address, with the function each is in. If the address holds pointers, such as a vtable, a table of strings or a struct of functions, lists each slot to the end of the table with its offset and what it points to, empty slots in a row as one line. In a Linux kernel with BTF, a table of functions whose prototypes say which struct it is, such as a `file_operations`, lists each by its member: `.unlocked_ioctl -> binder_ioctl`.",
             xrefs,
         ),
-        on_binary("decompile", "Decompiles functions to C with Ghidra's decompiler. After a function come the prototypes that say which argument is which, one line for each callee that is passed a constant and takes several numbers. A function that crashes the decompiler or runs out of time is reported and the others still come back.", decompile),
+        on_binary("decompile", "Decompiles functions to C with Ghidra's decompiler. Where a call passes a constant to a function that takes several numbers, each number has its parameter's name in front, as in `kmalloc_trace(cache,/*gfpflags*/0xdc0,/*size*/0x168)`. A function that crashes the decompiler or runs out of time is reported and the others still come back.", decompile),
         on_binary(
             "unnamed",
             "The data addresses the code reads or writes that have no name, the most accessed first, with how many instructions read and write each and the functions they are in. In firmware these are the chip's registers and the program's variables: name the first few with `rename`, or in the names file of the layout, and the code that uses them reads by name.",
@@ -310,7 +310,11 @@ fn comparable(c_text: &str, program: &Program, in_new: &dyn Fn(u64) -> Option<u6
     // A bare number is an address only if the code refers to what is there: in an image
     // loaded at zero, a line number or a size is inside some section too.
     let referred_to = |addr: u64| program.refs_to(addr).next().is_some() || program.string_at(addr).is_some();
+    // What `decompile` prints in front of an argument, as in `/*size*/0x168`. One build may know
+    // the names, from its debug information or its kernel's version, where the other does not.
+    let argument_name = regex::Regex::new(r"/\*\w+\*/").expect("a valid expression");
     let line_key = |line: &str| {
+        let line = argument_name.replace_all(line, "");
         // `iVar3` and `iVar5` are both an `iVar`: which number a variable got says nothing.
         let line = numbered.replace_all(line.trim(), |found: &regex::Captures| found[0].trim_end_matches(|c: char| c.is_ascii_hexdigit() || c == '_').to_string());
         let line = recovered.replace_all(&line, |found: &regex::Captures| match u64::from_str_radix(&found[1], 16) {
@@ -1422,14 +1426,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
                 for (addr, comment) in comments(binary, &binary.program.body(entry)).into_iter().filter(|(_, comment)| !text.contains(comment)) {
                     writeln!(out, "// {addr:#x}: {comment}")?;
                 }
-                writeln!(out, "{}", text.trim_matches('\n'))?;
-                // With `around`, only those of the calls it shows.
-                let word = |c: char| c.is_alphanumeric() || c == '_';
-                let shown = |name: &str| text.match_indices(name).any(|(at, _)| !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word));
-                for (_, prototype) in record.prototypes.iter().filter(|(name, _)| shown(name)) {
-                    writeln!(out, "// {prototype}")?;
-                }
-                writeln!(out)?;
+                writeln!(out, "{}\n", text.trim_matches('\n'))?;
             }
             (status, _) => {
                 failed += 1;

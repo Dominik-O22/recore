@@ -340,22 +340,36 @@ fn a_table_of_pointers_is_told_to_its_end() {
 fn a_call_that_passes_a_constant_says_which_parameter_it_is() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/calls.o");
     let mut client = Client::start();
-    let mut prototypes = |mut arguments: Value| {
-        arguments["path"] = path.into();
-        let text = client.tool("decompile", arguments).unwrap();
-        text.lines().skip(1).filter_map(|line| line.strip_prefix("// ")).map(str::to_owned).collect::<Vec<_>>()
-    };
-    let allocation = "void *kmalloc_trace(void *s, uint4 gfpflags, size_t size)";
-    // Once for two calls. `memset` needs no telling, `usb_submit_urb` takes a single number, and
-    // the module's own function has no names to tell.
-    assert_eq!(prototypes(json!({ "functions": ["allocates"] })), [allocation]);
-    assert_eq!(prototypes(json!({ "around": "0xffffffffc0000037" })), [allocation]);
-    assert!(prototypes(json!({ "around": "0xffffffffc00000b3" })).is_empty());
-    assert_eq!(prototypes(json!({ "functions": ["adds"] })), ["int4 idr_alloc(void *idr, void *ptr, int4 start, int4 end, uint4 gfp)"]);
-    // Kernels disagree on its parameters: in 5.15 the flags came first.
-    assert!(prototypes(json!({ "functions": ["reserves"] })).is_empty());
+    let mut c_text = |function: &str| client.tool("decompile", json!({ "path": path, "functions": [function] })).unwrap();
+    let text = c_text("allocates");
+    assert!(text.contains("kmalloc_trace(param_1,/*gfpflags*/0xdc0,/*size*/0x168)"), "{text}");
+    // `memset` needs no telling, `usb_submit_urb` takes a single number, and the module's own
+    // function has no names to tell.
+    assert_eq!(text.matches("/*").count(), 4, "{text}");
+    // A variable has its name too, in a call that passes a constant beside it.
+    let text = c_text("adds");
+    assert!(text.contains("/*start*/param_3,/*end*/param_4,/*gfp*/0xcc0)"), "{text}");
+    // Kernels disagree on the parameters of `bio_alloc_bioset`: in 5.15 the flags came first.
+    assert!(!c_text("reserves").contains("/*"));
     // Every number it passes is a variable.
-    assert!(prototypes(json!({ "functions": ["passes"] })).is_empty());
+    assert!(!c_text("passes").contains("/*"));
+}
+
+#[test]
+fn a_name_only_one_build_has_for_an_argument_is_no_change() {
+    // The same module, built for a kernel older than any whose prototypes recore has.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/calls.o");
+    let mut older = std::fs::read(path).unwrap();
+    let license = older.windows(12).position(|bytes| bytes == b"license=GPL\0").unwrap();
+    older[license..license + 12].copy_from_slice(b"vermagic=5.4");
+    let dir = edits_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let older_path = dir.join("older.o");
+    std::fs::write(&older_path, older).unwrap();
+    let mut client = Client::start();
+    assert!(!client.tool("decompile", json!({ "path": older_path, "functions": ["allocates"] })).unwrap().contains("/*"));
+    let diff = client.tool("diff", json!({ "path": older_path, "to": path, "function": "allocates" })).unwrap();
+    assert!(diff.contains("the C is the same line for line"), "{diff}");
 }
 
 #[test]

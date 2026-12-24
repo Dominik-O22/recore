@@ -70,6 +70,11 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   that register's trial active, so the function returns a value in the same decompilation.
   Upstream has no way to take what the callers show. Marked with `recore:` comments.
 
+- `cpp/architecture.hh` and `cpp/printc.cc`, `Architecture::argumentNames`: a virtual method,
+  which names nothing in the engine, that `PrintC::opCall` asks for a name to print as a comment
+  in front of each argument of a call. `crates/decomp` names the numbers a call passes to a
+  function whose prototype has names. Marked with `recore:` comments.
+
 - `cpp/funcdata_varnode.cc`, `Funcdata::onlyOpUse`: a value that reaches one of the function's
   returns is still taken for what it returns when a call that never returns, to a function
   whose prototype is not locked, also reads it. Upstream counts any call that reads the value
