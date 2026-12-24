@@ -6,6 +6,9 @@
 # arch/arm64/include/asm/atomic_ll_sc.h, ATOMIC_OP
 4.19 void __ll_sc_atomic_add(int4 i, void *v)
 4.19 void __ll_sc_atomic_sub(int4 i, void *v)
+# include/linux/reset.h
+4.19 void *__devm_reset_control_get(void *dev, char *id, int4 index, bool shared, bool optional)
+4.19 void *of_reset_control_array_get(void *np, bool shared, bool optional)
 
 # The Pixel 2's 4.4, android-msm-wahoo-4.4-android11.
 # arch/arm64/include/asm/uaccess.h

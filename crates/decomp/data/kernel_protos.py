@@ -21,10 +21,11 @@ modules built with that kernel, whose `.BTF` is split BTF on top of the kernel's
 
 A line starts with the versions it holds for: `5.10-6.12` where the oldest kernel that has it is
 5.10, the newest 6.12, and none between them has another, and `5.10` where one kernel has it. A
-function that changed has a line for each prototype, oldest first: 425 do, with 451 lines more
+function that changed has a line for each prototype, oldest first: 427 do, with 453 lines more
 than names. recore takes the line nearest to the version a module was built for, and explains a
-call only where that version is within the line's. Left out, 5.15 and 6.1 say how good that is.
-Where the kernels on both sides of one agree, it has their line too, but for 3 of 9,425 names.
+call only where that version is within the line's or every line passes the same arguments. The
+second is an assumption about a version not read here, which 4.19 broke for the two functions of
+include/linux/reset.h in kernel_headers.txt. Left out, 5.15 and 6.1 say how good it is. Where the kernels on both sides of one agree, it has their line too, but for 3 of 9,425 names.
 Where they differ, it has the older one's for 193 names, the newer one's for 154 and neither for
 20, so neither side is the better guess. Nor is anything known before the oldest: 41 of the 4,328
 names 5.10 shares with 5.15 take other arguments there, and 79 of 3,981 differ from 6.12's.

@@ -127,22 +127,22 @@ fn archived(platform: Platform, name: &str) -> Option<(&'static str, &'static st
 }
 
 /// The prototype of a kernel function for a module built for the release `built_for`, and whether
-/// it is known to be that release's. The nearest release that is known decides, and the older of
-/// two as near. For a module that does not say, the newest does, and the prototype counts as known
-/// where every release passes the same arguments.
+/// its arguments are known to be that release's. The nearest release that has a line decides, the
+/// older of two as near, and the newest for a module that does not say. The arguments are known
+/// within the versions of the line, and assumed elsewhere if every line passes the same ones.
 fn kernel(built_for: Option<Release>, name: &str) -> Option<(&'static str, bool)> {
-    let lines = entries(KERNEL, name);
+    let lines: Vec<_> = entries(KERNEL, name).collect();
+    let (_, newest) = *lines.last()?;
+    let unchanged = lines.iter().all(|(_, prototype)| numbers(prototype).eq(numbers(newest)));
     let Some(built_for) = built_for else {
-        let prototypes: Vec<&str> = lines.map(|(_, prototype)| prototype).collect();
-        let newest = *prototypes.last()?;
-        return Some((newest, prototypes.iter().all(|prototype| numbers(prototype).eq(numbers(newest)))));
+        return Some((newest, unchanged));
     };
     let distance = |versions: &str| {
         let (oldest, newest) = versions.split_once('-').unwrap_or((versions, versions));
         Some(release(oldest)?.saturating_sub(built_for) + built_for.saturating_sub(release(newest)?))
     };
-    let (distance, prototype) = lines.filter_map(|(versions, prototype)| Some((distance(versions)?, prototype))).min_by_key(|line| line.0)?;
-    Some((prototype, distance == 0))
+    let (distance, prototype) = lines.into_iter().filter_map(|(versions, prototype)| Some((distance(versions)?, prototype))).min_by_key(|line| line.0)?;
+    Some((prototype, unchanged || distance == 0))
 }
 
 /// The parameters of a prototype, each as its name if it is a number and as `None` if a pointer.
@@ -579,7 +579,8 @@ pub fn source(platform: Platform, name: &str) -> Option<&'static str> {
 }
 
 /// Whether the parameter names [`declare`] gives the import `name` hold for `platform`: not those
-/// of a kernel function that is not known to be that of the kernel the module was built for.
+/// of a kernel function whose arguments are not known to be those of the kernel the module was
+/// built for.
 fn explains(platform: Platform, name: &str) -> bool {
     match platform {
         Platform::LinuxKernel(built_for) => kernel(built_for, name).is_none_or(|(_, known)| known),
@@ -651,10 +652,10 @@ mod tests {
         assert_eq!(words, [Some(0), Some(2), None, None, None, None, None]);
     }
 
-    /// `bio_alloc_bioset` changed by 5.15, in a width, and by 6.1. `memdup_user` never did, and
-    /// 6.12 no longer exports `__alloc_percpu`.
+    /// `bio_alloc_bioset` changed by 5.15, in a width, and by 6.1. `memdup_user` never did, only
+    /// the name of `kfree`'s pointer did, and 6.12 no longer exports `__alloc_percpu`.
     #[test]
-    fn a_kernel_function_takes_the_prototype_of_the_nearest_release_and_is_explained_within_what_is_known() {
+    fn a_kernel_function_takes_the_prototype_of_the_nearest_release_and_is_explained_where_its_arguments_are_known() {
         let of = |version: Option<&str>, name| {
             let platform = Platform::LinuxKernel(version.map(|version| release(version).unwrap()));
             let (_, prototype) = archived(platform, name).unwrap();
@@ -667,9 +668,9 @@ mod tests {
         assert_eq!(found, known);
         assert_eq!(of(None, "bio_alloc_bioset"), (v6_1, false));
 
-        let explained = |name| [Some("5.4"), Some("5.10"), Some("6.6"), Some("6.12"), None].map(|version| of(version, name).1);
-        assert_eq!(explained("memdup_user"), [false, true, true, true, true]);
-        assert_eq!(explained("__alloc_percpu"), [false, true, false, false, true]);
+        for name in ["memdup_user", "kfree", "__alloc_percpu"] {
+            assert_eq!([Some("4.4"), Some("5.10"), Some("6.12"), None].map(|version| of(version, name).1), [true; 4], "{name}");
+        }
     }
 
     /// Without a version, a name keeps being explained where only a pointer's name or a width
