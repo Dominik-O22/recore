@@ -214,6 +214,23 @@ impl Program {
         }
     }
 
+    /// The function that the one at `entry` does nothing but jump to, after a landing pad or none,
+    /// as an entry of the jump tables of Clang's CFI does: what a pointer to that entry stands for.
+    pub fn behind(&self, entry: u64) -> Option<u64> {
+        const BTI_C: [u8; 4] = [0x5f, 0x24, 0x03, 0xd5];
+        let function = self.function(entry)?;
+        let &[(start, end)] = function.ranges.as_slice() else { return None };
+        let lands = self.image.machine == Machine::Aarch64 && end - start == 8 && self.image.bytes_from(start).is_some_and(|bytes| bytes.starts_with(&BTI_C));
+        if !function.thunk && !lands {
+            return None;
+        }
+        let calls = &self.analysis.calls;
+        calls[calls.partition_point(|call| call.at < start)..].iter().take_while(|call| call.at < end).find_map(|call| match call.target {
+            CallTarget::Function(target) if call.tail && target != entry => Some(target),
+            _ => None,
+        })
+    }
+
     /// The functions containing an instruction, as labels; `?` if none does.
     pub fn site_label(&self, site: u64) -> String {
         let owners = self.owners(site);

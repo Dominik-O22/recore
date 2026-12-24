@@ -62,10 +62,14 @@ pub struct Binary {
 /// edit ends them.
 #[derive(Default)]
 struct Parts {
-    c_text: Vec<Made<(FunctionRecord, Rc<String>)>>,
+    c_text: Vec<Made<Text>>,
+    /// Without the names of parameters in front of arguments.
+    unnamed: Vec<Made<Text>>,
     addressed: Vec<Made<Rc<String>>>,
     flow: Vec<Made<Rc<Flow>>>,
 }
+
+type Text = (FunctionRecord, Rc<String>);
 
 struct Made<T> {
     addr: u64,
@@ -274,13 +278,23 @@ impl Binary {
     /// past `timeout` costs that child and is reported in the record. The answer may be a `later`
     /// part.
     pub fn decompile(&mut self, addr: u64, timeout: Duration, later: bool) -> (FunctionRecord, Option<Rc<String>>) {
-        let made = self.part(|parts| &mut parts.c_text, TEXTS, addr, later, |worker| match worker.decompile(addr, timeout) {
+        self.text(|parts| &mut parts.c_text, Worker::decompile, addr, timeout, later)
+    }
+
+    /// As [`Binary::decompile`], without the names of parameters in front of arguments, to
+    /// compare with the C of another build.
+    pub fn decompile_unnamed(&mut self, addr: u64, timeout: Duration, later: bool) -> (FunctionRecord, Option<Rc<String>>) {
+        self.text(|parts| &mut parts.unnamed, Worker::decompile_unnamed, addr, timeout, later)
+    }
+
+    fn text(&mut self, kept: fn(&mut Parts) -> &mut Vec<Made<Text>>, decompile: fn(&mut Worker, u64, Duration) -> (FunctionRecord, Option<String>), addr: u64, timeout: Duration, later: bool) -> (FunctionRecord, Option<Rc<String>>) {
+        let made = self.part(kept, TEXTS, addr, later, |worker| match decompile(worker, addr, timeout) {
             (record, Some(c_text)) => Ok((record, Rc::new(c_text))),
-            (record, None) => Err(record),
+            (record, None) => Err(Box::new(record)),
         });
         match made {
             Ok((record, c_text)) => (record, Some(c_text)),
-            Err(record) => (record, None),
+            Err(record) => (*record, None),
         }
     }
 }

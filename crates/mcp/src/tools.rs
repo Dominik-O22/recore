@@ -208,10 +208,10 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
         on_binary("function", "One function: its extent, callers, the calls it makes (imports by name), and the strings and globals it refers to.", function),
         on_binary(
             "xrefs",
-            "What refers to an address, or with `offset` what uses a field of a structure. For an address: call sites if it is a function or an import slot, and the instructions that read or write it or take its address, with the function each is in. If the address holds pointers, such as a vtable, a table of strings or a struct of functions, lists each slot to the end of the table with its offset and what it points to, empty slots in a row as one line. In a Linux kernel with BTF, a table of functions whose prototypes say which struct it is, such as a `file_operations`, lists each by its member: `.unlocked_ioctl -> binder_ioctl`.",
+            "What refers to an address, or with `offset` what uses a field of a structure. For an address: call sites if it is a function or an import slot, and the instructions that read or write it or take its address, with the function each is in. If the address holds pointers, such as a vtable, a table of strings or a struct of functions, lists each slot to the end of the table with its offset and what it points to, empty slots in a row as one line. In a Linux kernel with BTF, a table of functions whose prototypes say which struct it is, such as a `file_operations`, lists each by its member: `.unlocked_ioctl -> binder_ioctl`. A slot that points to a stub, as those of Clang's CFI are, names the function behind it.",
             xrefs,
         ),
-        on_binary("decompile", "Decompiles functions to C with Ghidra's decompiler. After a function come the prototypes that say which argument is which, one line for each callee that is passed a constant and takes several numbers. A function that crashes the decompiler or runs out of time is reported and the others still come back.", decompile),
+        on_binary("decompile", "Decompiles functions to C with Ghidra's decompiler. Where a call passes a constant to a function that takes several numbers, each number has its parameter's name in front, as in `kmalloc_trace(cache,/*gfpflags*/0xdc0,/*size*/0x168)`. A function that crashes the decompiler or runs out of time is reported and the others still come back.", decompile),
         on_binary(
             "unnamed",
             "The data addresses the code reads or writes that have no name, the most accessed first, with how many instructions read and write each and the functions they are in. In firmware these are the chip's registers and the program's variables: name the first few with `rename`, or in the names file of the layout, and the code that uses them reads by name.",
@@ -273,7 +273,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
         ),
         on_binary(
             "type",
-            "The layout of a data type: size, alignment, and each field of a struct or union with its offset, or the values of an enum. A struct kept with `rename` also lists the functions passed a pointer to it. A struct with no layout, such as one a kernel prototype names, lists the recovered structs the C prints under its name. Without `name`, lists what `declare` and `rename` have recorded.",
+            "The layout of a data type: size, alignment, and each field of a struct or union with its offset, or the values of an enum. The fields of an unnamed struct or union inside it follow that one, further in; the C names them as fields of the whole. A struct kept with `rename` also lists the functions passed a pointer to it. A struct with no layout, such as one a kernel prototype names, lists the recovered structs the C prints under its name. Without `name`, lists what `declare` and `rename` have recorded.",
             edit::type_,
         ),
     ]
@@ -367,7 +367,7 @@ fn common_lines(before: &[String], after: &[String]) -> (Vec<bool>, Vec<bool>) {
 /// The C of the two builds of a paired function as one sequence of lines: `' '` for a line
 /// both have, `'-'` for one only the earlier build has, `'+'` for one only the later has.
 fn changed_lines(old: &mut Binary, new: &mut Binary, pair: &Pair, paired: &FxHashMap<u64, u64>, timeout: Duration, later: bool) -> Result<Vec<(char, String)>> {
-    let c_text = |binary: &mut Binary, entry: u64| match binary.decompile(entry, timeout, later) {
+    let c_text = |binary: &mut Binary, entry: u64| match binary.decompile_unnamed(entry, timeout, later) {
         (_, Some(text)) => Ok(text),
         (record, None) => bail!("{} was not decompiled: {}", binary.program.label(entry), record.message.unwrap_or_default()),
     };
@@ -809,7 +809,7 @@ fn holding(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
     let slots: Vec<String> = table.slots[..=last]
         .iter()
         .map(|&(_, held)| match held {
-            Held::Pointer(target) if program.function(target).is_some() => format!("function {}", program.label(target)),
+            Held::Pointer(target) if program.function(target).is_some() => pointed_function(program, target),
             Held::Pointer(target) => match program.string_at(target).map(|string| string.text.clone()).or_else(|| short_text(&program.image, target)) {
                 Some(text) => brief(&text),
                 None => format!("{target:#x} {}", describe_to(binary, target, depth - 1)),
@@ -833,6 +833,15 @@ fn comments<'a>(binary: &'a Binary, body: &[(u64, u64)]) -> Vec<(u64, &'a str)> 
 /// is told by what it holds, its pointers followed to what they reach.
 pub(crate) fn describe(binary: &Binary, addr: u64) -> String {
     describe_to(binary, addr, FOLLOWED)
+}
+
+/// The function at `entry`, or the one behind it where it only jumps on, which is the one a
+/// reader of a table looks for.
+fn pointed_function(program: &Program, entry: u64) -> String {
+    match program.behind(entry) {
+        Some(function) => format!("function {} through a stub", program.label(function)),
+        None => format!("function {}", program.label(entry)),
+    }
 }
 
 /// How many pointers deep `describe` follows data.
@@ -887,7 +896,7 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
         return format!("import slot of {name}");
     }
     if binary.program.function(addr).is_some() {
-        return format!("function {}", binary.program.label(addr));
+        return pointed_function(&binary.program, addr);
     }
     if let Some(class) = binary.program.analysis.classes.iter().find(|class| class.vtable == addr) {
         return format!("vtable of {}", class.name);
@@ -1690,14 +1699,7 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
                 if let Some(note) = binary.callees_left() {
                     writeln!(out, "// {note}")?;
                 }
-                writeln!(out, "{text}")?;
-                // Only those of the calls it shows.
-                let word = |c: char| c.is_alphanumeric() || c == '_';
-                let shown = |name: &str| text.match_indices(name).any(|(at, _)| !text[..at].ends_with(word) && !text[at + name.len()..].starts_with(word));
-                for (_, prototype) in record.prototypes.iter().filter(|(name, _)| shown(name)) {
-                    writeln!(out, "// {prototype}")?;
-                }
-                writeln!(out)?;
+                writeln!(out, "{text}\n")?;
             }
             (status, _) => {
                 failed += 1;
