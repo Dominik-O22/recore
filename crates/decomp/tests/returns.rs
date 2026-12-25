@@ -446,6 +446,14 @@ fn a_function_the_caller_calls_next_may_leave_the_result_or_take_it() {
     assert_eq!(passing_on(INT, &[&[0xe8, 0x16, 0, 0, 0][..], &READS].concat(), Others::None), (true, false));
     // At 0x100d mov [rdi], eax; ret: GCC passes arguments of such functions in eax on 32-bit x86.
     assert_eq!(passing_on(INT, &[&[0xe8, 0x03, 0, 0, 0][..], &CLEARS, &[0x89, 0x07, 0xc3]].concat(), Others::None), (true, true));
+    // xchg ecx, eax; xor eax, eax; ret: the result goes on in ecx.
+    assert_eq!(passing_on(INT, &[&[0x91][..], &CLEARS].concat(), Others::None), (true, true));
+    // At 0x100d push rax; pop rax; ret: a function may save the register and restore it.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x03, 0, 0, 0][..], &CLEARS, &[0x50, 0x58, 0xc3]].concat(), Others::None), (true, true));
+    // At 0x100d jmp [rdi]: a switch, or a function that jumps on, but no import.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x03, 0, 0, 0][..], &CLEARS, &[0xff, 0x27]].concat(), Others::None), (true, true));
+    // syscall, which takes its number in eax.
+    assert_eq!(passing_on(INT, &[&[0x0f, 0x05][..], &CLEARS].concat(), Others::None), (true, true));
 }
 
 #[test]
@@ -563,6 +571,9 @@ fn the_callers_of_a_function_are_all_found_or_said_not_to_be() {
     }
     many.push(0xc3);
     assert_eq!(found_callers("many-callers", &many).others, Others::Seen);
+    // A call that is said never to come back may, where a breakpoint follows it.
+    let stops = found_callers_in("stops-after", &one, |program| program.analysis.calls[0].noreturn = true);
+    assert_eq!(stops, Callers { calls: vec![], others: Others::Seen });
 }
 
 #[test]
@@ -578,17 +589,16 @@ fn a_function_that_other_code_can_reach_has_callers_not_seen() {
 }
 
 #[test]
-fn a_library_calls_its_own_function_by_the_name_it_exports() {
+fn a_library_may_call_its_own_function_as_an_import() {
     // call 0x1010; ret, and at 0x1010 a ret.
     let code = calling(&[0xc3], &[0xc3]);
-    let called = |name: &str, import: &str| {
+    let called = |name: &str, own: u64| {
         found_callers_in(name, &code, |program| {
             program.image.exports.push(0x1010);
-            program.image.symbol_names.insert(0x1010, "say".to_string());
-            program.image.import_slots.insert(0x4000, import.to_string());
+            program.image.own_slots = vec![(own, 0x4000)];
             program.analysis.calls[0].target = CallTarget::Import(0x4000);
         })
     };
-    assert_eq!(called("own-import", "say"), Callers { calls: vec![0x1000], others: Others::Unseen });
-    assert_eq!(called("other-import", "puts"), Callers { calls: vec![], others: Others::Unseen });
+    assert_eq!(called("own-slot", 0x1010), Callers { calls: vec![0x1000], others: Others::Unseen });
+    assert_eq!(called("other-slot", 0x1000), Callers { calls: vec![], others: Others::Unseen });
 }

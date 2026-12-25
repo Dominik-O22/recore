@@ -157,6 +157,9 @@ pub struct Image {
     pub zero_filled: Vec<(u64, u64)>,
     /// Slot address (GOT entry) to the imported symbol its relocation binds.
     pub import_slots: FxHashMap<u64, String>,
+    /// Those slots of an ELF or Mach-O image that bind a function it defines itself, as a shared
+    /// library's do so that another's of that name can take its place: `(function, slot)`, sorted.
+    pub own_slots: Vec<(u64, u64)>,
     /// Exported function addresses from the dynamic symbol table. In a Mach-O image, also the
     /// methods its Objective-C metadata lists, which the runtime calls by name. In a raw image,
     /// the entry points its layout lists after the first, the interrupt vectors of an 8051,
@@ -259,6 +262,7 @@ impl Image {
             sections,
             zero_filled: Vec::new(),
             import_slots: FxHashMap::default(),
+            own_slots: Vec::new(),
             exports: Vec::new(),
             symbol_names: FxHashMap::default(),
             claimed_functions: Vec::new(),
@@ -363,16 +367,16 @@ impl Image {
         zero_filled.sort_unstable();
 
         let is_pe = file.format() == object::BinaryFormat::Pe;
-        let (import_slots, relative_targets, relocations_stripped, exports, symbol_extents, frames, version_resource) = if is_pe {
+        let (import_slots, own_slots, relative_targets, relocations_stripped, exports, symbol_extents, frames, version_resource) = if is_pe {
             let pe = if file.is_64() {
                 crate::pe::load::<object::pe::ImageNtHeaders64>(&data, &sections)?
             } else {
                 crate::pe::load::<object::pe::ImageNtHeaders32>(&data, &sections)?
             };
-            (pe.import_slots, pe.relative_targets, pe.relocations_stripped, pe.exports, Vec::new(), pe.frames, pe.version_resource)
+            (pe.import_slots, Vec::new(), pe.relative_targets, pe.relocations_stripped, pe.exports, Vec::new(), pe.frames, pe.version_resource)
         } else {
-            let (import_slots, relative_targets, exports, symbol_extents, frames) = elf_metadata(&file, &sections);
-            (import_slots, relative_targets, false, exports, symbol_extents, frames, None)
+            let (import_slots, own_slots, relative_targets, exports, symbol_extents, frames) = elf_metadata(&file, &sections);
+            (import_slots, own_slots, relative_targets, false, exports, symbol_extents, frames, None)
         };
 
         let machine = match file.architecture() {
@@ -416,6 +420,7 @@ impl Image {
             kernel_image: false,
             sections,
             import_slots,
+            own_slots,
             exports,
             frames,
             relative_targets,
@@ -542,17 +547,19 @@ pub(crate) fn dynamic(file: &object::File, wanted: impl Fn(object::elf::DynamicT
 /// Imports, relocated pointers, exports, the extents of sized exports and unwind frames of an ELF
 /// image.
 #[allow(clippy::type_complexity)]
-fn elf_metadata(file: &object::File, sections: &[Section]) -> (FxHashMap<u64, String>, Vec<(u64, u64)>, Vec<u64>, Vec<(u64, u64)>, Vec<(u64, u64)>) {
+fn elf_metadata(file: &object::File, sections: &[Section]) -> (FxHashMap<u64, String>, Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<u64>, Vec<(u64, u64)>, Vec<(u64, u64)>) {
     let sections = SectionFinder::new(sections);
     let mut import_slots = FxHashMap::default();
+    let mut own_slots = Vec::new();
     let mut relative_targets = Vec::new();
     if let Some(relocations) = file.dynamic_relocations() {
         let dynsyms = file.dynamic_symbol_table();
         for (addr, reloc) in relocations {
             match reloc.target() {
                 object::RelocationTarget::Symbol(index) => {
-                    let name = dynsyms.as_ref().and_then(|t| t.symbol_by_index(index).ok()).and_then(|s| s.name().ok());
-                    if let Some(name) = name.filter(|n| !n.is_empty()) {
+                    let symbol = dynsyms.as_ref().and_then(|t| t.symbol_by_index(index).ok());
+                    own_slots.extend(symbol.iter().filter(|s| s.is_definition() && s.kind() == SymbolKind::Text).map(|s| (s.address(), addr)));
+                    if let Some(name) = symbol.and_then(|s| s.name().ok()).filter(|n| !n.is_empty()) {
                         import_slots.insert(addr, name.to_string());
                     }
                 }
@@ -587,7 +594,8 @@ fn elf_metadata(file: &object::File, sections: &[Section]) -> (FxHashMap<u64, St
         .and_then(|s| Some(parse_frames(&s.uncompressed_data().ok()?, s.address())))
         .unwrap_or_default();
 
-    (import_slots, relative_targets, exports, symbol_extents, frames)
+    own_slots.sort_unstable();
+    (import_slots, own_slots, relative_targets, exports, symbol_extents, frames)
 }
 
 /// Finds the section that holds each of a loader's addresses, of sections sorted by address.

@@ -450,6 +450,7 @@ impl Layout {
             sections,
             zero_filled,
             import_slots: FxHashMap::default(),
+            own_slots: Vec::new(),
             exports,
             symbol_names: machinery.into_iter().collect(),
             claimed_functions: Vec::new(),

@@ -155,3 +155,14 @@ fn an_image_loads_without_a_trie_of_its_exports() {
         assert_eq!(recore::analyze(&image).functions.len(), recore::analyze(&fixture("shapes-x86_64")).functions.len());
     }
 }
+
+/// A weak function of a library is bound by its name, as an import is, though the library has it.
+#[test]
+fn a_function_an_image_binds_and_exports_is_its_own() {
+    assert_eq!(fixture("shapes-x86_64").own_slots, vec![]);
+    let mut file = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shapes-x86_64")).unwrap();
+    // The lazy binding of `_puts`, in the stream before the symbol table, binds `_main` instead.
+    let puts = file.windows(6).position(|bytes| bytes == b"_puts\0").unwrap();
+    file[puts..puts + 6].copy_from_slice(b"_main\0");
+    assert_eq!(Image::parse("shapes".into(), file).unwrap().own_slots, vec![(0x100000b40, 0x100003018)]);
+}
