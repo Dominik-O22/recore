@@ -3894,10 +3894,26 @@ int rd_name_field(RdSession *session, const char *type_name, uint64_t offset, co
   });
 }
 
-// Gives the parameters of `fd` whose type debug information leaves open one byte or two, where the
-// code reads no more of any of that type. It has to read the highest bit of those: code that tests
-// another may do so of a larger number. Returns whether any changed, which shows once the function
-// is decompiled again.
+// Whether `vn` is only tested for its sign.
+static bool only_sign(Varnode *vn) {
+  for (auto it = vn->beginDescend(); it != vn->endDescend(); ++it) {
+    PcodeOp *op = *it;
+    if (op->code() == CPUI_COPY || (op->code() == CPUI_SUBPIECE && op->getIn(1)->getOffset() == 0)) {
+      if (!only_sign(op->getOut())) return false;
+    } else if (op->code() == CPUI_INT_SLESS || op->code() == CPUI_INT_SLESSEQUAL) {
+      Varnode *other = op->getIn(1 - op->getSlot(vn));
+      if (!other->isConstant() || (other->getOffset() != 0 && other->getOffset() != calc_mask(other->getSize()))) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Gives the parameters of `fd` whose type debug information leaves open one byte or two, where that
+// is what the code reads of that type, every bit of it and none above: code that tests some bits
+// may do so of a larger number. Returns whether any changed, which shows once the function is
+// decompiled again.
 static bool narrow_parameters(RdSession *session, Funcdata *fd) {
   auto open = session->open_parameters.find(session->offset(fd->getAddress()));
   if (open == session->open_parameters.end()) return false;
@@ -3911,18 +3927,23 @@ static bool narrow_parameters(RdSession *session, Funcdata *fd) {
     ProtoParameter *param = proto.getParam(entry.first);
     for (auto it = fd->beginDef(Varnode::input); it != fd->endDef(Varnode::input); ++it) {
       int4 at = (*it)->getAddr().overlap(0, param->getAddress(), param->getSize());
-      if (at >= 0 && at < (int4)sizeof(uintb)) read[entry.second] |= (*it)->getConsume() << (8 * at);
+      if (at < 0 || at >= (int4)sizeof(uintb)) continue;
+      uintb used = (*it)->getConsume();
+      // The engine has a test of the highest bit read them all.
+      if (only_sign(*it)) used &= ~(used >> 1);
+      read[entry.second] |= used << (8 * at);
     }
   }
   bool changed = false;
   for (const auto &entry : open->second) {
-    int4 bits = mostsigbit_set(read[entry.second]) + 1;
-    if ((bits != 8 && bits != 16) || !is_open(entry.first)) continue;
+    uintb used = read[entry.second];
+    int4 size = used == calc_mask(1) ? 1 : 2;
+    if (used != calc_mask(size) || !is_open(entry.first)) continue;
     ProtoParameter *param = proto.getParam(entry.first);
-    if (bits / 8 >= param->getSize()) continue;
+    if (size >= param->getSize()) continue;
     ParameterPieces piece;
     piece.addr = param->getAddress();
-    piece.type = session->arch->types->getBase(bits / 8, TYPE_UNKNOWN);
+    piece.type = session->arch->types->getBase(size, TYPE_UNKNOWN);
     piece.flags = ParameterPieces::typelock;
     proto.setParam(entry.first, param->getName(), piece);
     changed = true;
