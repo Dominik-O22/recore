@@ -39,9 +39,9 @@
     "analysis": 43500000,
     "again": 5975615,
     "setup": 404939062,
-    "decompile": 726216820,
+    "decompile": 732236599,
     "lookups": 63344118,
-    "dataflow": 648577394,
+    "dataflow": 662353911,
     "diff": 22796705
   },
   "corpus-arm64/bin/deb__re2c__re2rust": {
@@ -325,7 +325,7 @@
   },
   "corpus/bin/fd__fd": {
     "analysis": 914800000,
-    "again": 16527084,
+    "again": 16620366,
     "setup": 492614224,
     "decompile": 1808575815,
     "lookups": 135057364,
