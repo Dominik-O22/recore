@@ -83,10 +83,14 @@ struct Lifted {
 
 /// What a run does at `instruction`, or why it stops there.
 fn semantics(image: &Image, spaces: &mut Spaces, instruction: &recore_decomp::Instruction) -> Semantics {
-    let x86 = matches!(image.machine, Machine::X86 | Machine::X86_64);
+    let x86 = match image.machine {
+        Machine::X86 => Some(32),
+        Machine::X86_64 => Some(64),
+        _ => None,
+    };
     // The first byte of the EVEX encoding is also that of BOUND.
     let evex = || image.bytes_from(instruction.addr).is_some_and(|bytes| bytes.iter().find(|byte| !matches!(byte, 0x64 | 0x65 | 0x67)) == Some(&0x62)) && !instruction.text.starts_with("BOUND");
-    if x86 && evex() {
+    if x86.is_some() && evex() {
         return Semantics::Pcode(Err("the EVEX encoding of AVX-512 is not run".into()));
     }
     Semantics::of(spaces, instruction, x86)

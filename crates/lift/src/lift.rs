@@ -72,7 +72,7 @@ fn lift_range(binary: &mut dyn Source, spaces: &mut Spaces, start: u64, end: u64
             if instruction.addr != pc || instruction.text == "(bad)" || pc >= end {
                 break;
             }
-            let semantics = Semantics::of(spaces, &instruction, true);
+            let semantics = Semantics::of(spaces, &instruction, Some(32));
             out.push(Insn { addr: pc, len: instruction.len, semantics, x87: x87_step(&instruction.text) });
             pc += instruction.len;
         }
@@ -709,7 +709,7 @@ fn discover(binary: &mut dyn Source, spaces: &mut Spaces, entry: u64) -> Result<
         let mut one = Vec::new();
         let instructions = binary.lift(pc, pc + 16)?;
         let instruction = instructions.into_iter().find(|i| i.addr == pc).with_context(|| format!("nothing decodes at {pc:#x}"))?;
-        let semantics = Semantics::of(spaces, &instruction, true);
+        let semantics = Semantics::of(spaces, &instruction, Some(32));
         let mut falls = true;
         if let Semantics::Pcode(Ok(ops)) = &semantics {
             for op in ops {
