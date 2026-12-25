@@ -93,14 +93,34 @@ fn an_answer_stays_readable_and_tells_how_to_get_the_rest() {
     assert!(client.tool("strings", json!({ "limit": 0 })).unwrap_err().contains("`limit` is at least 1"));
     // The function that lists every rule of the decompiler, with thousands of calls and lines of C.
     let long = "ActionDatabase::universalAction";
-    let function = client.tool("function", json!({ "name": long })).unwrap();
+    let function = client.tool("function", json!({ "name": long, "sites": true })).unwrap();
     // How many calls fit depends on how long the names are that this binary's compiler left.
     let calls = |text: &str| goes_on(text.lines().find(|line| line.starts_with("calls (")).unwrap());
     let from = calls(&function).unwrap();
     assert!(function.len() < READABLE && from > 1 && function.contains(&format!("\ncalls ({} of ", from - 1)), "{function}");
-    let next = client.tool("function", json!({ "name": long, "from": from })).unwrap();
+    let next = client.tool("function", json!({ "name": long, "sites": true, "from": from })).unwrap();
     let after = calls(&next).unwrap();
     assert!(after > from && next.contains(&format!("\ncalls ({from} to {} of ", after - 1)), "{next}");
+    // Without `sites` a callee is one line, and the calls add up to as many.
+    let grouped = client.tool("function", json!({ "name": long, "limit": 1_000_000 })).unwrap();
+    let all = client.tool("function", json!({ "name": long, "limit": 1_000_000, "sites": true })).unwrap();
+    let called = |text: &str| -> Vec<(String, usize)> {
+        let lines = text.lines().skip_while(|line| !line.starts_with("calls")).skip(1).take_while(|line| line.starts_with("  "));
+        lines.map(|line| line.trim_start().split_once(' ').unwrap().1).map(|callee| match callee.strip_suffix(" times").and_then(|callee| callee.rsplit_once(", ")) {
+            Some((callee, times)) => (callee.to_string(), times.parse().unwrap()),
+            None => (callee.to_string(), 1),
+        }).collect()
+    };
+    let mut expected: Vec<(String, usize)> = Vec::new();
+    for (callee, _) in called(&all) {
+        match expected.iter_mut().find(|(seen, _)| *seen == callee) {
+            Some((_, count)) => *count += 1,
+            None => expected.push((callee, 1)),
+        }
+    }
+    assert!(expected.iter().any(|&(_, count)| count > 1));
+    assert_eq!(called(&grouped), expected);
+    assert!(grouped.contains(&format!("\ncalls, {} in all, `sites` lists each:\n", called(&all).len())), "{grouped}");
     for pcode in [false, true] {
         let listing = client.tool("disassemble", json!({ "function": long, "pcode": pcode })).unwrap();
         assert!(listing.len() < READABLE && listing.lines().last().unwrap().contains(" shown; continue with addr 0x"), "{listing}");

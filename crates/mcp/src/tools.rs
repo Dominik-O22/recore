@@ -16,7 +16,7 @@ use recore::arch::{Arch, FieldUse};
 use recore::arm64::Arm64;
 use recore::x86::X86;
 use recore::diff::{Change, Evidence, Pair};
-use recore::report::{CallTarget, DataRef};
+use recore::report::{CallSite, CallTarget, DataRef};
 use recore::structs::Refusal;
 use recore_decomp::ObjectReport;
 use recore_decomp::isolate::Status;
@@ -1293,6 +1293,8 @@ options! {
         name: Option<String> = json!({ "type": "string", "description": "The same as `function`, by its name or a part of it that only one function has." }),
         from: Option<usize> = schema::from(),
         limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most rows of each of its lists (default {DEFAULT_LIMIT}, or as many as fit).") }),
+        #[serde(default)]
+        sites: bool = json!({ "type": "boolean", "description": "List every call of a function that makes many. Without it each callee is listed once, at its first call, with the number of calls." }),
     }
 }
 
@@ -1305,6 +1307,8 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
     };
     /// Characters of one of the lists, of which the calls, the strings and the globals can be long.
     const LIST: usize = ANSWER / 4;
+    /// Calls up to which each is listed. Of more, a callee is listed once, at its first call.
+    const EACH: usize = 20;
     let page = Page::new(args.from, args.limit)?;
     let body = binary.program.body(entry);
     let mut out = String::new();
@@ -1342,8 +1346,8 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
 
     let unresolved = graph.unresolved_calls.iter().map(|&site| (site, None));
     let calls: Vec<_> = unresolved.chain(body.iter().flat_map(|&(start, end)| binary.program.calls_in(start, end)).map(|call| (call.at, Some(call)))).collect();
-    let (listed, cut) = rows(&calls, page, LIST, |out, &(site, call)| {
-        let Some(call) = call else { return Ok(writeln!(out, "  {site:#x} calls through a register or pointer the analysis could not resolve")?) };
+    let to = |call: Option<&CallSite>| {
+        let Some(call) = call else { return "calls through a register or pointer the analysis could not resolve".to_string() };
         let target = match call.target {
             CallTarget::Function(target) => binary.program.label(target),
             CallTarget::Import(slot) => binary.program.import_name(slot).unwrap_or("?").to_string(),
@@ -1353,9 +1357,24 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
             Some(send) => format!("{}{}", send.label(), send.implementation.map_or_else(String::new, |method| format!(", implemented only by {}", binary.program.label(method)))),
             None => target,
         };
-        Ok(writeln!(out, "  {site:#x} {} {target}", if call.tail { "tail-calls" } else { "calls" })?)
-    })?;
-    writeln!(out, "calls{cut}:")?;
+        format!("{} {target}", if call.tail { "tail-calls" } else { "calls" })
+    };
+    let each = args.sites || calls.len() <= EACH;
+    let mut listed: Vec<(u64, String, usize)> = Vec::new();
+    let mut first: FxHashMap<String, usize> = FxHashMap::default();
+    for &(site, call) in &calls {
+        let to = to(call);
+        match first.get(&to).filter(|_| !each) {
+            Some(&index) => listed[index].2 += 1,
+            None => {
+                first.insert(to.clone(), listed.len());
+                listed.push((site, to, 1));
+            }
+        }
+    }
+    let grouped = if listed.len() < calls.len() { format!(", {} in all, `sites` lists each", calls.len()) } else { String::new() };
+    let (listed, cut) = rows(&listed, page, LIST, |out, (site, to, count)| Ok(writeln!(out, "  {site:#x} {to}{}", if *count > 1 { format!(", {count} times") } else { String::new() })?))?;
+    writeln!(out, "calls{grouped}{cut}:")?;
     out += &listed;
     if let Some(next) = binary.program.function(entry).and_then(|function| function.runs_on) {
         writeln!(out, "  runs on into {}, which returns for both", binary.program.label(next))?;
