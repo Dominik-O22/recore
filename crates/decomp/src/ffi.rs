@@ -47,6 +47,8 @@ pub const RD_FOLD_CLOSES_USER_ACCESS: u32 = 4;
 pub const RD_FOLD_LEFT_OVER: u32 = 5;
 pub const RD_FOLD_STACK_CANARY: u32 = 6;
 pub const RD_FOLD_STACK_CANARY_CHECK: u32 = 7;
+pub const RD_FOLD_BUG: u32 = 8;
+pub const RD_FOLD_WARN: u32 = 9;
 
 #[repr(C)]
 pub struct RdDecompiled {

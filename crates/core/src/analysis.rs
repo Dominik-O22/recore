@@ -745,7 +745,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             };
             // The trap of a kernel's `BUG()` or `WARN()` is code of the source, there because the
             // call returns or because a jump leads to it, so it does not say the call never returns.
-            if A::flow(&insn, &A::State::default(), image) == Some(Flow::Halt) && !image.is_bug_trap(control.next) {
+            if A::flow(&insn, &A::State::default(), image) == Some(Flow::Halt) && image.bug_trap(control.next).is_none() {
                 After::Ends
             } else if control.next < f.end && !A::is_padding(&insn) {
                 After::Code

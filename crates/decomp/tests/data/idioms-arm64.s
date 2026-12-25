@@ -254,6 +254,58 @@
 	// Outside a kernel the canary is a variable, whose address the global offset table holds.
 	protected_by_gcc returns_nothing_either, "bl compare_exchange", "", "adrp x0, table; ldr x0, [x0, :lo12:table]", 0
 
+	.macro bug flags
+9:	brk	#0x800
+	.pushsection __bug_table,"aw",%progbits
+	.word	9b - .
+	.word	0
+	.hword	0
+	.hword	\flags
+	.popsection
+	.endm
+
+	// if (WARN_ON(!p)) return -22; return *p.
+	function warns
+	cbz	x0, 1f
+	ldr	w0, [x0]
+	ret
+1:	bug	1
+	mov	w0, #-22
+	ret
+	.size warns, . - warns
+
+	// BUG_ON(!p), after a buffer is cleared that only the trap can read.
+	function stops
+	sub	sp, sp, #32
+	stp	x29, x30, [sp, #16]
+	add	x0, sp, #8
+	bl	fill
+	str	wzr, [sp, #8]
+	cbz	w0, 1f
+	ldp	x29, x30, [sp, #16]
+	add	sp, sp, #32
+	ret
+1:	bug	0
+	.size stops, . - stops
+
+	// users.counter = 1; WARN(); users.counter = 2.
+	function warns_between_writes
+	adrp	x8, users
+	mov	w9, #1
+	str	w9, [x8, :lo12:users]
+	bug	1
+	mov	w9, #2
+	str	w9, [x8, :lo12:users]
+	ret
+	.size warns_between_writes, . - warns_between_writes
+
+	// A trap that no table lists, which may be either.
+	function traps
+	cbz	x0, 1f
+	ret
+1:	brk	#0x800
+	.size traps, . - traps
+
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps
 	.type cpu_hwcaps, %object

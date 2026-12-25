@@ -134,3 +134,26 @@ fn a_check_against_something_else_or_with_another_way_in_keeps_its_text() {
     }
     assert!(says(&decompiled("shared_branch"), "param_2 == 5"));
 }
+
+#[test]
+fn the_trap_of_a_warning_goes_on_and_that_of_a_bug_does_not() {
+    let c = decompiled("warns");
+    let warned = c.iter().position(|line| line == "WARN();").unwrap();
+    assert!(says(&c[warned..], "0xffffffea") && says(&c, "*param_1"), "{c:#?}");
+    let c = decompiled("stops");
+    let after = c.iter().skip_while(|line| *line != "BUG();").skip(1).collect::<Vec<_>>();
+    assert_eq!(after, ["}", "return;", "}"], "{c:#?}");
+}
+
+#[test]
+fn what_the_handler_of_a_trap_could_read_stays() {
+    let c = decompiled("warns_between_writes");
+    assert!(says(&c, "users = 1;") && says(&c, "users = 2;"), "{c:#?}");
+    assert!(says(&decompiled("stops"), "auStack_18[0] = 0;"));
+}
+
+#[test]
+fn a_trap_that_no_table_lists_keeps_its_text() {
+    let c = decompiled("traps");
+    assert!(says(&c, "SoftwareBreakpoint(0x800,") && !says(&c, "BUG()") && !says(&c, "WARN()"), "{c:#?}");
+}

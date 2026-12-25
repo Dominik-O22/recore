@@ -76,6 +76,8 @@ enum : uint32_t {
   RD_FOLD_LEFT_OVER,
   RD_FOLD_STACK_CANARY,
   RD_FOLD_STACK_CANARY_CHECK,
+  RD_FOLD_BUG,
+  RD_FOLD_WARN,
 };
 
 // Pointers stay valid until the next call on the same session.
@@ -387,8 +389,8 @@ class Placed : public PcodeEmit {
 // not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
 // The other sets a register that an idiom leaves without a value of the program's: see
 // AncestorRealistic::enterNode.
-static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "atomic_load", "left_over"};
-enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, ATOMIC_LOAD, LEFT_OVER };
+static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "BUG", "WARN", "atomic_load", "left_over"};
+enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, BUG, WARN, ATOMIC_LOAD, LEFT_OVER };
 
 // The translator, which decodes what the image lets the function being decompiled see.
 class SectionSleigh : public Sleigh {
@@ -702,8 +704,12 @@ class SectionArchitecture : public SleighArchitecture {
   bool isAtomicLoad(const PcodeOp *op) const override {
     return !image->atomic_loads.empty() && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
   }
-  bool isCanaryCheck(const PcodeOp *op) const override {
-    return !image->canary_checks.empty() && op->getIn(0)->getOffset() == image->first_operation + STACK_CANARY_CHECK;
+  bool runsOtherCode(const PcodeOp *op) const override {
+    uintb operation = op->getIn(0)->getOffset() - image->first_operation;
+    return image->folds && (operation == STACK_CANARY_CHECK || operation == BUG || operation == WARN);
+  }
+  bool neverReturns(const PcodeOp *op) const override {
+    return image->folds && op->getIn(0)->getOffset() == image->first_operation + BUG;
   }
   bool isLeftOver(const PcodeOp *op) const override {
     return image->folds && op->getIn(0)->getOffset() == image->first_operation + LEFT_OVER;
@@ -1963,6 +1969,12 @@ void rd_fold(RdSession *session, uint64_t addr, uint32_t kind, uint32_t word) {
       return;
     case RD_FOLD_STACK_CANARY_CHECK:
       image.canary_checks[addr] = word;
+      return;
+    case RD_FOLD_BUG:
+      image.operations[addr] = BUG;
+      return;
+    case RD_FOLD_WARN:
+      image.operations[addr] = WARN;
       return;
   }
   image.reads_as[addr] = word;

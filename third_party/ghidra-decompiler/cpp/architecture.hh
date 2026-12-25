@@ -260,9 +260,11 @@ public:
   /// recore: whether \e op is the load of an atomic operation, whose value another processor may
   /// have changed. A CALLOTHER from the same instruction stands before it: see Heritage::guardAtomicLoads.
   virtual bool isAtomicLoad(const PcodeOp *op) const { return false; }
-  /// recore: whether \e op is a CALLOTHER that stands for the check of a stack canary, and for the
-  /// call in it that may read the function's variables: see Heritage::guardCanaryChecks.
-  virtual bool isCanaryCheck(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is a CALLOTHER that stands for code outside the function, such as the
+  /// kernel's handler of a trap, which may read what a call may: see Heritage::guardOtherCode.
+  virtual bool runsOtherCode(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is a CALLOTHER after which the function does not go on.
+  virtual bool neverReturns(const PcodeOp *op) const { return false; }
   /// recore: whether \e op is the store of an atomic operation, which PrintC says of its statement.
   virtual bool isAtomicStore(const PcodeOp *op) const { return false; }
   /// recore: whether \e op is a CALLOTHER that stands for the use of a register by an idiom that was

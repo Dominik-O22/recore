@@ -1193,7 +1193,7 @@ void Heritage::guard(const Address &addr,int4 size,bool addIndirects,
     // Query for generic properties of address (use empty usepoint)
     fd->getScopeLocal()->queryProperties(addr,size,Address(),fl);
     guardCalls(fl,addr,size,write);
-    guardCanaryChecks(fl,addr,size,write);	// recore
+    guardOtherCode(fl,addr,size,write);	// recore
     guardReturns(fl,addr,size,write);
     if (addr.highPtrPossible(size)) {
       guardStores(addr,size,write);
@@ -1562,21 +1562,22 @@ void Heritage::guardStores(const Address &addr,int4 size,vector<Varnode *> &writ
   }
 }
 
-/// \brief recore: Keep what a variable on the stack holds up to each check of the stack canary
+/// \brief recore: Keep what a variable in memory holds up to each operation that runs other code
 ///
-/// One operation stands for the check, and for the call to `__stack_chk_fail` in it. As for any
-/// call, a variable that has its address taken may be read there, so the stores to it stay.
+/// One operation stands for the check of a stack canary with the call to `__stack_chk_fail` in it,
+/// or for a trap. As for any call, a variable that has its address taken and a global may be read
+/// there, so the stores to it stay.
 /// \param fl are any boolean properties associated with the address range
 /// \param addr is the first address of the given range
 /// \param size is the number of bytes in the given range
 /// \param write is the list of written Varnodes in the range (may be updated)
-void Heritage::guardCanaryChecks(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write)
+void Heritage::guardOtherCode(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write)
 
 {
-  if (addr.getSpace()->getType() != IPTR_SPACEBASE || (fl&Varnode::addrtied)==0) return;
+  if ((fl&Varnode::addrtied)==0) return;
   list<PcodeOp *>::const_iterator iter;
   for(iter=fd->beginOp(CPUI_CALLOTHER);iter!=fd->endOp(CPUI_CALLOTHER);++iter) {
-    if ((*iter)->isDead() || !fd->getArch()->isCanaryCheck(*iter)) continue;
+    if ((*iter)->isDead() || !fd->getArch()->runsOtherCode(*iter)) continue;
     PcodeOp *indop = fd->newIndirectOp(*iter,addr,size,PcodeOp::indirect_store);
     indop->getIn(0)->setActiveHeritage();
     indop->getOut()->setActiveHeritage();

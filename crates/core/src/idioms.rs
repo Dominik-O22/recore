@@ -4,13 +4,14 @@
 //! switches two page tables with interrupts masked, and a function saves its return address on
 //! a second stack and checks a canary before it returns. Each takes several lines of C, and none
 //! of them is about what the function does. A sequence that is not matched whole is left as it is.
+//! The trap of a `BUG()` or `WARN()` reads as the name it has in the source.
 
 use std::cell::OnceCell;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arm64::Insn;
-use crate::image::{Image, Machine};
+use crate::image::{Bug, Image, Machine};
 
 /// What stands in for one instruction.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +28,8 @@ pub enum Fold {
     StackCanary(u32),
     /// The check of what this register holds of the canary, `__stack_chk_fail` included.
     StackCanaryCheck(u32),
+    /// `BUG()`, which never goes on, or `WARN()`, which does.
+    Bug(Bug),
     /// Nothing, but that the kernel can reach user memory from here on: `uaccess_ttbr0_enable`.
     OpensUserAccess,
     /// Nothing, but that the kernel can no longer reach user memory: `uaccess_ttbr0_disable`.
@@ -105,6 +108,7 @@ pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, 
                 found.push((insn.addr, Fold::Reads(NOP)));
             }
             found.extend(atomic(insns, at).into_iter().flatten());
+            found.extend(image.bug_trap(insn.addr).map(|bug| (insn.addr, Fold::Bug(bug))));
             if let Some((folds, has_pan)) = user_access(flow, insns, at) {
                 switches.extend(folds.last().map(|&(end, _)| (end + 4, (insn.addr, has_pan))));
                 found.extend(folds);
