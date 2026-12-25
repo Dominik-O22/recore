@@ -2022,10 +2022,12 @@ int4 ActionReturnRecovery::apply(Funcdata &data)
       active->markFullyChecked();
 
     if (active->isFullyChecked()) {
+      data.getArch()->judgedReturns(data,*active);	// recore: see Architecture::judgedReturns
       data.getFuncProto().deriveOutputMap(active);
       // recore: see Architecture::returnsNoValue
       if (active->getNumUsed() == 0 && data.getArch()->returnsNoValue(data,*active))
 	data.getFuncProto().deriveOutputMap(active);
+      data.getArch()->foundReturn(data,*active);	// recore: see Architecture::foundReturn
       iterend = data.endOp(CPUI_RETURN);
       for(iter=data.beginOp(CPUI_RETURN);iter!=iterend;++iter) {
 	op = *iter;
@@ -3687,6 +3689,8 @@ int4 ActionLateDoNothing::apply(Funcdata &data)
     }
   }
   for(int4 i=0;i<removeList.size();++i) {
+    // recore: the removals before this one may have left only it between a branch and its other target
+    if (removingCreatesRedundancy(removeList[i])) continue;
     data.removeDoNothingBlock(removeList[i]);
     count += 1;
   }
