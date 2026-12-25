@@ -34,8 +34,9 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result, bail};
+use recore::idioms::Fold;
 use recore::Image;
-use recore::image::{Compiler, Format, Machine};
+use recore::image::{Bug, Compiler, Format, Machine};
 use recore::report::Analysis;
 use recore::structs::{Layout, Recovered, Slot};
 use std::collections::BTreeMap;
@@ -167,6 +168,15 @@ impl Target {
             Target::I8051Sdcc => c"8051:BE:24:cip-51:sdcc",
             Target::Thumb => c"ARM:LE:32:Cortex:default",
             Target::Arm => c"ARM:LE:32:v7:default",
+        }
+    }
+
+    /// The file of Go's calling conventions among the language files.
+    fn go_conventions(self) -> Option<&'static str> {
+        match self {
+            Target::X86_64Gcc => Some("x86-64-golang.xml"),
+            Target::Aarch64 => Some("AARCH64-golang.xml"),
+            _ => None,
         }
     }
 
@@ -498,11 +508,17 @@ impl Session {
         let loaded = facts::loaded(image);
         let sections: Vec<Section> = loaded.iter().map(|l| Section { addr: l.addr, data: &l.data, readonly: l.constant, code: l.code }).collect();
         let session_target = Target::of(image);
-        let mut session = Session::new(&vendored_spec_dir()?, session_target, &sections)?;
+        let spec_dir = vendored_spec_dir()?;
+        let mut session = Session::new(&spec_dir, session_target, &sections)?;
         // Apple's arm64 convention passes variadic arguments on the stack, where the engine does
         // not look for them.
         let variadic_on_stack = image.format == Format::MachO && image.machine == Machine::Aarch64;
         unsafe { ffi::rd_variadic_on_stack(session.raw.as_ptr(), variadic_on_stack.into()) };
+        if image.is_go() {
+            let conventions = session_target.go_conventions().map(|file| CString::new(spec_dir.join(file).as_os_str().as_encoded_bytes())).transpose()?;
+            let conventions = conventions.as_ref().map_or(std::ptr::null(), |file| file.as_ptr());
+            check(|err, len| unsafe { ffi::rd_set_go(session.raw.as_ptr(), conventions, err, len) != 0 })?;
+        }
         // Go passes its first argument in `rax`, where it also returns a result.
         if image.machine == Machine::X86_64 && image.is_go() {
             unsafe { ffi::rd_returns_as_entered(session.raw.as_ptr()) };
@@ -723,9 +739,11 @@ impl Session {
         Ok(())
     }
 
-    /// Declares the strings recore found, so that references to them print as literals.
-    pub fn add_strings(&mut self, analysis: &Analysis) -> Result<()> {
-        for string in &analysis.strings {
+    /// Declares the strings recore found, so that references to them print as literals. Not those
+    /// among Go's constants, which are other strings run together, or the bytes of an address.
+    pub fn add_strings(&mut self, image: &Image, analysis: &Analysis) -> Result<()> {
+        let constants = image.go_constants();
+        for string in analysis.strings.iter().filter(|string| !constants.iter().any(|range| range.contains(&string.addr))) {
             // Named in Ghidra's style: a readable prefix of the text, then the address.
             let prefix: String = string.text.chars().take(16).map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             let chars = if string.wide { string.text.encode_utf16().count() } else { string.text.len() };
@@ -756,6 +774,29 @@ impl Session {
             self.add_global(slot, &name, Some("void *"))?;
         }
         Ok(())
+    }
+
+    /// Has the instructions of idioms read as what stands in for them: see
+    /// [`recore::idioms`].
+    pub fn fold(&mut self, folds: &[(u64, Fold)]) {
+        for &(addr, fold) in folds {
+            let (kind, word) = match fold {
+                Fold::Reads(word) => (ffi::RD_FOLD_READS, word),
+                Fold::AtomicLoad => (ffi::RD_FOLD_ATOMIC_LOAD, 0),
+                Fold::AtomicStore(word) => (ffi::RD_FOLD_ATOMIC_STORE, word),
+                Fold::LeftOver(register) => (ffi::RD_FOLD_LEFT_OVER, register),
+                Fold::StackCanary(register) => (ffi::RD_FOLD_STACK_CANARY, register),
+                Fold::StackCanaryCheck(register) => (ffi::RD_FOLD_STACK_CANARY_CHECK, register),
+                Fold::Bug(Bug::Bug) => (ffi::RD_FOLD_BUG, 0),
+                Fold::Bug(Bug::Warn) => (ffi::RD_FOLD_WARN, 0),
+                Fold::CfiFailure => (ffi::RD_FOLD_CFI_FAILURE, 0),
+                Fold::Trap => (ffi::RD_FOLD_TRAP, 0),
+                Fold::UbsanTrap(kind) => (ffi::RD_FOLD_UBSAN_TRAP, kind),
+                Fold::OpensUserAccess => (ffi::RD_FOLD_OPENS_USER_ACCESS, 0),
+                Fold::ClosesUserAccess => (ffi::RD_FOLD_CLOSES_USER_ACCESS, 0),
+            };
+            unsafe { ffi::rd_fold(self.raw.as_ptr(), addr, kind, word) };
+        }
     }
 
     /// States that the indirect call at `call` in `function` goes through the import slot

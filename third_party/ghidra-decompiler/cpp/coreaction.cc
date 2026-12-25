@@ -2417,6 +2417,9 @@ int4 ActionDefaultParams::apply(Funcdata &data)
   ProtoModel *evalfp = data.getArch()->evalfp_called; // Special model used when evaluating called funcs
   if (evalfp == (ProtoModel *)0) // If no special evaluation
     evalfp = data.getArch()->defaultfp;	// Use the default model
+  // recore: Go calls through a value as it calls by name. Assembly, whose prototype is not known, may call C.
+  const FuncProto &caller(data.getFuncProto());
+  const bool isGo = data.getArch()->counts_strings && caller.isInputLocked() && caller.getModelName() == "golang";
 
   size = data.numCalls();
   for(i=0;i<size;++i) {
@@ -2430,7 +2433,7 @@ int4 ActionDefaultParams::apply(Funcdata &data)
 	  fc->setModel(evalfp);
       }
       else
-	fc->setInternal(evalfp,data.getArch()->types->getTypeVoid());
+	fc->setInternal(isGo ? data.getArch()->getModel("golang") : evalfp,data.getArch()->types->getTypeVoid());
     }
     fc->insertPcode(data);	// Insert any necessary pcode
   }
@@ -2673,8 +2676,12 @@ int4 ActionSetCasts::castOutput(PcodeOp *op,Funcdata &data,CastStrategy *castStr
   PcodeOp *newop;
   bool force=false;
 
-  tokenct = op->getOpcode()->getOutputToken(op,castStrategy);
   outvn = op->getOut();
+  // recore: a constant string is printed as one, whatever operation puts it together
+  Address at;
+  int4 length;
+  if (data.getArch()->counts_strings && data.getArch()->countedString(outvn,(const PcodeOp *)0,at,length)) return 0;
+  tokenct = op->getOpcode()->getOutputToken(op,castStrategy);
   Datatype *outHighType = outvn->getHigh()->getType();
   if (tokenct == outHighType) {
     if (tokenct->needsResolution()) {
@@ -3145,6 +3152,26 @@ int4 ActionNameVars::apply(Funcdata &data)
   return 0;
 }
 
+/// \brief recore: Whether what a LOAD reads may be printed where it is used
+///
+/// The load of an atomic operation may not give what the same expression gives elsewhere in the
+/// function, since another processor may have written the location. So its value stays in an
+/// expression only where that is part of the atomic operation's own store, and gets a variable
+/// anywhere else, such as in a comparison with an earlier read.
+/// \param op is the LOAD
+/// \return \b false if the load is atomic and its value goes anywhere but into the store
+static bool staysWithAtomicStore(const PcodeOp *op)
+
+{
+  Architecture *glb = op->getParent()->getFuncdata()->getArch();
+  if (!glb->isAtomicLoad(op)) return true;
+  while((op = op->getOut()->loneDescend()) != (const PcodeOp *)0) {
+    if (glb->isAtomicStore(op)) return true;
+    if (op->getOut() == (const Varnode *)0 || op->isMarker()) return false;
+  }
+  return false;
+}
+
 /// If the given Varnode is defined by CPUI_NEW, return -2 indicating it should be explicit
 /// and that it needs special printing.
 /// \param vn is the given Varnode
@@ -3213,6 +3240,8 @@ int4 ActionMarkExplicit::baseExplicit(Varnode *vn,int4 maxref)
     if (storeOp == (PcodeOp *)0 || storeOp->code() != CPUI_STORE)
       return -1;		// INSERT output is explicit unless it is immediately used by STORE
   }
+
+  if ((def->code() == CPUI_LOAD || def->getParent()->getFuncdata()->getArch()->isAtomicLoadOfGlobal(def)) && !staysWithAtomicStore(def)) return -1;	// recore
 
   if (def->code() == CPUI_PTRSUB) { // A dereference
     Varnode *basevn = def->getIn(0);

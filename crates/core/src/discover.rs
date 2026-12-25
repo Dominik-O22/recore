@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arch::{Arch, Flow, Table};
-use crate::image::{Image, Section};
+use crate::image::{Image, Machine, Section};
 use crate::noreturn::is_noreturn_import;
 use crate::phase;
 use crate::report::{JumpTable, Origin};
@@ -435,6 +435,8 @@ struct Explorer<'a, A: Arch> {
     branches_reach_far: bool,
     /// See [`Discovery::after_calls`].
     after_calls: Vec<(u64, u64)>,
+    /// The PLT stubs of imports that never return, where [`Self::goes_on_into`] is asked.
+    noreturn_stubs: FxHashSet<u64>,
     /// See [`Discovery::frame_ends`].
     frame_ends: Vec<u64>,
     /// The addresses that code reached from an entry point reads or writes through a register:
@@ -1012,11 +1014,17 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     count = count.min(((next - table.address) / table.entry_size) as usize);
                 }
                 let function_end = self.frame_end(*jump);
-                let mut targets: Vec<u64> =
-                    table.entries[..count].iter().copied().filter(|&target| Some(target) != function_end).collect();
+                let entries = &table.entries[..count];
+                let mut targets: Vec<u64> = entries.iter().copied().filter(|&target| Some(target) != function_end).collect();
                 targets.sort_unstable();
                 targets.dedup();
-                JumpTable { jump: *jump, targets }
+                let listed = match self.image.machine {
+                    Machine::I8051 => &[],
+                    Machine::Arm if crate::arm::may_fall_through(self.image, *jump) => &entries[..count.min(table.entries.len().saturating_sub(1))],
+                    _ => entries,
+                };
+                let order = listed.iter().map(|target| targets.binary_search(target).map_or(JumpTable::UNREACHABLE, |index| index as u16)).collect();
+                JumpTable { jump: *jump, targets, table: table.address, entry_size: table.entry_size as u8, order }
             })
             .collect();
         tables.sort_by_key(|t| t.jump);
@@ -1185,7 +1193,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
             let section = self.regions[index].section;
             let bytes = &section.data[(start - section.addr) as usize..(end.min(section.end()) - section.addr) as usize];
             let holds_code = A::decode(self.image, bytes, start).map_while(|decoded| decoded.insn).any(|insn| !A::is_padding(&insn));
-            if holds_code && !self.falls_into(start) {
+            if holds_code && !self.goes_on_into(start) {
                 self.add_start(start, Origin::Symbol, None);
                 self.drain(decoders);
             }
@@ -1201,17 +1209,26 @@ impl<'a, A: Arch> Explorer<'a, A> {
         if claims.is_empty() {
             return;
         }
-        let is_claim = AddrSet::new(claims.iter().copied());
-        // The jumps forwards to each claim, by where they land.
-        let mut jumps: Vec<(u64, u64)> = self.jumps.iter().filter(|&&(from, to)| from < to && is_claim.contains(to)).map(|&(from, to)| (to, from)).collect();
-        jumps.sort_unstable();
+        let jumps = self.jumps_forward_to(&claims);
         for addr in claims {
-            let function = self.starts.range(..addr).next_back().map_or(0, |(&start, _)| start);
-            let within = &jumps[jumps.partition_point(|&jump| jump < (addr, function))..jumps.partition_point(|&(to, _)| to <= addr)];
-            if self.falls_into(addr) || within.iter().any(|&(_, from)| !self.only_padding_between(from, addr)) {
+            if self.goes_on_into(addr) || self.jumps_within(&jumps, addr).iter().any(|&(_, from)| !self.only_padding_between(from, addr)) {
                 self.starts.remove(&addr);
             }
         }
+    }
+
+    /// The jumps forwards to each of `targets`, as where they land and where they are, sorted.
+    fn jumps_forward_to(&self, targets: &[u64]) -> Vec<(u64, u64)> {
+        let is_target = AddrSet::new(targets.iter().copied());
+        let mut jumps: Vec<(u64, u64)> = self.jumps.iter().filter(|&&(from, to)| from < to && is_target.contains(to)).map(|&(from, to)| (to, from)).collect();
+        jumps.sort_unstable();
+        jumps
+    }
+
+    /// Those of `jumps` to `addr` that come from the function before it.
+    fn jumps_within<'j>(&self, jumps: &'j [(u64, u64)], addr: u64) -> &'j [(u64, u64)] {
+        let function = self.starts.range(..addr).next_back().map_or(0, |(&start, _)| start);
+        &jumps[jumps.partition_point(|&jump| jump < (addr, function))..jumps.partition_point(|&(to, _)| to <= addr)]
     }
 
     /// Whether only padding lies between the instruction at `from` and `to`.
@@ -1220,12 +1237,29 @@ impl<'a, A: Arch> Explorer<'a, A> {
         A::decode(self.image, bytes, from).skip(1).all(|decoded| decoded.insn.is_none_or(|insn| A::is_padding(&insn)))
     }
 
-    /// Whether the instruction before `addr` was decoded and runs on into it.
-    fn falls_into(&self, addr: u64) -> bool {
+    /// Whether the code before `addr`, where a symbol, an address taken or a word in data says that
+    /// a function starts, runs on into it. Not where it ends in a call of an import that never
+    /// returns, as the compiler knows that too. Of a function of the program it may not, and then
+    /// the block after the call follows.
+    fn goes_on_into(&self, addr: u64) -> bool {
+        self.falls_into(addr) && !self.call_before(addr).is_some_and(|callee| self.noreturn_stubs.contains(&callee))
+    }
+
+    /// Whether what lies before `addr` was decoded and runs on into it.
+    fn runs_up_to(&self, addr: u64) -> bool {
         let Some(index) = self.region_index(addr) else { return false };
         let region = &self.regions[index];
         let offset = (addr - region.section.addr) as usize;
         offset > 0 && !region.follows_break(offset) && region.covered[(offset - 1) / 64] >> ((offset - 1) % 64) & 1 != 0
+    }
+
+    /// The same, but not where it turned out to be a constant that code reads, as after a call that
+    /// never returns.
+    fn falls_into(&self, addr: u64) -> bool {
+        self.runs_up_to(addr) && self.region_index(addr).is_some_and(|index| {
+            let region = &self.regions[index];
+            region.flags[(addr - region.section.addr) as usize - 1] & IN_TABLE == 0
+        })
     }
 
     /// The function called by the call that ends where `addr` begins, past any padding: the call
@@ -1279,15 +1313,18 @@ impl<'a, A: Arch> Explorer<'a, A> {
 
     /// Removes the entry points that only an address taken or a word in data speaks for, where
     /// that is weak evidence, when code runs on into them: a number that lands inside a
-    /// function. Not where padding runs on into one: compilers pad between functions, and the
-    /// code before the padding may be data decoded as code, or follow a call that never returns.
+    /// function. Neither a call that never returns nor constants before one make a function of it
+    /// where the code before jumps to it. Not where padding runs on into one: compilers pad between
+    /// functions, and the code before the padding may be data decoded as code, or follow a call
+    /// that never returns.
     /// Nor is a number that lands in the padding before another entry point a function.
     fn demote_taken_inside_code(&mut self) {
         let weak: Vec<u64> = self.starts.iter().filter(|&(&addr, &origin)| self.evidence(addr, origin) == Evidence::MaybeNumber).map(|(&addr, _)| addr).collect();
+        let jumps = self.jumps_forward_to(&weak);
         for addr in weak {
             if self.pads_to_start(addr) {
                 self.starts.remove(&addr);
-            } else if self.falls_into(addr) && !self.after_padding(addr) {
+            } else if (self.goes_on_into(addr) || self.runs_up_to(addr) && !self.jumps_within(&jumps, addr).is_empty()) && !self.after_padding(addr) {
                 self.demote_run_into(addr);
             }
         }
@@ -2050,6 +2087,11 @@ fn initial_flags(marked: &[(u64, u64)], patched: &[(u64, u64)], labels: &[(u64, 
 }
 
 fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a [(u64, u64)], pointers: &'a Pointers, table_ends: TableEnds<'a>, rejected: FxHashSet<u64>) -> Explorer<'a, A> {
+    let mut noreturn_stubs = FxHashSet::default();
+    if A::TAKEN_IS_WEAK || !image.claimed_functions.is_empty() {
+        let never_returns = |slot: &u64| image.import_slots.get(slot).is_some_and(|name| is_noreturn_import(image, name));
+        noreturn_stubs.extend(A::plt_stubs(image).into_iter().filter(|(_, slot)| never_returns(slot)).map(|(stub, _)| stub));
+    }
     // The replacement code a kernel keeps among its code never runs where it lies: it is data here.
     let marked: std::borrow::Cow<[(u64, u64)]> = if image.replacement_code.is_empty() {
         std::borrow::Cow::Borrowed(&image.marked_data)
@@ -2102,6 +2144,7 @@ fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a
         calls: Vec::new(),
         branches_reach_far: false,
         after_calls: Vec::new(),
+        noreturn_stubs,
         frame_ends: Vec::new(),
         data_addresses: Vec::new(),
         rejected,

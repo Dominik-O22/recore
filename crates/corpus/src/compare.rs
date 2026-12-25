@@ -6,6 +6,9 @@
 //! adding that line with a reason to `bench/accepted-losses.txt`, and [`crate::losses::judge`]
 //! holds the losses of a run to the lines it added.
 
+use std::ffi::OsStr;
+use std::path::Path;
+
 use crate::losses::Loss;
 use crate::score::Score;
 
@@ -89,6 +92,16 @@ pub fn compare(base: &[(String, Score)], head: &[(String, Score)]) -> (Vec<Chang
         })
         .collect();
     (changes, missing)
+}
+
+/// The binaries `head` scored that `base` has no analysis for. Not those the base's build could
+/// not read, which `log`, what it wrote to stderr, names as `<path>: <error>`.
+pub fn unanalyzed<'a>(base: &[(String, Score)], head: &'a [(String, Score)], log: &str) -> Vec<&'a str> {
+    let unread: Vec<&Path> = log.lines().filter_map(|line| Some(Path::new(line.split_once(": ")?.0))).collect();
+    // A raw image is named as its layout is, without the extension.
+    let is_unread = |name: &str| unread.iter().any(|path| [path.file_name(), path.file_stem()].contains(&Some(OsStr::new(name))));
+    let names = head.iter().map(|(name, _)| name.as_str());
+    names.filter(|&name| base.binary_search_by(|(n, _)| n.as_str().cmp(name)).is_err() && !is_unread(name)).collect()
 }
 
 fn total(list: &[(String, u64)]) -> u64 {
@@ -217,6 +230,14 @@ mod tests {
     fn a_binary_without_analysis_at_head_is_missing() {
         let (changes, missing) = compare(&[found("a", 1), found("b", 1)], &[found("a", 1)]);
         assert_eq!((changes, missing), (vec![], vec!["b".to_string()]));
+    }
+
+    #[test]
+    fn a_binary_without_analysis_in_the_base_counts_unless_the_base_could_not_read_it() {
+        let head = [found("a.so", 1), found("b.so", 1), found("raw", 1)];
+        assert_eq!(unanalyzed(&[], &head, ""), ["a.so", "b.so", "raw"]);
+        assert_eq!(unanalyzed(&[found("a.so", 0)], &head, "/store/bin/b.so: unknown format\nanalyzed 1 binaries in 0.01s"), ["raw"]);
+        assert_eq!(unanalyzed(&[found("a.so", 1), found("b.so", 1)], &head, "/store/bin/raw.toml: unknown key"), [""; 0]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use recore::edits::Edits;
 use recore::program::Program;
 use recore_decomp::Instruction;
 
+mod corrections;
 mod lift;
 pub mod pcode;
 pub mod workspace;

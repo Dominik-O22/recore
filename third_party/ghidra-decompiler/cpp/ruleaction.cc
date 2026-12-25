@@ -3915,6 +3915,7 @@ int4 RulePropagateCopy::applyOp(PcodeOp *op,Funcdata &data)
   if (invn == vn)
     throw LowlevelError("Self-defined varnode");
   if (!invn->isHeritageKnown()) return 0; // Don't propagate free's away from their first use
+  if (data.getArch()->isAtomicLoadOfGlobal(op)) return 0;	// recore
   list<PcodeOp *>::const_iterator iter = vn->beginDescend();
   int4 count = 0;
   while(iter != vn->endDescend()) {
@@ -7569,6 +7570,10 @@ int4 RulePieceStructure::applyOp(PcodeOp *op,Funcdata &data)
   int4 baseOffset;
   Datatype *ct = determineDatatype(outvn, baseOffset);
   if (ct == (Datatype *)0) return 0;
+  // recore: a constant string is printed whole, not member by member
+  Address at;
+  int4 length;
+  if (data.getArch()->counts_strings && data.getArch()->countedString(outvn,(const PcodeOp *)0,at,length)) return 0;
 
   if (op->code() == CPUI_INT_ZEXT) {
     if (convertZextToPiece(op,outvn->getType(),0,data))

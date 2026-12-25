@@ -1,6 +1,7 @@
 //! A loaded executable: its mapped bytes and the metadata that survives stripping.
 
 use rustc_hash::FxHashMap;
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -179,14 +180,14 @@ pub struct Image {
     pub frames_merge: bool,
     /// `[start, end)` of every function of an ELF `.dynsym` with a size, in the order of that
     /// table: in a linked image its exports, in a kernel module, which recore links into a
-    /// `.dynsym` of its own, the functions of `.symtab`. Ranges overlap where hand-written code
-    /// names an entry inside a routine.
+    /// `.dynsym` of its own, the functions of `.symtab`, and in a Go program those too. Ranges
+    /// overlap where hand-written code names an entry inside a routine.
     pub symbol_extents: Vec<(u64, u64)>,
     /// Pointers stored in data by relative relocations, as `(slot address, target)`. Targets in
     /// code are function pointers or, in computed-goto tables, labels. Not those of a Linux
     /// kernel's jump labels, which point inside functions (see [`crate::kernel`]).
     pub relative_targets: Vec<(u64, u64)>,
-    /// The global offset table of a 32-bit ARM image, which its code adds offsets to.
+    /// The global offset table of a 32-bit ELF image, which its code adds offsets to.
     pub got: Option<u64>,
     /// An ELF image the loader may place anywhere, so its code holds no address itself.
     pub position_independent: bool,
@@ -225,13 +226,22 @@ pub struct Image {
     /// `[start, end)` of the code a Linux kernel's alternatives keep among its code to write over
     /// other code, which never runs where it lies, sorted (see [`crate::kernel`]).
     pub replacement_code: Vec<(u64, u64)>,
-    /// The traps that the `BUG()`s and `WARN()`s of a Linux kernel or module wrote, sorted, which
-    /// its `__bug_table` lists. Such a trap after a call does not say that the call never returns,
-    /// as one the compiler adds does.
-    pub bug_traps: Vec<u64>,
+    /// The traps that the `BUG()`s and `WARN()`s of a Linux kernel or module wrote, which its
+    /// `__bug_table` lists, and which of the two wrote each, sorted. Such a trap after a call does
+    /// not say that the call never returns, as one the compiler adds does.
+    pub bug_traps: Vec<(u64, Bug)>,
     /// The managed program of a Unity IL2CPP build, read from the `global-metadata.dat` that
     /// ships with it.
     pub il2cpp: Option<std::sync::Arc<crate::il2cpp::Il2Cpp>>,
+}
+
+/// What of a Linux kernel's source wrote a trap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Bug {
+    /// `BUG()`, which never goes on.
+    Bug,
+    /// `WARN()`, after whose trap the kernel goes on.
+    Warn,
 }
 
 impl Image {
@@ -430,6 +440,7 @@ impl Image {
         match machine {
             Machine::Arm => crate::arm::load(&file, &mut image),
             Machine::Aarch64 => image.marked_data = crate::arm64::marked_data(&file),
+            Machine::X86 if !is_pe => image.got = dynamic(&file, |tag| tag == object::elf::DT_PLTGOT).next(),
             _ => {}
         }
         if !is_pe {
@@ -453,6 +464,12 @@ impl Image {
         index > 0 && addr < self.zero_filled[index - 1].1
     }
 
+    /// What wrote the trap at `addr`, if a `BUG()` or `WARN()` did.
+    pub fn bug_trap(&self, addr: u64) -> Option<Bug> {
+        let index = self.bug_traps.binary_search_by_key(&addr, |&(trap, _)| trap).ok()?;
+        Some(self.bug_traps[index].1)
+    }
+
     /// Whether Go's linker made the image. It puts a record of the build into the data of each,
     /// which stripping leaves there, and which Go's own reader looks for in the same way.
     pub fn is_go(&self) -> bool {
@@ -465,11 +482,6 @@ impl Image {
         self.jump_labels.binary_search_by_key(&addr, |&(label, _)| label).ok().map(|index| self.jump_labels[index].1)
     }
 
-    /// Whether the trap at `addr` is one a `BUG()` or `WARN()` wrote.
-    pub fn is_bug_trap(&self, addr: u64) -> bool {
-        self.bug_traps.binary_search(&addr).is_ok()
-    }
-
     /// Where the jump at `addr` to `target` goes when it goes there, if the kernel overwrites it, so
     /// that it may go on instead: as a jump label, or with an alternative's `nop`.
     pub fn patched_jump(&self, addr: u64, target: u64) -> Option<u64> {
@@ -480,6 +492,15 @@ impl Image {
     pub fn is_patched(&self, addr: u64) -> bool {
         let index = self.patched_code.partition_point(|&(start, _)| start <= addr);
         index > 0 && addr < self.patched_code[index - 1].1
+    }
+
+    /// Where a Go program keeps its constants, as its linker's symbols and section names say. No
+    /// string there ends in a zero.
+    pub fn go_constants(&self) -> Vec<Range<u64>> {
+        let named = |name: &str| self.symbol_names.iter().find(|named| named.1 == name).map(|named| *named.0);
+        // Where the constants end with their section, nothing names the end.
+        let constants = named("runtime.rodata").filter(|_| self.is_go()).and_then(|start| Some(start..named("runtime.erodata").unwrap_or(self.section_at(start)?.end())));
+        constants.into_iter().chain(self.sections.iter().filter(|section| section.name.starts_with(".go.")).map(|section| section.addr..section.end())).collect()
     }
 
     pub fn is_code(&self, addr: u64) -> bool {

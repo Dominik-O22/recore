@@ -47,6 +47,29 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   print each line of C with the address of the instruction it came from. Marked with a
   `recore:` comment.
 
+- `cpp/type.hh`, `Datatype::printNameBase`: a variable without a name is called by the first letter
+  of its type's name, where upstream takes the first character. Types of Go are called `[]string`
+  and `(int, error)`. Marked with a `recore:` comment.
+
+- `cpp/architecture.hh`, `counts_strings` and `countedString`: strings that are a pointer and a length
+  with no zero at their end, as Go's are. Where a program has them, the session says which bytes a
+  value is a string of, and `cpp/printlanguage.cc`, `cpp/printlanguage.hh`, `cpp/printc.cc` and
+  `cpp/printc.hh` print those bytes and no more. `RulePieceStructure` in `cpp/ruleaction.cc` leaves
+  a struct that is a constant string in one piece, and `ActionSetCasts` in `cpp/coreaction.cc` casts
+  none. Marked with `recore:` comments.
+
+- `cpp/coreaction.cc`, `ActionDefaultParams`: a call through a value in a function with Go's convention
+  has that convention, if the function's prototype is known. Assembly has none, and may call C.
+  Upstream gives every such call the compiler spec's default. Marked with a `recore:` comment.
+
+- `cpp/heritage.cc`, `Heritage::splitJoinWrite`: a struct passed in several registers that ends in
+  padding is taken apart at the start of its block. Upstream reads the address of an operation that
+  it has not made yet, and crashes. Marked with a `recore:` comment.
+
+- `cpp/modelrules.cc`, `GotoStack::assignAddress`: fails where the stack has no room left. Upstream
+  gives the value no address and says it has one, and crashes where it is part of a struct. Marked with a
+  `recore:` comment.
+
 - `cpp/funcdata.hh`, `Funcdata::setName`: renames a function after it was made. Upstream sets
   the name only on construction. `crates/decomp` renames the function's symbol and the function
   together, so a rename keeps the prototype the session found for it. Marked with a `recore:`
@@ -73,6 +96,40 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   code after the function's calls there and, where a caller reads the result register, marks
   that register's trial active, so the function returns a value in the same decompilation.
   Upstream has no way to take what the callers show. Marked with `recore:` comments.
+
+- `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/printc.cc`,
+  `Architecture::isAtomicLoad`, `Architecture::isAtomicStore` and `Heritage::guardAtomicLoads`:
+  the load and the store of an atomic operation that `crates/decomp` folded out of its retry
+  loop (`crates/core/src/idioms.rs`). The two virtual methods say no in the engine. A global
+  that such a load reads gets a value of its own there, by an `INDIRECT` on a `CALLOTHER` the
+  shim puts before the load, as a store through a pointer gives it one. Without the loop the
+  engine would take the value it read last for the one the operation loads, find that the two
+  agree, and remove the comparison that notices another processor's write. `PrintC` prints
+  `/* atomic with its load */` after the store. `ActionMarkExplicit::baseExplicit` in
+  `cpp/coreaction.cc` gives the loaded value a variable unless it goes into the store alone:
+  printed in place, a comparison of it with an earlier read of the same location would have the
+  same text on both sides. `Architecture::isAtomicLoadOfGlobal` keeps `RulePropagateCopy` in
+  `cpp/ruleaction.cc` and `Merge::mergeOpcode` and `Merge::mergeAdjacent` in `cpp/merge.cc` from
+  putting a global in the place of what was loaded from it. Marked with `recore:` comments.
+
+- `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
+  `AncestorRealistic::enterNode`: a register that an idiom used, such as the status of an
+  exclusive store, holds nothing that a call takes or the function returns, once
+  `crates/decomp` has folded the idiom away. The same goes for what an `hvc` or `smc` returns in
+  `x1` to `x3` when no other instruction reads it. The virtual method says no in the engine. Marked
+  with `recore:` comments.
+
+- `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/flow.cc`,
+  `Architecture::runsOtherCode`, `Heritage::guardOtherCode` and `Architecture::neverReturns`:
+  `crates/decomp` folds the check of a stack canary, with its call to `__stack_chk_fail`, into one
+  `CALLOTHER`, and a trap, such as that of a kernel's `BUG()` or `WARN()`, into another. As a call
+  does, each may read the globals and the variables on the stack whose address is taken, by an
+  `INDIRECT` there. Without it the engine removes the stores that only that code can read. An
+  `hvc` and an `smc` count as such code too, since the other side may read and write memory. After
+  an operation that never returns, `FlowInfo::xrefControlFlow` ends the path, as it does after
+  such a call. The two virtual methods say no in the engine. `UserOpManage::registerOp` in
+  `cpp/userop.hh` is public, so that `crates/decomp` can give the canary a type. Marked with
+  `recore:` comments.
 
 - `cpp/architecture.hh` and `cpp/coreaction.cc`, `Architecture::judgedReturns` and
   `Architecture::foundReturn`: virtual methods that `ActionReturnRecovery` calls before and after
@@ -229,6 +286,11 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   upstream names them as the registers of banks 1 to 3, where most programs keep variables.
   The jump assists `byteCases` and `wordCases` say how C51 lists the cases of a `switch`;
   the engine reads a jump assist from the processor spec only. Marked with `recore:` comments.
+
+- `languages/x86-64-golang.xml` and `languages/AARCH64-golang.xml`, which only a session of a Go
+  program reads: the prototype `golang`, Go's calling convention for the functions of a program whose
+  debug information says it has it, and `golang_write_barrier`, that of `runtime.gcWriteBarrier1` to
+  `8`. Upstream has Go's in compiler specs of its own, which say nothing of how a struct is passed.
 
 - `languages/keil-cx51.cspec`, each change marked with a `recore:` comment:
   - The stack is in `INTMEM`, where the language's pushes and calls keep it, with the stack

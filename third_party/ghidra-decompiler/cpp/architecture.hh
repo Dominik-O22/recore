@@ -257,6 +257,23 @@ public:
   /// to be its output. It may mark trials of \e active as active, which then make the output,
   /// and says whether it did.
   virtual bool returnsNoValue(Funcdata &data,ParamActive &active) { return false; }
+  /// recore: whether \e op is the load of an atomic operation, whose value another processor may
+  /// have changed. A CALLOTHER from the same instruction stands before it: see Heritage::guardAtomicLoads.
+  virtual bool isAtomicLoad(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is such a load of a global. What it gives has a variable of its own, since
+  /// the global's name would read as a second load.
+  bool isAtomicLoadOfGlobal(const PcodeOp *op) const {
+    return op->code() == CPUI_COPY && op->getIn(0)->isPersist() && isAtomicLoad(op); }
+  /// recore: whether \e op is a CALLOTHER that stands for code outside the function, such as the
+  /// kernel's handler of a trap or the hypervisor, which may read what a call may: see Heritage::guardOtherCode.
+  virtual bool runsOtherCode(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is a CALLOTHER after which the function does not go on.
+  virtual bool neverReturns(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is the store of an atomic operation, which PrintC says of its statement.
+  virtual bool isAtomicStore(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is a CALLOTHER that stands for the use of a register by an idiom that was
+  /// folded away, which leaves it without a value of the program's.
+  virtual bool isLeftOver(const PcodeOp *op) const { return false; }
   /// recore: called by ActionReturnRecovery once it has judged each trial of \e active at the
   /// function's returns, before it picks the output from the ones marked active.
   virtual void judgedReturns(Funcdata &data,ParamActive &active) {}
@@ -269,6 +286,12 @@ public:
   /// recore: called when a member of \e holder is printed on the way to a member inside it. Says
   /// whether C lets a program leave it out, as it does an unnamed struct or union.
   virtual bool isLeftOut(const Datatype *holder,const TypeField &field) { return false; }
+  /// recore: whether the program's strings are a pointer and a length with no zero at their end, as
+  /// Go's are.
+  bool counts_strings = false;
+  /// recore: called where \b counts_strings for each value printed and each struct put together. Says
+  /// which bytes \b vn, read by \b reader if that is not null, points to or is a string of.
+  virtual bool countedString(const Varnode *vn,const PcodeOp *reader,Address &at,int4 &size) { return false; }
   string getScopeDelimiter(void) const { return print->getScopeDelimiter(); }	///< Get the character string separating scope names
 #ifdef OPACTION_DEBUG
   void setDebugStream(ostream *s) { debugstream = s; }	///< Establish the debug console stream

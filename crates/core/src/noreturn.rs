@@ -32,11 +32,19 @@ const NAMES: &[&str] = &[
     "__cxa_call_unexpected",
     "_Unwind_Resume",
     "_ZSt9terminatev",
+    "_ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE",
     "_ZSt21__glibcxx_assert_failPKciS0_S0_",
     // macOS: what `assert` calls, and the Objective-C runtime's `@throw`.
     "__assert_rtn",
     "objc_exception_throw",
     "objc_exception_rethrow",
+    // Other libraries: OpenSSL's failed assertion, libiberty, Qt's `qBadAlloc()`, libpng, Python.
+    "OPENSSL_die",
+    "xexit",
+    "_Z9qBadAllocv",
+    "png_error",
+    "_Py_FatalErrorFunc",
+    "Py_ExitStatusException",
 ];
 
 /// Windows API and Microsoft C runtime functions that never return.
@@ -46,6 +54,7 @@ const WINDOWS_NAMES: &[&str] = &[
     "FreeLibraryAndExitThread",
     "FatalExit",
     "RaiseFailFastException",
+    "_invoke_watson",
     "_CxxThrowException",
     "__std_terminate",
     "terminate",
@@ -109,6 +118,16 @@ pub const KERNEL_NAMES: &[&str] = &[
     "xen_cpu_bringup_again",
     "xen_start_kernel",
 ];
+
+/// The functions of Go's runtime that end the program and still have a return after that. The ones
+/// that call them always, such as `runtime.throw`, follow from the code.
+const GO_NAMES: &[&str] = &["runtime.fatalpanic", "runtime.fatalthrow"];
+
+/// The functions of `image` that its symbols say never return.
+pub fn noreturn_symbols(image: &Image) -> impl Iterator<Item = u64> {
+    let names = image.is_go().then_some(&image.symbol_names);
+    names.into_iter().flatten().filter(|(_, name)| GO_NAMES.contains(&name.as_str())).map(|(&addr, _)| addr)
+}
 
 /// Whether the import `name` of `image` never returns. The kernel's names count only in a kernel
 /// module: in a user-space program an import called `panic` is some library's own function.

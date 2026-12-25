@@ -1182,6 +1182,8 @@ void Heritage::guard(const Address &addr,int4 size,bool addIndirects,
     vn->setActiveHeritage();
   }
 
+  guardAtomicLoads(addr,size,read,write);	// recore
+
   // The full syntax tree may form over several stages, so we see a new
   // free for an address that has already been guarded before.
   // Because INDIRECTs for a single CALL or STORE really issue simultaneously, having multiple INDIRECT guards
@@ -1191,6 +1193,7 @@ void Heritage::guard(const Address &addr,int4 size,bool addIndirects,
     // Query for generic properties of address (use empty usepoint)
     fd->getScopeLocal()->queryProperties(addr,size,Address(),fl);
     guardCalls(fl,addr,size,write);
+    guardOtherCode(fl,addr,size,write);	// recore
     guardReturns(fl,addr,size,write);
     if (addr.highPtrPossible(size)) {
       guardStores(addr,size,write);
@@ -1556,6 +1559,59 @@ void Heritage::guardStores(const Address &addr,int4 size,vector<Varnode *> &writ
       indop->getOut()->setActiveHeritage();
       write.push_back(indop->getOut());
     }
+  }
+}
+
+/// \brief recore: Keep what a variable in memory holds up to each operation that runs other code
+///
+/// One operation stands for the check of a stack canary with the call to `__stack_chk_fail` in it,
+/// or for a trap. As for any call, a variable that has its address taken and a global may be read
+/// there, so the stores to it stay.
+/// \param fl are any boolean properties associated with the address range
+/// \param addr is the first address of the given range
+/// \param size is the number of bytes in the given range
+/// \param write is the list of written Varnodes in the range (may be updated)
+void Heritage::guardOtherCode(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write)
+
+{
+  if ((fl&Varnode::addrtied)==0) return;
+  list<PcodeOp *>::const_iterator iter;
+  for(iter=fd->beginOp(CPUI_CALLOTHER);iter!=fd->endOp(CPUI_CALLOTHER);++iter) {
+    if ((*iter)->isDead() || !fd->getArch()->runsOtherCode(*iter)) continue;
+    PcodeOp *indop = fd->newIndirectOp(*iter,addr,size,PcodeOp::indirect_store);
+    indop->getIn(0)->setActiveHeritage();
+    indop->getOut()->setActiveHeritage();
+    indop->getOut()->setAddrForce();
+    write.push_back(indop->getOut());
+  }
+}
+
+/// \brief recore: Give the location that an atomic operation loads a value of its own there
+///
+/// Another processor may have written the location since the function last did or read it. An
+/// INDIRECT on the CALLOTHER before the load, as a STORE through a pointer gets, keeps the
+/// earlier value from standing in for the loaded one, and a comparison of the two from going.
+/// \param addr is the first address of the given range
+/// \param size is the number of bytes in the given range
+/// \param read is the list of free Varnodes in the range
+/// \param write is the list of written Varnodes in the range (may be updated)
+void Heritage::guardAtomicLoads(const Address &addr,int4 size,const vector<Varnode *> &read,vector<Varnode *> &write)
+
+{
+  // The registers the load reads are its own
+  AddrSpace *spc = addr.getSpace();
+  if (spc != fd->getArch()->getDefaultDataSpace() && spc->getType() != IPTR_SPACEBASE) return;
+  for(int4 i=0;i<read.size();++i) {
+    PcodeOp *op = read[i]->loneDescend();
+    if (op == (PcodeOp *)0 || !fd->getArch()->isAtomicLoad(op)) continue;
+    PcodeOp *marker = op->previousOp();
+    while(marker != (PcodeOp *)0 && marker->getAddr() == op->getAddr() && marker->code() != CPUI_CALLOTHER)
+      marker = marker->previousOp();
+    if (marker == (PcodeOp *)0 || marker->code() != CPUI_CALLOTHER || marker->getAddr() != op->getAddr()) continue;
+    PcodeOp *indop = fd->newIndirectOp(marker,addr,size,PcodeOp::indirect_store);
+    indop->getIn(0)->setActiveHeritage();
+    indop->getOut()->setActiveHeritage();
+    write.push_back(indop->getOut());
   }
 }
 
@@ -2197,7 +2253,8 @@ void Heritage::splitJoinWrite(Varnode *vn,JoinRecord *joinrec)
 	op = split;		// Keep -op- as the latest op in the split construction
       }
       if (!leasthalf->isConstant()) {
-	PcodeOp *split = fd->newOp(2,op->getAddr());
+	// recore: nothing was split off yet where the most significant piece is padding
+	PcodeOp *split = fd->newOp(2,(op == (PcodeOp *)0) ? bb->getStart() : op->getAddr());
 	fd->opSetOpcode(split,CPUI_SUBPIECE);
 	fd->opSetOutput(split,leasthalf);
 	fd->opSetInput(split,curvn,0);
