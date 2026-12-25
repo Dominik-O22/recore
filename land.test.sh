@@ -125,7 +125,9 @@ echo target/ >.gitignore
 cat >check.sh <<'EOF'
 #!/usr/bin/env bash
 # What a run does is up to the files the change adds: one named `fails`, one that `costs` time
-# unless that was accepted, one that `moves` a count, one that `loses` as many of a count as its
+# unless that was accepted, one whose name starts with `moves`, whose line says which count, by how
+# much and how much of it was lost, one that `meets` those and moves what its line says only beside
+# one, one that `loses` as many of a count as its
 # first word says, which a line the change adds to bench/accepted-losses.txt may accept, one that
 # `breaks` a binary's analysis, which none accepts, one that `lowers` the budget and one that
 # `raises` it. Once, the owner of the branch named in $HUB/pushes pushes to it while the run is
@@ -185,9 +187,6 @@ fi
 echo "target/corpus/corpus/recore against base/corpus/corpus/recore"
 if [ -n "$lost" ]; then
   echo "  worse   starts found                    10 -> $((10 - size)) (-$size)"
-elif adds moves; then
-  # A gain and a loss that cancel, which the comparison of signatures prints nothing for.
-  echo "  parameter types compared in 10 functions, global types in 10 uses"
 else
   echo "  no count changed"
 fi
@@ -199,6 +198,16 @@ if [ -n "$failing" ]; then
   echo "worse than $against: ${failing%; }"
   exit 1
 fi
+# What check.sh records of a commit that passed: the lines of each file `moves*` the change adds,
+# summed by count, and those of a file `meets` where it adds one of those too.
+moved="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target/moved"
+mkdir -p "$moved"
+mapfile -t moves < <(git diff --name-only "$against" HEAD -- 'moves*')
+[ ${#moves[@]} -eq 0 ] || ! adds meets || moves+=(meets)
+{
+  printf 'against\t%s\ncompared\t1\n' "$(git rev-parse "$against")"
+  [ ${#moves[@]} -eq 0 ] || awk '{ by[$1] += $2; lost[$1] += $3 } END { for (count in by) print "corpus/recore\t" count "\t" by[count] "\t" lost[count] }' "${moves[@]}"
+} >"$moved/$(git rev-parse HEAD)"
 passed="passed against ${against:0:12}"
 [ "$accepted" -eq 0 ] || passed+=", accepting 1 named loss"
 echo "$passed"
@@ -234,6 +243,13 @@ names() {
   printf '%s\n' "$1" >>bench/accepted-losses.txt
   git commit -qam "Name a loss"
   git push -q origin "change-$pr"
+}
+# scores: the run its author makes of the pull request just made, before it is queued. A quick one
+# leaves no status.
+scores() {
+  git checkout -q "change-$pr"
+  ./check.sh --against origin/main >/dev/null
+  rm "$HUB/status/$(git rev-parse HEAD)"
 }
 # A line that accepts the loss of one of `starts found` that a change of `loses` makes.
 named="Worse: corpus/recore starts found 10 -> 9 (-1) the truth is wrong there"
@@ -271,16 +287,57 @@ is "main's files" "$(on_main one)$(on_main two)" onetwo
 is "the lines of gh's hints in what it printed" "$(grep -c '^hint\|gh event listen\|It prints' "$work/out")" 0
 tried
 
-case="a train whose run moved a count lands its members one at a time, the second on top of the first"
-change moves && a=$pr
-change three && b=$pr
+case="a train whose run moved what its members moved alone lands, with one run"
+change moves-a "starts 2 1" && scores && a=$pr
+change moves-b "starts -1 1" && scores && b=$pr
+change still && c=$pr
+before=$(runs)
+land "$a" "$b" "$c"
+is "the exit status" "$status" 0
+is "the states" "$(state "$a") $(state "$b") $(state "$c")" "MERGED MERGED MERGED"
+is "the runs of check.sh" "$(($(runs) - before))" 1
+tried
+
+case="a train with a member no run says the counts of lands one at a time, the second on top of the first"
+change moves-c "starts 2 0" && a=$pr
+change three && scores && b=$pr
 before=$(runs)
 land "$a" "$b"
 is "the exit status" "$status" 0
 is "the one that moved a count" "$(state "$a")" MERGED
 is "the other" "$(state "$b")" MERGED
 is "the runs of check.sh" "$(($(runs) - before))" 3
+is "why" "$(grep -c "starts by +2 and not +0, with no run to go by for #$a " "$work/out")" 1
 is "the parents of the second's head, main merged into it" "$(git --git-dir="$work/remote.git" rev-list --parents -1 "change-$b" | wc -w)" 3
+tried
+
+# Where a train's members move a count otherwise than alone, and where they lose more of it than
+# alone behind the same total.
+for meets in "starts 1 0:starts by +3 and not +2" "starts 0 1:starts with 1 lost and not 0"; do
+  case="a train whose members together give ${meets#*:} lands one at a time"
+  change "moves-${meets//[^0-9]/}" "starts 2 0" && scores && a=$pr
+  change meets "${meets%:*}" && scores && b=$pr
+  before=$(runs)
+  land "$a" "$b"
+  is "the exit status" "$status" 0
+  is "the states" "$(state "$a") $(state "$b")" "MERGED MERGED"
+  is "the runs of check.sh" "$(($(runs) - before))" 3
+  is "why" "$(grep -c "${meets#*:}" "$work/out")" 1
+  tried
+done
+
+case="a run against a later main than a change holds does not say what the change moved"
+change moves-d "starts 2 0" && a=$pr
+change later && b=$pr
+land "$b"
+git fetch -q origin
+pr=$a && scores
+change last && b=$pr
+before=$(runs)
+land "$a" "$b"
+is "the exit status" "$status" 0
+is "the runs of check.sh" "$(($(runs) - before))" 3
+is "why" "$(grep -c "with no run to go by for #$a " "$work/out")" 1
 tried
 
 case="a member that fails is turned away and told why, and the other lands"
