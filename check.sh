@@ -5,7 +5,8 @@
 #
 # `./check.sh --against <ref>` is how to say what a change did: it also analyzes every corpus
 # with recore built at <ref>, and `recore-corpus compare` prints each count that moved, with
-# the binaries it moved in. It fails when a total got worse.
+# the binaries it moved in. It fails when a total got worse, and when the base lacks an analysis of
+# a binary its recore can read.
 #
 # Each total that got worse is a loss, printed as a line such as
 # `Worse: corpus-thumb/signatures global types right 812 -> 811 (-1)`. A change accepts a loss by
@@ -113,8 +114,12 @@ analyze() {
   "$build/recore" corpus "$bin" "$out/$variant" "$@" 2>/dev/null
   dirs+=("$out/$variant")
   if [ -n "$against" ]; then
-    once "$base_out/$variant" done "$base/bin/recore" corpus "$bin" "$base_out/$variant" "$@" 2>/dev/null
+    once "$base_out/$variant" done base_analysis "$bin" "$base_out/$variant" "$@"
   fi
+}
+# The log names the binaries the base cannot read, whose analyses the comparison then does not miss.
+base_analysis() {
+  "$base/bin/recore" corpus "$@" 2>"$2.log"
 }
 # signatures <corpus>: decompiles the sample of each binary with this checkout's decompiler and
 # the base's, scores it, and compares the two over the functions both decompiled in time. Shards

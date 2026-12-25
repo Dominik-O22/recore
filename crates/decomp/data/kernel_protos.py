@@ -21,7 +21,7 @@ modules built with that kernel, whose `.BTF` is split BTF on top of the kernel's
 
 A line starts with the versions it holds for: `5.10-6.12` where the oldest kernel that has it is
 5.10, the newest 6.12, and none between them has another, and `5.10` where one kernel has it. A
-function that changed has a line for each prototype, oldest first: 427 do, with 453 lines more
+function that changed has a line for each prototype, oldest first: 428 do, with 454 lines more
 than names. recore takes the line nearest to the version a module was built for, and explains a
 call only where that version is within the line's or every line passes the same arguments. The
 second is an assumption about a version not read here, which 4.19 broke for the two functions of
@@ -37,9 +37,10 @@ that take a line only the 5.10 kernel gives differ: 8 mac80211 and cfg80211 name
 more parameters, six a `link_id`, such as `ieee80211_nullfunc_get`, one a channel context, and
 `cfg80211_port_authorized` two.
 
-Kernels before 5.2 carry no BTF. `--headers kernel_headers.txt` adds, after every kernel, the
-lines of that file, written by hand from the headers of the Pixel 5's 4.19 and the Pixel 2's 4.4
-as this table writes them, each under the header it came from.
+Kernels before 5.2 carry no BTF, and Qualcomm's kernels log through functions that the ones above
+do not have. `--headers kernel_headers.txt` adds, after every kernel, the lines of that file,
+written by hand from the headers of the Pixel 5's 4.19, the Pixel 2's 4.4 and a Qualcomm 5.15 as
+this table writes them, each under the header it came from.
 
 A kernel built with an older pahole, such as Debian's 6.12, gives its assembly functions, such as
 `__arch_copy_from_user`, the prototype `void (void)`, so it is not one of them.

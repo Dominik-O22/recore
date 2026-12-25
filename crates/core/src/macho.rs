@@ -217,8 +217,9 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
     let is_function = |addr: u64| sections.iter().any(|section| section.contains(addr) && section.executable && !section.is_stubs());
     let mut symbol_names: FxHashMap<u64, String> = FxHashMap::default();
     let mut exports = Vec::new();
-    for export in file.exports()? {
-        let export = export?;
+    // An export only adds a name and a start, so where the list cannot be read, it ends. Go's linker
+    // writes a trie of no bytes, for which `object` returns an error.
+    for export in file.exports().into_iter().flatten().map_while(Result::ok) {
         if let object::ExportTarget::Address { address } = export.target() {
             symbol_names.insert(address, plain_name(export.name().name().unwrap_or_default()));
             exports.extend(is_function(address).then_some(address));

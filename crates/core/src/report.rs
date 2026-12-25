@@ -124,6 +124,37 @@ pub struct JumpTable {
     pub jump: u64,
     /// Distinct target addresses, sorted.
     pub targets: Vec<u64>,
+    /// Address of the table's first entry.
+    #[serde(default)]
+    pub table: u64,
+    /// Size of one entry in bytes.
+    #[serde(default)]
+    pub entry_size: u8,
+    /// For each entry of the table, in order, the index in `targets` of where it leads.
+    /// [`JumpTable::UNREACHABLE`] for a case the compiler proved never to happen. Empty for a
+    /// table whose entries are not found by the index alone, as an 8051's are not.
+    #[serde(default)]
+    pub order: Vec<u16>,
+}
+
+impl JumpTable {
+    pub const UNREACHABLE: u16 = u16::MAX;
+
+    /// Where each entry of the table leads, in the order of the table.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = Option<u64>> + '_ {
+        self.order.iter().map(|&target| self.targets.get(usize::from(target)).copied())
+    }
+
+    /// Address just past the table's last entry.
+    pub fn end(&self) -> u64 {
+        self.table + self.order.len() as u64 * u64::from(self.entry_size)
+    }
+
+    /// Which entry of the table the byte at `addr` is of, counted from 0.
+    pub fn entry_at(&self, addr: u64) -> Option<usize> {
+        let offset = addr.checked_sub(self.table).filter(|_| addr < self.end())?;
+        Some((offset / u64::from(self.entry_size)) as usize)
+    }
 }
 
 #[derive(bitcode::Encode, bitcode::Decode, Serialize, Deserialize, Debug, Clone)]
