@@ -2,7 +2,8 @@
 //!
 //! Functions are paired by what stays the same between two builds: a name, then a body that no
 //! other function has, then a place among functions already paired, since a function is called
-//! by the same callers and calls the same callees in the same order. A pair whose bodies differ
+//! by the same callers and calls the same callees in the same order, and last by instructions
+//! that no other function has, whatever the numbers in them. A pair whose bodies differ
 //! in more than the addresses they hold is a change. Code that cannot be hashed, as the 8051's,
 //! is paired all the same, and says it was not compared.
 
@@ -22,6 +23,9 @@ pub enum Evidence {
     Name,
     /// Both have the body, and no other function of either build does.
     Body,
+    /// Both have the shape, which is the instructions without the numbers in them, and no other
+    /// function of either build does.
+    Shape,
     /// The same call, counted from the start, of two functions already paired goes to them.
     Callee,
     /// Each is the one function left unpaired that a set of paired functions calls.
@@ -353,10 +357,16 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
         let by_callers_old: Vec<(Vec<u64>, u64)> = old.entries().filter(|entry| open_old(&pairing, entry)).filter_map(|entry| Some((callers_of_old(entry)?, entry))).collect();
         let by_callers_new: Vec<(Vec<u64>, u64)> = new.entries().filter(|entry| open_new(&pairing, entry)).filter_map(|entry| Some((callers_of_new(entry)?, entry))).collect();
         progress |= pairing.pair_unique(by_callers_old.into_iter(), by_callers_new.into_iter(), Evidence::Callers);
-        // Last, since it is the weakest: the linker keeps functions in order, so what is
+        // Late, since it is weak: the linker keeps functions in order, so what is
         // left between two pairs is the same functions if it is as many.
         if !progress {
             progress = pair_in_order(&old, &new, &mut pairing);
+        }
+        // Last, since two functions left over can swap shapes, where a compiler arranged their
+        // code otherwise, and their order then still tells them apart.
+        if !progress && old.entries().any(|entry| open_old(&pairing, &entry)) && new.entries().any(|entry| open_new(&pairing, &entry)) {
+            let shapes = |side: &Side| -> Vec<(u64, u64)> { side.bodies.iter().map(|(&entry, hashes)| (hashes.1, entry)).collect() };
+            progress = pairing.pair_unique(shapes(&old).into_iter(), shapes(&new).into_iter(), Evidence::Shape);
         }
         if !progress {
             break;
@@ -406,6 +416,25 @@ mod tests {
         assert_eq!(change(Machine::Arm, &one, &two), Change::Numbers);
         // The 8051 is not hashed: mov a, #1; ret, the same in both, is not known to be.
         assert_eq!(change(Machine::I8051, &[0x74, 1, 0x22], &[0x74, 1, 0x22]), Change::Unknown);
+    }
+
+    #[test]
+    fn a_function_left_over_is_paired_by_instructions_no_other_has() {
+        // Functions of two instructions, `mov r0, #n`, `add r0, r0, #n` or `sub r0, r0, #n`, and
+        // `bx lr`. Nothing calls them, and the later build has one more, so their order pairs none.
+        let build = |words: &[u32]| {
+            let code = words.iter().flat_map(|&word| [word, 0xE12F_FF1E].into_iter().flat_map(u32::to_le_bytes)).collect();
+            let Program { image, mut analysis, .. } = program(Machine::Arm, code);
+            let main = analysis.functions[0].clone();
+            analysis.functions = (0..words.len() as u64).map(|index| AnalyzedFunction { addr: index * 8, ranges: vec![(index * 8, index * 8 + 8)], name: None, ..main.clone() }).collect();
+            Program::new(image, analysis)
+        };
+        let (mov, add, sub) = (0xE3A0_0000, 0xE280_0000, 0xE240_0000);
+        let paired = |before: &[u32], after: &[u32]| diff(&build(before), &build(after)).pairs;
+        let pair = Pair { old: 0, new: 8, evidence: Evidence::Shape, change: Change::Numbers };
+        assert_eq!(paired(&[mov | 1], &[add | 1, mov | 2]), [pair]);
+        // Two that move a number are told apart by nothing.
+        assert_eq!(paired(&[mov | 1], &[add | 1, mov | 2, sub | 1, mov | 3]), []);
     }
 
     #[test]

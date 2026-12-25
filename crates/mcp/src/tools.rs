@@ -532,6 +532,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         let how = match pair.evidence {
             Evidence::Name => "same name",
             Evidence::Body => "same code",
+            Evidence::Shape => "same instructions",
             Evidence::Callee => "called from the same place",
             // Being called from the same places does not make it the same function.
             Evidence::Callers => "same callers: this function changed, or another took its place",
