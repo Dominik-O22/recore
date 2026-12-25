@@ -97,7 +97,8 @@ pub enum Compiled {
 /// one bit of a 64-bit number reads no more either. So the type itself stays as large as it may be,
 /// for the structs that hold one.
 pub fn size_parameters(types: &mut Types, image: &Image, analysis: &Analysis) {
-    if types.elsewhere.is_empty() || image.machine != Machine::Aarch64 {
+    types.open = types.elsewhere.iter().copied().filter(|&kind| types.is_unknown(kind) && types.size(kind) > 4).collect();
+    if types.open.is_empty() || image.machine != Machine::Aarch64 {
         return;
     }
     let platform = Platform::of(image);
@@ -114,7 +115,7 @@ pub fn size_parameters(types: &mut Types, image: &Image, analysis: &Analysis) {
     let mut reads: HashMap<TypeId, (bool, bool)> = HashMap::new();
     for described in &types.functions {
         let Type::Function(prototype) = types.get(described.prototype) else { continue };
-        let is_open = |kind: TypeId| types.is_elsewhere(kind) && types.is_unknown(kind) && types.size(kind) > 4;
+        let is_open = |kind: TypeId| types.open.contains(&types.untypedef(kind));
         let Ok(index) = analysis.functions.binary_search_by_key(&described.addr, |function| function.addr) else { continue };
         if !prototype.params.iter().any(|param| is_open(param.1)) {
             continue;
@@ -133,11 +134,12 @@ pub fn size_parameters(types: &mut Types, image: &Image, analysis: &Analysis) {
         }
     }
     reads.retain(|_, reads| *reads == (true, false));
-    let narrow: HashSet<TypeId> = (0..types.types.len() as TypeId).filter(|&kind| reads.contains_key(&types.untypedef(kind))).collect();
-    let four = types.add(Type::Base { base: Base::Unknown, size: 4 });
+    let four: HashMap<TypeId, TypeId> = reads.into_keys().map(|kind| (kind, types.add(Type::Base { base: Base::Unknown, size: 4 }))).collect();
+    types.open.extend(four.values());
+    let narrow: HashMap<TypeId, TypeId> = (0..types.types.len() as TypeId).filter_map(|kind| Some((kind, *four.get(&types.untypedef(kind))?))).collect();
     for kind in &mut types.types {
         if let Type::Function(prototype) = kind {
-            prototype.params.iter_mut().filter(|param| narrow.contains(&param.1)).for_each(|param| param.1 = four);
+            prototype.params.iter_mut().for_each(|param| param.1 = narrow.get(&param.1).copied().unwrap_or(param.1));
         }
     }
 }

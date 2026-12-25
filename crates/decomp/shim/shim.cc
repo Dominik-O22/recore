@@ -711,6 +711,9 @@ struct RdSession {
   map<uint64_t, ParameterPieces> outputs;
   // Functions the debug information says return a value and not of what size.
   set<uint64_t> returns_value;
+  // The parameters debug information gives no more than room for, by function and index, each with
+  // a number for its type: see `narrow_parameters`.
+  map<uint64_t, map<int4, uint64_t>> open_parameters;
   // Functions whose result rd_returns_like settled, until they are next decompiled.
   set<uint64_t> returns_like;
   // The function rd_callers named and the calls to it it gave, for its next decompilation.
@@ -3223,7 +3226,8 @@ static void decode_prototype(Architecture *arch, const Element *element, Prototy
 //   <functype name id>     a named function type, for pointers to it; children as below
 //   <function addr returns> the prototype of the function at `addr` (hex), from <p> children;
 //                          with `returns` "unknown", what it returns is left to find, and is
-//                          something
+//                          something; the type of a <p> with `open` may be smaller than given,
+//                          and is one type for all with the same number there
 //   <global addr name>     a global variable; its one child is its type
 // A child the engine rejects costs only itself: the answer lists those, one line each.
 static string add_types(RdSession *session, const char *xml) {
@@ -3256,6 +3260,13 @@ static string add_types(RdSession *session, const char *xml) {
         Funcdata *fd = session->function(stoull(attribute(element, "addr"), nullptr, 16));
         pieces.name = fd->getName();
         fd->getFuncProto().setPieces(pieces);
+        const List &children = element->getChildren();
+        // A result returned in memory puts a parameter of its own before these.
+        int4 hidden = fd->getFuncProto().numParams() - (int4)pieces.intypes.size();
+        for (size_t i = 1; i < children.size(); ++i) {
+          string open = attribute(children[i], "open");
+          if (!open.empty()) session->open_parameters[session->offset(fd->getAddress())][hidden + (int4)i - 1] = stoull(open);
+        }
         if (attribute(element, "returns") == "unknown") {
           fd->getFuncProto().setOutputLock(false);
           session->returns_value.insert(session->offset(fd->getAddress()));
@@ -3883,6 +3894,42 @@ int rd_name_field(RdSession *session, const char *type_name, uint64_t offset, co
   });
 }
 
+// Gives the parameters of `fd` whose type debug information leaves open one byte or two, where the
+// code reads no more of any of that type. It has to read the highest bit of those: code that tests
+// another may do so of a larger number. Returns whether any changed, which shows once the function
+// is decompiled again.
+static bool narrow_parameters(RdSession *session, Funcdata *fd) {
+  auto open = session->open_parameters.find(session->offset(fd->getAddress()));
+  if (open == session->open_parameters.end()) return false;
+  FuncProto &proto = fd->getFuncProto();
+  // A declaration since may have given the function other parameters.
+  auto is_open = [&](int4 index) { return index < proto.numParams() && proto.getParam(index)->isSizeTypeLocked(); };
+  // The bits read, by type.
+  map<uint64_t, uintb> read;
+  for (const auto &entry : open->second) {
+    if (!is_open(entry.first)) continue;
+    ProtoParameter *param = proto.getParam(entry.first);
+    for (auto it = fd->beginDef(Varnode::input); it != fd->endDef(Varnode::input); ++it) {
+      int4 at = (*it)->getAddr().overlap(0, param->getAddress(), param->getSize());
+      if (at >= 0 && at < (int4)sizeof(uintb)) read[entry.second] |= (*it)->getConsume() << (8 * at);
+    }
+  }
+  bool changed = false;
+  for (const auto &entry : open->second) {
+    int4 bits = mostsigbit_set(read[entry.second]) + 1;
+    if ((bits != 8 && bits != 16) || !is_open(entry.first)) continue;
+    ProtoParameter *param = proto.getParam(entry.first);
+    if (bits / 8 >= param->getSize()) continue;
+    ParameterPieces piece;
+    piece.addr = param->getAddress();
+    piece.type = session->arch->types->getBase(bits / 8, TYPE_UNKNOWN);
+    piece.flags = ParameterPieces::typelock;
+    proto.setParam(entry.first, param->getName(), piece);
+    changed = true;
+  }
+  return changed;
+}
+
 int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err, size_t errlen) {
   Funcdata *fd = nullptr;
   SectionArchitecture *arch = session->arch;
@@ -3936,7 +3983,8 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
     }
 
-    if (follow_formats(session, fd)) {
+    bool narrowed = narrow_parameters(session, fd);
+    if (follow_formats(session, fd) || narrowed) {
       arch->clearAnalysis(fd);
       root->reset(*fd);
       if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
