@@ -318,7 +318,7 @@ fn elf_imports_take_archive_prototypes() {
     let types: Vec<&str> = function.params.iter().map(|param| param.type_name.as_str()).collect();
     // The first register is taken by the constant, and kept as a parameter to hold its place.
     assert_eq!(types, ["undefined8", "long", "int4"], "{}", function.c_text);
-    assert!(function.c_text.contains("lseek(3,param_2,param_3)"), "{}", function.c_text);
+    assert!(function.c_text.contains("lseek(/*__fd*/3,/*__offset*/param_2,/*__whence*/param_3)"), "{}", function.c_text);
     assert_eq!(session.type_layout("long").unwrap().lines().next(), Some("typedef long, 8 bytes, alignment 8"));
 }
 

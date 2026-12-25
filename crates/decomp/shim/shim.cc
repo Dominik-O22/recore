@@ -90,8 +90,6 @@ struct RdDecompiled {
   size_t global_count;
   // What the C names at each load and store, if rd_set_members asked for it: see `dump_members`.
   const char *members;
-  // The prototypes that say which argument of a call is which: see `telling_prototypes`.
-  const char *prototypes;
 };
 
 // What struct recovery hands to recore and gets back: see `recover_structs`, and
@@ -518,6 +516,51 @@ class LazyScope : public ScopeInternal {
   }
 };
 
+// The members of a struct or a union.
+static vector<const TypeField *> members_of(const Datatype *type) {
+  vector<const TypeField *> out;
+  if (type->getMetatype() == TYPE_STRUCT) {
+    const TypeStruct *whole = static_cast<const TypeStruct *>(type);
+    for (auto it = whole->beginField(); it != whole->endField(); ++it) out.push_back(&*it);
+  } else if (type->getMetatype() == TYPE_UNION) {
+    for (int4 i = 0; i < type->numDepend(); ++i) out.push_back(static_cast<const TypeUnion *>(type)->getField(i));
+  }
+  return out;
+}
+
+// Whether a member is a struct or union without a name inside another, which debug information's
+// readers call `anon_` and its offset: see `btf.rs` and `dwarf.rs`.
+static bool is_unnamed(const TypeField &field) {
+  if (field.name.compare(0, 5, "anon_") != 0) return false;
+  ostringstream name;
+  name << "anon_" << hex << field.offset;
+  const type_metatype kind = field.type->getMetatype();
+  return field.name == name.str() && (kind == TYPE_STRUCT || kind == TYPE_UNION) && field.type->getName().compare(0, 5, "anon_") == 0;
+}
+
+// How far a walk goes into the unnamed members of a struct: this deep, and over this many members
+// in all. Malformed debug information can hold an unnamed struct in itself, or twice at each level.
+struct UnnamedWalk {
+  int4 depth = 16;
+  int4 members = 2000;
+};
+
+// Whether each name C finds in a struct or union, those in unnamed members and of bitfields
+// included, is there once. Not known, and so false, past the bounds of the walk.
+static bool names_once(const Datatype *type, set<string> &names, UnnamedWalk &left) {
+  if (left.depth == 0) return false;
+  --left.depth;
+  for (const TypeField *field : members_of(type))
+    if (--left.members < 0 || (is_unnamed(*field) ? !names_once(field->type, names, left) : !names.insert(field->name).second)) return false;
+  if (type->getMetatype() == TYPE_STRUCT) {
+    const TypeStruct *whole = static_cast<const TypeStruct *>(type);
+    for (int4 i = 0; i < whole->numBitFields(); ++i)
+      if (--left.members < 0 || !names.insert(whole->getBitField(i).name).second) return false;
+  }
+  ++left.depth;
+  return true;
+}
+
 class SectionArchitecture : public SleighArchitecture {
   SectionImage *image;  // owned by Architecture::loader once buildLoader has run
 
@@ -564,6 +607,27 @@ class SectionArchitecture : public SleighArchitecture {
   bool returnsNoValue(Funcdata &data, ParamActive &active) override {
     return returns_no_value && returns_no_value(data, active);
   }
+
+  // Whether the C leaves out the member `field` of `holder` on the way to a member inside it: it
+  // is an unnamed struct or union, and no name it holds is also that of another member of `holder`.
+  // Said anew for each function, since a rename can change what is ambiguous.
+  map<const Datatype *, bool> unambiguous;
+  bool isLeftOut(const Datatype *holder, const TypeField &field) override {
+    if (!is_unnamed(field)) return false;
+    auto known = unambiguous.find(holder);
+    if (known == unambiguous.end()) {
+      set<string> names;
+      UnnamedWalk left;
+      known = unambiguous.emplace(holder, names_once(holder, names, left)).first;
+    }
+    return known->second;
+  }
+
+  // The names to print in front of a call's arguments: see `argument_names`.
+  std::function<vector<string>(const FuncCallSpecs &)> argument_names;
+  vector<string> argumentNames(const FuncCallSpecs &call) override {
+    return argument_names ? argument_names(call) : vector<string>();
+  }
 };
 
 void fail(char *err, size_t errlen, const string &message) {
@@ -608,6 +672,8 @@ struct RdSession {
   bool variadic_on_stack = false;  // see rd_variadic_on_stack
   bool want_flow = false;
   bool want_addresses = false;
+  // Whether the C names the arguments of a call: see `argument_names`.
+  bool name_arguments = true;
   bool want_members = false;
   set<uint64_t> kept;  // functions whose prototype this session locked
   // Functions rd_takes_variable_arguments named: those of the program that take a format and
@@ -616,6 +682,8 @@ struct RdSession {
   // Functions rd_saves_argument_registers named: those that save their argument registers
   // where va_arg reads them, whose prototypes are kept as the least a call passes.
   set<uint64_t> variadic;
+  // Functions rd_leave_unexplained named, whose arguments are printed without their names.
+  set<string> unexplained;
   // Calls whose arguments rd_format_call settled before their function was decompiled.
   set<pair<uint64_t, uint64_t>> format_calls;
   // Names given to variables, per function: the variable's place and its name.
@@ -644,7 +712,7 @@ struct RdSession {
   map<const Datatype *, bool> recovered;
 
   // Backing storage for the last RdDecompiled, listing and type layout.
-  string c_text, return_type, flow, locals, members, prototypes, text;
+  string c_text, return_type, flow, locals, members, text;
   vector<string> strings;
   vector<RdParam> params;
   vector<RdGlobal> globals;
@@ -1275,6 +1343,25 @@ static string type_name(const Datatype *type) {
   return s.str();
 }
 
+// A member as C declares it where it points to functions, `int8 (*unlocked_ioctl)(file *, uint4)`,
+// and otherwise its type and its name. A function type that a typedef names keeps that name, and
+// one that takes itself, as Go can declare, is spelled out `depth` deep.
+static string declared(const Datatype *type, const string &name, int4 depth = 3) {
+  string stars, counts;
+  const Datatype *base = type;
+  for (; base->getMetatype() == TYPE_ARRAY; base = static_cast<const TypeArray *>(base)->getBase())
+    counts += '[' + to_string(static_cast<const TypeArray *>(base)->numElements()) + ']';
+  for (; base->getMetatype() == TYPE_PTR; base = static_cast<const TypePointer *>(base)->getPtrTo()) stars += '*';
+  const FuncProto *proto = base->getMetatype() == TYPE_CODE ? static_cast<const TypeCode *>(base)->getPrototype() : nullptr;
+  if (stars.empty() || proto == nullptr || depth == 0 || base->getName().compare(0, 6, "_func_") != 0)
+    return type_name(type) + (name.empty() ? "" : " ") + name;
+  string params;
+  // Past a thousand characters the rest are not spelled out, which bounds the work.
+  for (int4 i = 0; i < proto->numParams(); ++i) params += (i == 0 ? "" : ", ") + declared(proto->getParam(i)->getType(), "", params.size() < 1000 ? depth - 1 : 0);
+  if (proto->isDotdotdot()) params += params.empty() ? "..." : ", ...";
+  return declared(proto->getOutputType(), "", depth - 1) + " (" + stars + name + counts + ")(" + (params.empty() ? "void" : params) + ')';
+}
+
 // Which RD_KIND_* a value of a data type is. A typedef has the metatype of what it names.
 static uint32_t kind_of(const Datatype *type) {
   switch (type->getMetatype()) {
@@ -1325,42 +1412,42 @@ static vector<RdGlobal> globals_of(const RdSession *session, const Funcdata *fd)
   return out;
 }
 
-// The functions `fd` calls with a constant that could be one of several parameters, such as the
-// flags or the size of an allocation: a line each, of the name, a tab, and the prototype with its
-// parameter names. Two parameters can be taken for each other when both are numbers, and a
-// prototype tells them apart only if it was given names, not the engine's own `param_1`.
-static string telling_prototypes(const Funcdata *fd) {
-  string out;
-  set<const Funcdata *> told;
-  const auto named = [](const ProtoParameter *param) { return param->isNameLocked() && param->getName().compare(0, 6, "param_") != 0; };
-  const auto declared = [](const Datatype *type, const string &name) {
-    const string text = type_name(type);
-    return text + (name.empty() || text.back() == '*' ? "" : " ") + name;
-  };
-  for (int4 i = 0; i < fd->numCalls(); ++i) {
-    const FuncCallSpecs *call = fd->getCallSpecs(i);
-    const Funcdata *callee = call->getFuncdata();
-    if (callee == nullptr) continue;
-    const FuncProto &proto = callee->getFuncProto();
-    const PcodeOp *op = call->getOp();
-    int4 numbers = 0;
-    bool constant = false;
-    for (int4 j = 0; j < proto.numParams(); ++j) {
-      const ProtoParameter *param = proto.getParam(j);
-      const uint32_t kind = kind_of(param->getType());
-      if ((kind != RD_KIND_INT && kind != RD_KIND_FLOAT) || !named(param)) continue;
-      ++numbers;
-      constant |= j + 1 < op->numInput() && op->getIn(j + 1)->isConstant();
-    }
-    if (numbers < 2 || !constant || !told.insert(callee).second) continue;
-    out += call->getName() + '\t' + declared(proto.getOutputType(), call->getName()) + '(';
-    for (int4 j = 0; j < proto.numParams(); ++j) {
-      const ProtoParameter *param = proto.getParam(j);
-      out += (j == 0 ? "" : ", ") + declared(param->getType(), named(param) ? param->getName() : "");
-    }
-    out += proto.isDotdotdot() ? ", ...)\n" : ")\n";
+// Whether the C of `vn` is the variable `name`, a cast in front of it or not.
+static bool prints_as(const Varnode *vn, const string &name) {
+  while (vn->isImplied() && vn->isWritten()) {
+    const PcodeOp *op = vn->getDef();
+    const OpCode code = op->code();
+    if (code != CPUI_COPY && code != CPUI_CAST && code != CPUI_INT_ZEXT && code != CPUI_INT_SEXT && !(code == CPUI_SUBPIECE && op->getIn(1)->getOffset() == 0)) return false;
+    vn = op->getIn(0);
   }
-  return out;
+  if (vn->isConstant()) return false;
+  const Symbol *symbol = vn->getHigh()->getSymbol();
+  return symbol != nullptr && symbol->getDisplayName() == name;
+}
+
+// A name for each number `call` passes to a function that takes several, such as the flags and the
+// size of an allocation, if one of them is a constant: a reader takes such parameters for each
+// other. None unless the prototype was given names, not the engine's own `param_1`, and none for
+// a variable that has the parameter's name itself.
+static vector<string> argument_names(const RdSession *session, const FuncCallSpecs &call) {
+  const Funcdata *callee = call.getFuncdata();
+  if (!session->name_arguments || callee == nullptr || session->unexplained.count(call.getName()) != 0) return {};
+  const FuncProto &proto = callee->getFuncProto();
+  const PcodeOp *op = call.getOp();
+  vector<string> names(proto.numParams());
+  int4 numbers = 0;
+  bool constant = false;
+  for (int4 i = 0; i < proto.numParams(); ++i) {
+    const ProtoParameter *param = proto.getParam(i);
+    const uint32_t kind = kind_of(param->getType());
+    if ((kind != RD_KIND_INT && kind != RD_KIND_FLOAT) || !param->isNameLocked() || param->getName().compare(0, 6, "param_") == 0) continue;
+    ++numbers;
+    if (i + 1 >= op->numInput()) continue;
+    constant |= op->getIn(i + 1)->isConstant();
+    if (!prints_as(op->getIn(i + 1), param->getName())) names[i] = param->getName();
+  }
+  if (numbers < 2 || !constant) names.clear();
+  return names;
 }
 
 // The decompiler's name for an operation. The four that only exist after analysis share their
@@ -1633,6 +1720,7 @@ RdSession *rd_session_new(const char *spec_dir, const char *language, const RdSe
       recover_structs(session, fd);
     };
     session->arch->returns_no_value = [session](Funcdata &fd, ParamActive &active) { return returns_what_callers_read(session, fd, active); };
+    session->arch->argument_names = [session](const FuncCallSpecs &call) { return argument_names(session, call); };
     // Use the contents of read-only memory as constants, as Ghidra does by default. This is
     // what turns a call through a pointer table into a call to a known function.
     session->arch->readonlypropagate = true;
@@ -1813,6 +1901,9 @@ int rd_open_return(RdSession *session, const char *name, char *err, size_t errle
     fd->getFuncProto().setOutputLock(false);
   });
 }
+
+// Prints calls to the function `name` without the names of its arguments.
+void rd_leave_unexplained(RdSession *session, const char *name) { session->unexplained.insert(name); }
 
 // Declares that the code at `addr` only forwards to the import behind `slot`: a PLT stub or an
 // import thunk. It gets the import's name and, if one was declared, its prototype, so calls
@@ -2636,6 +2727,8 @@ void rd_set_members(RdSession *session, int on) { session->want_members = on != 
 // came from, where it came from one.
 void rd_set_addresses(RdSession *session, int on) { session->want_addresses = on != 0; }
 
+void rd_name_arguments(RdSession *session, int on) { session->name_arguments = on != 0; }
+
 // Names the variable of `function` at `place`, as RdDecompiled::locals gives places. The name
 // shows in every later decompilation of the function in which the variable is still there.
 void rd_name_local(RdSession *session, uint64_t function, const char *place, const char *name) {
@@ -2870,20 +2963,28 @@ int rd_type_layout(RdSession *session, const char *name, const char **out, char 
     auto header = [&](const char *kind) {
       s << kind << " " << type_name(type) << ", " << dec << type->getSize() << " bytes, alignment " << type->getAlignment() << "\n";
     };
-    auto field = [&](const TypeField &f) {
-      s << "  +0x" << hex << f.offset << " " << type_name(f.type) << " " << f.name << dec << " (" << f.type->getSize() << " bytes)\n";
+    // The members of an unnamed struct or union follow it, one step further in, each at its offset
+    // in the whole: the C names them as members of the whole.
+    UnnamedWalk left;
+    bool stopped = false;
+    std::function<void(const TypeField &, int4, int4)> field = [&](const TypeField &f, int4 base, int4 depth) {
+      s << string(2 * depth, ' ') << "+0x" << hex << base + f.offset << " " << declared(f.type, f.name) << dec << " (" << f.type->getSize() << " bytes)\n";
+      if (!is_unnamed(f)) return;
+      for (const TypeField *inner : members_of(f.type)) {
+        stopped |= depth > left.depth || --left.members < 0;
+        if (depth > left.depth || left.members < 0) return;
+        field(*inner, base + f.offset, depth + 1);
+      }
     };
     if (type->getTypedef() != nullptr) {
       header("typedef");
       s << "  of " << type_name(type->getTypedef()) << "\n";
     } else if (type->getMetatype() == TYPE_STRUCT) {
       header("struct");
-      const TypeStruct *st = static_cast<const TypeStruct *>(type);
-      for (auto it = st->beginField(); it != st->endField(); ++it) field(*it);
+      for (const TypeField *member : members_of(type)) field(*member, 0, 1);
     } else if (type->getMetatype() == TYPE_UNION) {
       header("union");
-      const TypeUnion *un = static_cast<const TypeUnion *>(type);
-      for (int4 i = 0; i < un->numDepend(); ++i) field(*un->getField(i));
+      for (const TypeField *member : members_of(type)) field(*member, 0, 1);
     } else if (type->isEnumType()) {
       header("enum");
       const TypeEnum *en = static_cast<const TypeEnum *>(type);
@@ -2898,6 +2999,7 @@ int rd_type_layout(RdSession *session, const char *name, const char **out, char 
     } else {
       header("type");
     }
+    if (stopped) s << "  ... the members of unnamed structs and unions go on\n";
     session->text = s.str();
     *out = session->text.c_str();
   });
@@ -3413,7 +3515,7 @@ int rd_name_field(RdSession *session, const char *type_name, uint64_t offset, co
 
 int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err, size_t errlen) {
   Funcdata *fd = nullptr;
-  Architecture *arch = session->arch;
+  SectionArchitecture *arch = session->arch;
   // A prototype that was declared, not recovered, is the whole truth and stays as it is.
   bool declared = false;
   bool spills = false;
@@ -3515,6 +3617,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       fd->warningHeader("Decompiled again without recovered structs the code reaches past the end of: " + names);
     }
     session->locals = name_locals(session, addr, fd);
+    arch->unambiguous.clear();
     ostringstream text;
     if (session->print_c) {
       // The pretty printer numbers its tokens from one unsynchronized static counter
@@ -3537,7 +3640,6 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     ostringstream members;
     if (session->want_members) dump_members(session, fd, members);
     session->members = members.str();
-    session->prototypes = session->print_c ? telling_prototypes(fd) : "";
 
     const FuncProto &proto = fd->getFuncProto();
     session->return_type = type_name(proto.getOutputType());
@@ -3601,7 +3703,6 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     }
     out->flow = session->flow.c_str();
     out->members = session->members.c_str();
-    out->prototypes = session->prototypes.c_str();
     out->locals = session->locals.c_str();
     spills = spills_a_register_param(fd);
     out->flags = (fd->hasBadData() ? RD_BAD_DATA : 0) |
