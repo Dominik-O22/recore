@@ -1,6 +1,7 @@
-# Prototypes of functions that kernels before 5.2, which carry no BTF, export to their modules,
-# written from those kernels' headers as kernel.protos has them, with the version first.
-# kernel_protos.py adds them to what the kernels' BTF says.
+# Prototypes of functions that kernels export to their modules and no BTF read here lists, since a
+# kernel before 5.2 carries none and Qualcomm's has functions of its own. They are written from
+# those kernels' headers as kernel.protos has them, with the version first. kernel_protos.py adds
+# them to what the kernels' BTF says.
 
 # The Pixel 5's 4.19, android-msm-redbull-4.19-android11-qpr3.
 # arch/arm64/include/asm/atomic_ll_sc.h, ATOMIC_OP
@@ -9,6 +10,10 @@
 # include/linux/reset.h
 4.19 void *__devm_reset_control_get(void *dev, char *id, int4 index, bool shared, bool optional)
 4.19 void *of_reset_control_array_get(void *np, bool shared, bool optional)
+# include/linux/ipc_logging.h
+4.19 void *ipc_log_context_create(int4 max_num_pages, char *modname, uint2 user_version)
+4.19 int4 ipc_log_context_destroy(void *ctxt)
+4.19 int4 ipc_log_string(void *ilctxt, char *fmt, ...)
 
 # The Pixel 2's 4.4, android-msm-wahoo-4.4-android11.
 # arch/arm64/include/asm/uaccess.h
@@ -23,3 +28,9 @@
 4.4 void getnstimeofday64(void *tv)
 # include/linux/of.h
 4.4 int4 of_property_read_u32_array(void *np, char *propname, uint4 *out_values, size_t sz)
+
+# Qualcomm's 5.15, android-msm-seluna-5.15-android14-wear.
+# include/linux/ipc_logging.h
+5.15 void *ipc_log_context_create(int4 max_num_pages, char *modname, uint4 feature_version)
+5.15 int4 ipc_log_context_destroy(void *ctxt)
+5.15 int4 ipc_log_string(void *ilctxt, char *fmt, ...)
