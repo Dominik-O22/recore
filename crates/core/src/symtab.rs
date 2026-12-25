@@ -3,8 +3,10 @@
 //!
 //! The names only label addresses. A function that the table gives a size starts where the code
 //! bears that out, and takes no size from it, so a file that lies has wrong names and, wherever
-//! the code shows better, the same functions. A name that `.dynsym` gives an address stays, so an
-//! exported function is called the same whether the file is stripped or not.
+//! the code shows better, the same functions. In a Go program the sizes hold: its linker gives one
+//! to every function, and its functions have no frames that would say where they end. A name that
+//! `.dynsym` gives an address stays, so an exported function is called the same whether the file is
+//! stripped or not.
 
 use std::ops::Range;
 
@@ -64,6 +66,9 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         best.entry(addr).and_modify(|held| *held = (*held).min((rank, name))).or_insert((rank, name));
     }
     image.symbol_names.extend(best.into_iter().map(|(addr, (_, name))| (addr, String::from_utf8_lossy(name).into_owned())));
+    if image.is_go() {
+        image.symbol_extents.extend(&image.claimed_functions);
+    }
 }
 
 /// The bytes that each variable takes: by `.dynsym`, or by the symbol of `.symtab` that [`name`] took
@@ -202,5 +207,21 @@ mod tests {
         image.symbol_names.insert(TEXT, "exported".into());
         name(&object::File::parse(&*data).unwrap(), &mut image);
         assert_eq!(image.symbol_names[&TEXT], "exported");
+    }
+
+    /// Code that no path reaches after a return opens a function, but in a Go program not inside one
+    /// whose symbol has a size.
+    #[test]
+    fn a_go_function_ends_where_its_symbol_says() {
+        let data = linked(Architecture::X86_64, vec![symbol("main.main", TEXT, 32, SymbolKind::Text)]);
+        let starts = |section: &str| {
+            let mut image = Image::parse("linked".into(), data.clone()).unwrap();
+            image.sections[0].data = [[0xc3; 1].as_slice(), &[0xcc; 15], &[0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3], &[0xcc; 8]].concat();
+            image.sections[1].name = section.into();
+            name(&object::File::parse(&*data).unwrap(), &mut image);
+            crate::analyze(&image).functions.iter().map(|function| function.addr).collect::<Vec<_>>()
+        };
+        assert_eq!(starts(".data"), [TEXT, TEXT + 16]);
+        assert_eq!(starts(".gopclntab"), [TEXT]);
     }
 }

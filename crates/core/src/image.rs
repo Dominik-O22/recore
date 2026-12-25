@@ -179,8 +179,8 @@ pub struct Image {
     pub frames_merge: bool,
     /// `[start, end)` of every function of an ELF `.dynsym` with a size, in the order of that
     /// table: in a linked image its exports, in a kernel module, which recore links into a
-    /// `.dynsym` of its own, the functions of `.symtab`. Ranges overlap where hand-written code
-    /// names an entry inside a routine.
+    /// `.dynsym` of its own, the functions of `.symtab`, and in a Go program those too. Ranges
+    /// overlap where hand-written code names an entry inside a routine.
     pub symbol_extents: Vec<(u64, u64)>,
     /// Pointers stored in data by relative relocations, as `(slot address, target)`. Targets in
     /// code are function pointers or, in computed-goto tables, labels. Not those of a Linux
@@ -473,6 +473,12 @@ impl Image {
     pub fn is_patched(&self, addr: u64) -> bool {
         let index = self.patched_code.partition_point(|&(start, _)| start <= addr);
         index > 0 && addr < self.patched_code[index - 1].1
+    }
+
+    /// Whether Go's compiler built the program: its linker writes a table of the functions, which
+    /// stripping leaves.
+    pub fn is_go(&self) -> bool {
+        self.sections.iter().any(|section| section.name.ends_with("gopclntab"))
     }
 
     pub fn is_code(&self, addr: u64) -> bool {
