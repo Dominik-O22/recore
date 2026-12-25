@@ -18,6 +18,7 @@ pub mod flow;
 pub mod il2cpp;
 pub mod isolate;
 pub mod kcfi;
+mod macros;
 mod mangled;
 pub mod members;
 pub mod pdb;
@@ -972,6 +973,19 @@ impl Session {
     pub fn add_global(&mut self, addr: u64, name: &str, type_name: Option<&str>) -> Result<()> {
         let (name, type_name) = (CString::new(name)?, CString::new(type_name.unwrap_or_default())?);
         check(|err, len| unsafe { ffi::rd_add_global(self.raw.as_ptr(), addr, name.as_ptr(), type_name.as_ptr(), err, len) != 0 })
+    }
+
+    /// Says that the function at `addr` is one that a kernel's `TRACE_EVENT` writes, whose record
+    /// is the struct `name`: see [`macros`].
+    pub fn set_record(&mut self, addr: u64, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        check(|err, len| unsafe { ffi::rd_set_record(self.raw.as_ptr(), addr, name.as_ptr(), err, len) != 0 })
+    }
+
+    /// Says that the program is an arm64 kernel, whose `sp_el0` points to the struct `name`.
+    pub fn set_current(&mut self, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        check(|err, len| unsafe { ffi::rd_set_current(self.raw.as_ptr(), name.as_ptr(), err, len) != 0 })
     }
 
     /// Adds data types, function prototypes and typed globals written in the engine's own XML,
