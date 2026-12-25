@@ -668,6 +668,134 @@ static bool names_once(const Datatype *type, set<string> &names, UnnamedWalk &le
   return true;
 }
 
+// The address of bytes that `vn` always holds, or none. `reader` may put it in memory whose type
+// nothing tells: then it is one in `strings`, where Go keeps only text.
+static Address constant_bytes(const Architecture *arch, const Varnode *vn, const PcodeOp *reader, const pair<uintb, uintb> &strings) {
+  while (vn->isWritten() && (vn->getDef()->code() == CPUI_COPY || vn->getDef()->code() == CPUI_CAST)) vn = vn->getDef()->getIn(0);
+  if (vn->getType()->getMetatype() == TYPE_UNKNOWN) {
+    const bool text = vn->isConstant() && vn->getOffset() >= strings.first && vn->getOffset() < strings.second;
+    if (!text || reader == nullptr || reader->code() != CPUI_STORE) return Address();
+  } else {
+    if (vn->getType()->getMetatype() != TYPE_PTR) return Address();
+    const Datatype *bytes = ((const TypePointer *)vn->getType())->getPtrTo();
+    if (bytes->getMetatype() == TYPE_ARRAY) bytes = ((const TypeArray *)bytes)->getBase();
+    if (bytes->getSize() != 1) return Address();
+  }
+  // The address of a symbol is a place past the start of its space.
+  if (vn->isWritten() && vn->getDef()->code() == CPUI_PTRSUB && vn->getDef()->getIn(0)->isConstant()) vn = vn->getDef()->getIn(1);
+  return vn->isConstant() ? Address(arch->getDefaultDataSpace(), vn->getOffset()) : Address();
+}
+
+// Whether two values are computed the same way, as the same element of an array is found again for each
+// of its members. The engine's `functionalEquality` looks at one operation only.
+static bool same_value(const Varnode *one, const Varnode *other, int depth) {
+  if (one == other) return true;
+  if (one->isConstant() && other->isConstant()) return one->getOffset() == other->getOffset();
+  if (depth == 0 || !one->isWritten() || !other->isWritten()) return false;
+  const PcodeOp *made = one->getDef(), *again = other->getDef();
+  if (made->code() != again->code() || made->isMarker() || made->isCall() || made->code() == CPUI_LOAD || made->numInput() != again->numInput()) return false;
+  for (int4 i = 0; i < made->numInput(); ++i)
+    if (!same_value(made->getIn(i), again->getIn(i), depth - 1)) return false;
+  return true;
+}
+
+// The constant that goes to the word after the one `op` puts `vn` in: in memory, in a struct or among
+// the arguments of a call. Or 0.
+static uintb set_beside(const PcodeOp *op, const Varnode *vn) {
+  if (op->isCall()) {
+    // `memequal` takes two pointers before the length.
+    for (int4 next = op->getSlot(vn) + 1; next < op->numInput(); ++next)
+      if (op->getIn(next)->isConstant()) return op->getIn(next)->getOffset();
+    return 0;
+  }
+  const int4 value = op->code() == CPUI_STORE ? 2 : 0;
+  if ((op->code() != CPUI_STORE && op->code() != CPUI_COPY) || op->getIn(value) != vn) return 0;
+  // A pointer without the constants added to it, and their sum.
+  auto place = [](const Varnode *at) {
+    uintb offset = 0;
+    while (const PcodeOp *def = at->getDef()) {
+      if ((def->code() == CPUI_INT_ADD || def->code() == CPUI_PTRSUB) && def->getIn(1)->isConstant()) offset += def->getIn(1)->getOffset();
+      else if (def->code() == CPUI_PTRADD && def->getIn(1)->isConstant()) offset += def->getIn(1)->getOffset() * def->getIn(2)->getOffset();
+      else if (def->code() != CPUI_COPY && def->code() != CPUI_CAST) break;
+      at = def->getIn(0);
+    }
+    return make_pair(at, offset);
+  };
+  const uintb word = vn->getSize();
+  auto after = [&](const PcodeOp *other) {
+    if (other->code() != op->code() || !other->getIn(value)->isConstant()) return false;
+    if (value == 2) {
+      auto here = place(op->getIn(1)), there = place(other->getIn(1));
+      return there.second == here.second + word && same_value(here.first, there.first, 4);
+    }
+    // Registers lie side by side too, whatever they hold.
+    const Varnode *out = op->getOut();
+    return (out->isAddrTied() || out->isProtoPartial()) && other->getOut()->getAddr() == out->getAddr() + word;
+  };
+  // The last one before `op`, or else the first one after it. A write barrier may lie between. The
+  // two are near each other, and a function that fills a table has blocks of thousands of operations.
+  const int near = 200;
+  const auto last_before = [&](const BlockBasic *block, list<PcodeOp *>::const_iterator at) -> uintb {
+    for (int left = near; left > 0 && at != block->beginOp(); --left)
+      if (after(*--at)) return (*at)->getIn(value)->getOffset();
+    return 0;
+  };
+  const BlockBasic *block = op->getParent();
+  if (uintb length = last_before(block, op->getBasicIter())) return length;
+  list<PcodeOp *>::const_iterator at = op->getBasicIter();
+  for (int left = near; left > 0 && at != block->endOp(); --left, ++at)
+    if (after(*at)) return (*at)->getIn(value)->getOffset();
+  const FlowBlock *before = block->getImmedDom();
+  if (before == nullptr || before->getType() != FlowBlock::t_basic) return 0;
+  return last_before((const BlockBasic *)before, ((const BlockBasic *)before)->endOp());
+}
+
+static bool has_go_convention(const Funcdata *fd) {
+  return fd->getFuncProto().hasModel() && fd->getFuncProto().getModelName() == "golang";
+}
+
+// Finds the bytes of a string constant that has no end but its length: `vn` is a struct of both, or
+// the pointer, with the length beside it where `reader` puts it.
+static bool counted_string(const Architecture *arch, const Varnode *vn, const PcodeOp *reader, const pair<uintb, uintb> &strings, Address &at, int4 &size) {
+  const PcodeOp *def = vn->getDef();
+  // Code of C in the program has strings that end in zero.
+  const PcodeOp *user = reader != nullptr ? reader : def;
+  if (user == nullptr) return false;
+  if (!has_go_convention(user->getParent()->getFuncdata())) return false;
+  const bool joined = def != nullptr && (def->code() == CPUI_PIECE || def->code() == CPUI_INT_ZEXT);
+  uintb length = 0;
+  if (joined) {
+    const Datatype *type = vn->getType();
+    if (type->getMetatype() != TYPE_STRUCT || type->numDepend() != 2 || !def->getIn(0)->isConstant()) return false;
+    const Datatype *pointer = type->getDepend(0);
+    if (pointer->getMetatype() != TYPE_PTR || ((const TypePointer *)pointer)->getPtrTo()->getSize() != 1 || type->getSize() != 2 * pointer->getSize()) return false;
+    length = def->getIn(0)->getOffset();
+    // Both halves of the empty string are zero.
+    vn = def->getIn(def->numInput() - 1);
+    if (length == 0 && vn->isConstant() && vn->getOffset() == 0) {
+      size = 0;
+      return true;
+    }
+  } else if (reader == nullptr || (!vn->isConstant() && !vn->isImplied()) || vn->getSize() != (int4)arch->getDefaultDataSpace()->getAddrSize()) {
+    return false;
+  }
+  at = constant_bytes(arch, vn, reader, strings);
+  if (at.isInvalid() || !arch->symboltab->getGlobalScope()->isReadOnly(at, 1, Address())) return false;
+  if (!joined) length = set_beside(reader, vn);
+  // As long as the engine prints a string that ends in zero.
+  if (length == 0 || length > 2048) return false;
+  size = length;
+  vector<uint1> bytes(size);
+  try {
+    arch->loader->loadFill(bytes.data(), size, at);
+  } catch (const DataUnavailError &) {
+    return false;
+  }
+  for (int4 i = 0, skip = 1; i < size; i += skip)
+    if (StringManager::getCodepoint(bytes.data() + i, size - i, 1, false, skip) < 0) return false;
+  return true;
+}
+
 class SectionArchitecture : public SleighArchitecture {
   SectionImage *image;  // owned by Architecture::loader once buildLoader has run
 
@@ -704,8 +832,20 @@ class SectionArchitecture : public SleighArchitecture {
   SectionArchitecture(SectionImage *img, ostream *errs)
       : SleighArchitecture("recore", img->language, errs), image(img) {}
 
+  // Adds the prototypes of a <specextensions> document, which the engine itself reads only along with
+  // the compiler spec.
+  void add_prototypes(const Element *extensions) {
+    XmlDecode decoder(this, extensions);
+    uint4 id = decoder.openElement(ELEM_SPECEXTENSIONS);
+    while (decoder.peekElement() != 0) decodeProto(decoder);
+    decoder.closeElement(id);
+  }
+
   // ~SleighArchitecture forgets the translator instead of freeing it, so the session does.
   const Translate *translator() const { return translate; }
+
+  // The addresses of the text of Go's strings, from the first to the one after the last.
+  pair<uintb, uintb> go_strings;
 
   // What the session does when the engine starts typing a function: see `recover_structs`.
   std::function<void(Funcdata &)> start_types;
@@ -768,6 +908,7 @@ class SectionArchitecture : public SleighArchitecture {
 
   // The names to print in front of a call's arguments: see `argument_names`.
   std::function<vector<string>(const FuncCallSpecs &)> argument_names;
+  bool countedString(const Varnode *vn, const PcodeOp *reader, Address &at, int4 &size) override { return counted_string(this, vn, reader, go_strings, at, size); }
   vector<string> argumentNames(const FuncCallSpecs &call) override {
     return argument_names ? argument_names(call) : vector<string>();
   }
@@ -3204,6 +3345,20 @@ void rd_pushes_scratch_register(RdSession *session, int on) { session->pushes_sc
 // `int` at one call, a stale register is split from its other uses.
 void rd_variadic_on_stack(RdSession *session, int on) { session->variadic_on_stack = on != 0; }
 
+// Says that Go's compiler built the program. Its strings are a pointer and a length, with no zero at
+// their end: see `counted_string`. `conventions` is the file of its calling conventions, which only
+// such a session pays to read, or null for a processor that has none.
+int rd_set_go(RdSession *session, const char *conventions, char *err, size_t errlen) {
+  lock_guard<mutex> guard(xml_lock);
+  return guarded(err, errlen, [&] {
+    session->arch->counts_strings = true;
+    if (conventions == nullptr) return;
+    session->arch->add_prototypes(session->store.openDocument(conventions)->getRoot());
+    // Every function of the program has it.
+    session->arch->getModel("golang")->setPrintInDecl(false);
+  });
+}
+
 // Puts a note on an instruction of `function`. The C of the function prints it as a comment
 // where that instruction's code is, if the instruction has any left after simplification.
 int rd_add_comment(RdSession *session, uint64_t function, uint64_t addr, const char *text, char *err,
@@ -3427,6 +3582,7 @@ static Datatype *decode_type(Architecture *arch, const Element *element) {
 static void decode_prototype(Architecture *arch, const Element *element, PrototypePieces &pieces) {
   string model = attribute(element, "model");
   pieces.model = model.empty() ? arch->defaultfp : arch->getModel(model);
+  if (pieces.model == nullptr) throw LowlevelError("no calling convention " + model);
   const List &children = element->getChildren();
   if (children.empty()) throw LowlevelError("prototype without a return type");
   for (size_t i = 0; i < children.size(); ++i) {
@@ -3449,9 +3605,10 @@ static void decode_prototype(Architecture *arch, const Element *element, Prototy
 //                          with `returns` "unknown", what it returns is left to find, and is
 //                          something
 //   <global addr name>     a global variable; its one child is its type
+//   <gostrings addr end>   where the text of Go's strings is
 // A child the engine rejects costs only itself: the answer lists those, one line each.
 static string add_types(RdSession *session, const char *xml) {
-  Architecture *arch = session->arch;
+  SectionArchitecture *arch = session->arch;
   Scope *global = arch->symboltab->getGlobalScope();
   unique_ptr<Document> document;
   {
@@ -3469,12 +3626,22 @@ static string add_types(RdSession *session, const char *xml) {
         PrototypePieces pieces;
         decode_prototype(arch, element, pieces);
         arch->types->getTypedef(arch->types->getTypeCode(pieces), name, stoull(attribute(element, "id")), 0);
+      } else if (tag == "function" && element->getChildren().empty()) {
+        ProtoModel *model = arch->getModel(attribute(element, "model"));
+        if (model == nullptr) throw LowlevelError("no calling convention " + attribute(element, "model"));
+        Funcdata *fd = session->function(stoull(attribute(element, "addr"), nullptr, 16));
+        FuncProto &prototype = fd->getFuncProto();
+        prototype.setModel(model);
+        prototype.setModelLock(true);
+        // How much of the stack is the function's depends on the convention.
+        arch->clearAnalysis(fd);
       } else if (tag == "function") {
         PrototypePieces pieces;
         decode_prototype(arch, element, pieces);
-        // A parameter the convention has no place for would be stored at no address at all.
+        // A parameter the convention has no place for would be stored at no address at all. A result
+        // of Go's that finds none is on the stack, where no prototype can say it is.
         vector<ParameterPieces> storage;
-        pieces.model->assignParameterStorage(pieces, storage, true);
+        pieces.model->assignParameterStorage(pieces, storage, pieces.model != arch->getModel("golang"));
         for (size_t i = 1; i < storage.size(); ++i)
           if (storage[i].addr.isInvalid()) throw LowlevelError("the calling convention has no place for a parameter");
         Funcdata *fd = session->function(stoull(attribute(element, "addr"), nullptr, 16));
@@ -3484,6 +3651,8 @@ static string add_types(RdSession *session, const char *xml) {
           fd->getFuncProto().setOutputLock(false);
           session->returns_value.insert(session->offset(fd->getAddress()));
         }
+      } else if (tag == "gostrings") {
+        arch->go_strings = {stoull(attribute(element, "addr"), nullptr, 16), stoull(attribute(element, "end"), nullptr, 16)};
       } else if (tag == "global") {
         Address where = session->address(stoull(attribute(element, "addr"), nullptr, 16));
         Datatype *type = decode_type(arch, element->getChildren().at(0));
@@ -4123,7 +4292,8 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       // Recover the prototype afresh instead of replaying the one kept from an earlier run, its
       // convention too: keeping the parameters locked it, and a function decompiled for a
       // caller's sake before its own callees were known may have taken the wrong one.
-      fd->getFuncProto().setModelLock(false);
+      // Go's was declared, and is never a guess.
+      fd->getFuncProto().setModelLock(has_go_convention(fd));
       fd->getFuncProto().setInputLock(false);
       fd->getFuncProto().setDotdotdot(false);
       arch->clearAnalysis(fd);

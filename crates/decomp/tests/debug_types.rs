@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use recore::report::CallTarget;
 use recore_decomp::Session;
 use recore_decomp::types::{self, Base, Importer, Type};
 
@@ -18,10 +19,13 @@ fn decompiled(name: &str, function: &str, layout: &str) -> (String, String) {
     let analysis = recore::analyze(&image);
     let debug = types::load(&path, &image).expect("the fixture has debug information");
     let mut session = Session::from_image(&image, &analysis).unwrap();
+    session.add_strings(&image, &analysis).unwrap();
     let mut importer = Importer::new(&debug, Default::default());
     importer.globals(&mut session);
-    let addr = debug.functions.iter().find(|found| found.name == function).expect("the function is described").addr;
-    importer.functions(&mut session, [addr]);
+    let described = debug.functions.iter().find(|found| found.name == function).map(|found| found.addr);
+    let addr = described.or_else(|| image.symbol_names.iter().find(|named| named.1 == function).map(|named| *named.0)).expect("the function is in the file");
+    let called = analysis.calls.iter().filter_map(|call| if let CallTarget::Function(to) = call.target { Some(to) } else { None });
+    importer.functions(&mut session, std::iter::once(addr).chain(called));
     (session.decompile(addr).unwrap().c_text, session.type_layout(layout).unwrap())
 }
 
@@ -239,13 +243,77 @@ fn altered(name: &str, offset: usize, bytes: &[u8]) -> types::Types {
     recore_decomp::dwarf::types(&path, recore::image::Machine::X86_64).unwrap()
 }
 
-/// Go has a calling convention of its own, which its debug information does not say.
+/// Before Go passed anything in registers its functions took all from the stack, which no prototype
+/// says. Its compiler did not name the register convention then.
 #[test]
-fn a_go_program_gives_types_and_variables_and_no_prototypes() {
+fn an_old_go_program_gives_types_and_variables_and_no_prototypes() {
     const LANGUAGE: usize = 0x11;
     let debug = altered("again-go", LANGUAGE, &[gimli::DW_LANG_Go.0 as u8]);
     assert!(debug.functions.is_empty());
     assert!(matches!(debug.get(debug.globals[0].kind), Type::Composite { name, .. } if name == "state"));
+}
+
+/// A string takes two registers of Go's convention and a slice three, several results are one
+/// struct, and a function value is called through the closure it points to.
+#[test]
+fn a_go_function_takes_and_returns_what_its_source_says() {
+    let c_of = |function: &str| decompiled("regabi.elf", function, "int8").0;
+    let pick = c_of("main.pick");
+    assert!(pick.starts_with("\n(string, bool) ") && pick.contains("([]string xs,int8 i)"), "{pick}");
+    assert!(pick.contains(".r0.len = xs.array[i].len;"), "{pick}");
+    let first = c_of("main.first");
+    assert!(first.starts_with("\nstring ") && first.contains("([]string xs)"), "{first}");
+    // A string constant ends where its length says, and the next one follows it.
+    assert!(first.contains("return \"none\";"), "{first}");
+    let name = c_of("main.name");
+    assert!(name.contains("p->str = \"some\";"), "{name}");
+    let apply = c_of("main.apply");
+    assert!(apply.starts_with("\nint8 ") && apply.contains("(**f)(x)"), "{apply}");
+    // An array of two is returned on the stack, which no prototype can say. The number is still in
+    // the register Go puts it in.
+    let table = c_of("main.table");
+    assert!(!table.contains("[2]") && table.contains("param_1") && !table.contains("in_RAX"), "{table}");
+    // Nothing says what new memory holds, but a string is stored there with its length.
+    let boxed = c_of("main.boxed");
+    assert!(boxed.contains(" = \"some\";"), "{boxed}");
+    // The bytes of the number beside a 3 would read `XWV`.
+    assert!(!boxed.contains("XWV"), "{boxed}");
+    // Each copy of a generic function has a type called `.param0`, and each its own.
+    let (int, string) = (c_of("main.both[int]"), c_of("main.both[string]"));
+    assert!(int.starts_with("\n(int, int) ") && int.contains("(int8 x)"), "{int}");
+    assert!(string.starts_with("\n(string, int) ") && string.contains("(string x)"), "{string}");
+    // The routine that makes room for a pointer the collector is told of keeps `p` and `v`.
+    let keep = c_of("main.keep");
+    assert!(keep.contains("= v;") && keep.contains("[1] = *p;") && keep.contains("  *p = v;"), "{keep}");
+    // Of a function in assembly, the debug information says only where it is.
+    let same = c_of("main.same");
+    assert!(same.contains("(a,b,n)"), "{same}");
+    // A struct may end in padding, and a function called through a value may take and return one.
+    let pads = c_of("main.pads");
+    assert!(pads.contains("p->n = v.n;") && pads.contains("p->b = v.b;"), "{pads}");
+    let calls = c_of("main.calls");
+    assert!(calls.contains(".b = v.b;") && calls.contains("(**f)(") && calls.contains(".r0;"), "{calls}");
+    let imaginary = c_of("main.imaginary");
+    assert!(imaginary.contains("return c.imag;"), "{imaginary}");
+    // Past the registers, two bytes lie side by side on the stack.
+    let packed = c_of("main.packed");
+    assert!(packed.contains("return x + y;") || packed.contains("return y + x;"), "{packed}");
+}
+
+/// What only looks like a string is none, and what is not called as Go's functions are has no
+/// prototype that says it is.
+#[test]
+fn a_go_program_shows_no_string_or_prototype_it_does_not_have() {
+    let c_of = |function: &str| decompiled("regabi.elf", function, "int8").0;
+    // The bytes of an address, which would read `A!@`.
+    let boxes = c_of("main.boxes");
+    assert!(boxes.contains("p->data = ") && !boxes.contains('"'), "{boxes}");
+    // Its argument is on the stack.
+    let wrapped = c_of("main.wrapped.abi0");
+    assert!(!wrapped.contains("int8 n"), "{wrapped}");
+    // The number after a string of C is not its length.
+    let reports = c_of("reports");
+    assert!(reports.contains("\"the disk is nearly full\""), "{reports}");
 }
 
 /// No compiler writes these, but a file can hold them: the type of `*table` is made `const` itself,

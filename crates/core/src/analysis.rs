@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::arch::{Arch, Decoded, Flow, TextPointer};
 use crate::discover::{Marks, discover, is_function_section, symbol_holding};
 use crate::image::{Format, Image, Machine};
-use crate::noreturn::is_noreturn_import;
+use crate::noreturn::{is_noreturn_import, noreturn_symbols};
 use crate::phase;
 use crate::report::{AnalyzedFunction, Analysis, CallSite, CallTarget, DataRef, Import, Origin, StringLiteral};
 use crate::signature::Signatures;
@@ -852,7 +852,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         // run on into it, are walked again: those with one in their extent, and those that
         // leave their extent, which may pass any. A walk that stopped at a return hangs on what
         // the path there passed alone, so it need not have seen the rest.
-        let mut noreturn: FxHashSet<u64> = terminal_callees.into_iter().filter(|&target| starts.at(target).is_some()).collect();
+        let mut noreturn: FxHashSet<u64> = terminal_callees.into_iter().chain(noreturn_symbols(image)).filter(|&target| starts.at(target).is_some()).collect();
         // What only the call sites needed, which would otherwise last the round.
         drop((sites, contested, jumped_to, goes_on));
         let mut open: Vec<Open> = functions
@@ -1370,6 +1370,22 @@ mod tests {
         assert!(function(&functions, 0x40103a).noreturn);
         assert!(!function(&functions, 0x401030).noreturn);
         assert!(function(&functions, 0x401020).noreturn);
+    }
+
+    #[test]
+    fn what_ends_a_go_program_never_returns_though_a_return_follows() {
+        let mut code = vec![0xe8, 0x0b, 0x00, 0x00, 0x00, RET]; // call 0x401010; ret
+        code.resize(0x10, INT3);
+        code.push(RET);
+        let section = |name: &str, addr, data, executable| Section { name: name.into(), addr, data, file_offset: None, executable, writable: !executable };
+        // Go's linker puts this into the data of each program.
+        let record = b"\xff Go buildinf:\x08\x02".to_vec();
+        let sections = vec![section(".text", BASE, code, true), section(".go.buildinfo", 0x402000, record, false)];
+        let mut image = Image::bare(String::new(), Format::Elf, Machine::X86_64, BASE, sections);
+        image.symbol_names.insert(0x401010, "runtime.fatalthrow".into());
+        assert!(function(&crate::analyze(&image).functions, BASE).noreturn);
+        image.symbol_names.insert(0x401010, "runtime.printnl".into());
+        assert!(!function(&crate::analyze(&image).functions, BASE).noreturn);
     }
 
     /// A compiler that knows a call never returns emits nothing after it but padding, if that.

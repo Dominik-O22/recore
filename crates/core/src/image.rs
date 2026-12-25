@@ -1,6 +1,7 @@
 //! A loaded executable: its mapped bytes and the metadata that survives stripping.
 
 use rustc_hash::FxHashMap;
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -491,6 +492,15 @@ impl Image {
     pub fn is_patched(&self, addr: u64) -> bool {
         let index = self.patched_code.partition_point(|&(start, _)| start <= addr);
         index > 0 && addr < self.patched_code[index - 1].1
+    }
+
+    /// Where a Go program keeps its constants, as its linker's symbols and section names say. No
+    /// string there ends in a zero.
+    pub fn go_constants(&self) -> Vec<Range<u64>> {
+        let named = |name: &str| self.symbol_names.iter().find(|named| named.1 == name).map(|named| *named.0);
+        // Where the constants end with their section, nothing names the end.
+        let constants = named("runtime.rodata").filter(|_| self.is_go()).and_then(|start| Some(start..named("runtime.erodata").unwrap_or(self.section_at(start)?.end())));
+        constants.into_iter().chain(self.sections.iter().filter(|section| section.name.starts_with(".go.")).map(|section| section.addr..section.end())).collect()
     }
 
     pub fn is_code(&self, addr: u64) -> bool {

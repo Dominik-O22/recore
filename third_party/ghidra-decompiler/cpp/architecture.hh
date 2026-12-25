@@ -282,6 +282,12 @@ public:
   /// recore: called when a member of \e holder is printed on the way to a member inside it. Says
   /// whether C lets a program leave it out, as it does an unnamed struct or union.
   virtual bool isLeftOut(const Datatype *holder,const TypeField &field) { return false; }
+  /// recore: whether the program's strings are a pointer and a length with no zero at their end, as
+  /// Go's are.
+  bool counts_strings = false;
+  /// recore: called where \b counts_strings for each value printed and each struct put together. Says
+  /// which bytes \b vn, read by \b reader if that is not null, points to or is a string of.
+  virtual bool countedString(const Varnode *vn,const PcodeOp *reader,Address &at,int4 &size) { return false; }
   string getScopeDelimiter(void) const { return print->getScopeDelimiter(); }	///< Get the character string separating scope names
 #ifdef OPACTION_DEBUG
   void setDebugStream(ostream *s) { debugstream = s; }	///< Establish the debug console stream
