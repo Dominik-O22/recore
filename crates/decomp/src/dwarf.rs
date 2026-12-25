@@ -308,7 +308,16 @@ fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Re
         // And the wrappers Go's linker calls `.abi0`, which find their arguments on the stack, whatever
         // else its compiler does. `morestack` takes none.
         let other = |name: &str| [".isra.", ".constprop.", ".part."].iter().any(|mark| name.contains(mark)) || name.ends_with(".abi0") && !name.starts_with("runtime.morestack");
-        let unlike_source: HashSet<u64> = file.symbols().filter(|symbol| symbol.name().is_ok_and(other)).map(|symbol| symbol.address()).collect();
+        let (mut unlike_source, mut strings) = (HashSet::new(), None);
+        for symbol in file.symbols() {
+            match symbol.name() {
+                Ok("go:string.*" | "go.string.*") => strings = Some(symbol.address()),
+                Ok(name) if other(name) => _ = unlike_source.insert(symbol.address()),
+                _ => {}
+            }
+        }
+        // They end where the next symbol stands.
+        reader.types.go_strings = strings.and_then(|start| Some(start..file.symbols().map(|symbol| symbol.address()).filter(|&addr| addr > start).min()?));
         let (mut functions, mut globals) = (Vec::new(), Vec::new());
         for (index, (survey, ())) in surveys.into_iter().enumerate() {
             let prototypes = reader.calls[index] != Calls::AsOldGo;
@@ -757,7 +766,8 @@ impl<'a> Reader<'a> {
         }
         // The engine has a type of its own by some names, as a kernel's typedef of `_Bool` is
         // called `bool`: such a typedef is what it stands for.
-        if self.types.is_taken(&name) {
+        // Go names a parameter's type in each generic function `.param0` and so on, for another type.
+        if self.types.is_taken(&name) || name.starts_with(".param") {
             return self.type_of(die);
         }
         let (id, fill) = self.types.named(Named::Typedef, &name, 0);
@@ -890,8 +900,9 @@ impl<'a> Reader<'a> {
         for child in self.children(die, |child, entry| (entry.tag() == gimli::DW_TAG_formal_parameter).then_some(child)) {
             let kind = self.type_of(child);
             if self.attr(child, gimli::DW_AT_variable_parameter).is_some_and(|(_, value)| value == gimli::AttributeValue::Flag(true)) {
-                let name = self.attr(child, gimli::DW_AT_type).and_then(|(unit, value)| self.reference(unit, value)).map(|kind| self.qualified(kind));
-                results.push((name.unwrap_or_default(), kind));
+                let target = |die: &Die| self.attr(*die, gimli::DW_AT_type).and_then(|(unit, value)| self.reference(unit, value));
+                let mut names = std::iter::successors(target(&child), target).take(8).map(|kind| self.qualified(kind));
+                results.push((names.find(|name| !name.starts_with(".param")).unwrap_or_default(), kind));
             } else {
                 params.push((self.qualified(child), kind));
             }
