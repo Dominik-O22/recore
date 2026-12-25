@@ -1739,7 +1739,8 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
                 continue;
             }
         };
-        let room = if args.limit.is_some() { usize::MAX } else { ANSWER.saturating_sub(taken) };
+        let label = binary.program.label(entry);
+        let room = if args.limit.is_some() { usize::MAX } else { ANSWER.saturating_sub(taken + label.len()) };
         let full = room < LEAST;
         if full || done > 0 && binary.out_of_time() {
             why = if full { "the answer is full" } else { "the request ran out of time" };
@@ -1764,7 +1765,6 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
             }
             None => c_text,
         };
-        let label = binary.program.label(entry);
         match (record.status, c_text) {
             (Status::Ok, Some(text)) => {
                 let text = text.trim_matches('\n');
