@@ -663,7 +663,7 @@ impl Arch for Arm64 {
             let insn = |at: usize| Insn { word: u32::from_le_bytes(words[at]), addr: section.addr + 4 * at as u64 };
             let (blocks, rest) = words.as_chunks::<BLOCK>();
             let near = blocks.iter().enumerate().filter(|(_, block)| block.iter().fold(false, |any, word| any | (u32::from_le_bytes(*word) & 0x1F00_0000 == 0x1000_0000)));
-            let near = near.map(|(block, _)| block * BLOCK..(block + 1) * BLOCK).chain([words.len() - rest.len()..words.len()]);
+            let near = near.map(|(block, _)| block * BLOCK..(block + 1) * BLOCK).chain(std::iter::once(words.len() - rest.len()..words.len()));
             for block in near {
                 for at in block {
                     let Some((is_page, address)) = insn(at).pc_relative() else { continue };
