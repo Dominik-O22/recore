@@ -974,11 +974,10 @@ impl<'a> Reader<'a> {
                 // Before Go 1.21 they took a value and stored it, in registers of their own.
                 Some(_) => return,
                 None if name.starts_with("runtime.morestack") => {}
+                // C calls these.
+                None if name.starts_with("_cgo_") || name == "crosscall2" => return,
                 None => {
-                    // One without a package, as `_cgo_topofstack`, is called from C or in its own way.
-                    if name.contains('.') {
-                        self.types.conventions.insert(addr, "golang");
-                    }
+                    self.types.conventions.insert(addr, "golang");
                     return;
                 }
             }

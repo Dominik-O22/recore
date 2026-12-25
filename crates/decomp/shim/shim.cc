@@ -561,16 +561,34 @@ static bool names_once(const Datatype *type, set<string> &names, UnnamedWalk &le
   return true;
 }
 
-// The address of bytes that `vn` always holds, or none.
-static Address constant_bytes(const Architecture *arch, const Varnode *vn) {
+// The address of bytes that `vn` always holds, or none. `reader` may put it in memory whose type
+// nothing tells.
+static Address constant_bytes(const Architecture *arch, const Varnode *vn, const PcodeOp *reader) {
   while (vn->isWritten() && (vn->getDef()->code() == CPUI_COPY || vn->getDef()->code() == CPUI_CAST)) vn = vn->getDef()->getIn(0);
-  if (vn->getType()->getMetatype() != TYPE_PTR) return Address();
-  const Datatype *bytes = ((const TypePointer *)vn->getType())->getPtrTo();
-  if (bytes->getMetatype() == TYPE_ARRAY) bytes = ((const TypeArray *)bytes)->getBase();
-  if (bytes->getSize() != 1) return Address();
+  const bool untyped = vn->getType()->getMetatype() == TYPE_UNKNOWN;
+  if (untyped) {
+    if (!vn->isConstant() || reader == nullptr || reader->code() != CPUI_STORE) return Address();
+  } else {
+    if (vn->getType()->getMetatype() != TYPE_PTR) return Address();
+    const Datatype *bytes = ((const TypePointer *)vn->getType())->getPtrTo();
+    if (bytes->getMetatype() == TYPE_ARRAY) bytes = ((const TypeArray *)bytes)->getBase();
+    if (bytes->getSize() != 1) return Address();
+  }
   // The address of a symbol is a place past the start of its space.
   if (vn->isWritten() && vn->getDef()->code() == CPUI_PTRSUB && vn->getDef()->getIn(0)->isConstant()) vn = vn->getDef()->getIn(1);
-  return vn->isConstant() ? Address(arch->getDefaultDataSpace(), vn->getOffset()) : Address();
+  if (!vn->isConstant()) return Address();
+  const Address at(arch->getDefaultDataSpace(), vn->getOffset());
+  if (untyped) {
+    // A type, a boxed value or a function starts with an address or a number, which has zeros.
+    vector<uint1> start(vn->getSize());
+    try {
+      arch->loader->loadFill(start.data(), start.size(), at);
+    } catch (const DataUnavailError &) {
+      return Address();
+    }
+    if (count(start.begin(), start.end(), 0) != 0) return Address();
+  }
+  return at;
 }
 
 // Whether two values are computed the same way, as the same element of an array is found again for each
@@ -637,6 +655,10 @@ static uintb set_beside(const PcodeOp *op, const Varnode *vn) {
   return last_before((const BlockBasic *)before, ((const BlockBasic *)before)->endOp());
 }
 
+static bool has_go_convention(const Funcdata *fd) {
+  return fd->getFuncProto().hasModel() && fd->getFuncProto().getModelName() == "golang";
+}
+
 // Finds the bytes of a string constant that has no end but its length: `vn` is a struct of both, or
 // the pointer, with the length beside it where `reader` puts it.
 static bool counted_string(const Architecture *arch, const Varnode *vn, const PcodeOp *reader, Address &at, int4 &size) {
@@ -644,8 +666,7 @@ static bool counted_string(const Architecture *arch, const Varnode *vn, const Pc
   // Code of C in the program has strings that end in zero.
   const PcodeOp *user = reader != nullptr ? reader : def;
   if (user == nullptr) return false;
-  const Funcdata *fd = user->getParent()->getFuncdata();
-  if (!fd->getFuncProto().hasModel() || fd->getFuncProto().getModelName() != "golang") return false;
+  if (!has_go_convention(user->getParent()->getFuncdata())) return false;
   const bool joined = def != nullptr && (def->code() == CPUI_PIECE || def->code() == CPUI_INT_ZEXT);
   uintb length = 0;
   if (joined) {
@@ -663,7 +684,7 @@ static bool counted_string(const Architecture *arch, const Varnode *vn, const Pc
   } else if (reader == nullptr || (!vn->isConstant() && !vn->isImplied()) || vn->getSize() != (int4)arch->getDefaultDataSpace()->getAddrSize()) {
     return false;
   }
-  at = constant_bytes(arch, vn);
+  at = constant_bytes(arch, vn, reader);
   if (at.isInvalid() || !arch->symboltab->getGlobalScope()->isReadOnly(at, 1, Address())) return false;
   if (!joined) length = set_beside(reader, vn);
   // As long as the engine prints a string that ends in zero.
@@ -3589,7 +3610,8 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       // Recover the prototype afresh instead of replaying the one kept from an earlier run, its
       // convention too: keeping the parameters locked it, and a function decompiled for a
       // caller's sake before its own callees were known may have taken the wrong one.
-      fd->getFuncProto().setModelLock(false);
+      // Go's was declared, and is never a guess.
+      fd->getFuncProto().setModelLock(has_go_convention(fd));
       fd->getFuncProto().setInputLock(false);
       fd->getFuncProto().setDotdotdot(false);
       arch->clearAnalysis(fd);

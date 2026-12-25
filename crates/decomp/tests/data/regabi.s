@@ -2,7 +2,7 @@
 #   func pick(xs []string, i int) (string, bool) { if uint(i) >= uint(len(xs)) { return "", false }; return xs[i], true }
 #   func first(xs []string) string { s, ok := pick(xs, 0); if !ok { return "none" }; return s }
 #   func apply(f func(int) int, x int) int { return f(x) + 1 }
-#   func table(i int) [2]int { return [2]int{i, i} }
+#   func table(i int) [2]int { last = i; return [2]int{i, i} }
 #   func keep(p **uint8, v *uint8) { *p = v }
 #   func name(p *string) { *p = "some" }
 #   func same(n int, a, b *uint8) bool { return memequal(a, b, n) }
@@ -12,6 +12,7 @@
 #   func imaginary(c complex128) float64 { return imag(c) }
 #   func packed(a, b, c, d, e, f, g, h, i int, x, y uint8) uint8 { return x + y }
 #   func boxes(p *any) { *p = "none" }
+#   func boxed() any { return "some" }
 #   func wrapped(n int) int { return n }
 # called with its argument on the stack, and `reports`, of C, which calls
 #   func log(b *_Ctype_char, n int) {}
@@ -63,6 +64,7 @@ apply:
     ret
 apply_end:
 table:
+    mov last[rip], rax
     mov [rsp + 8], rax
     mov [rsp + 16], rax
     ret
@@ -126,6 +128,17 @@ boxes:
     mov [rax + 8], rcx
     ret
 boxes_end:
+boxed:
+    sub rsp, 8
+    call allocated
+    mov qword ptr [rax + 8], 4
+    lea rcx, some[rip]
+    mov [rax], rcx
+    mov rbx, rax
+    lea rax, word_type[rip]
+    add rsp, 8
+    ret
+boxed_end:
 main.wrapped.abi0:
 wrapped:
     mov rax, [rsp + 8]
@@ -148,6 +161,10 @@ wrote:
     lea r11, buffer[rip]
     ret
 wrote_end:
+allocated:
+    lea rax, buffer[rip]
+    ret
+allocated_end:
 equal:
     cmp rax, rbx
     sete al
@@ -157,6 +174,7 @@ equal_end:
     .balign 8
 barrier: .zero 8
 buffer: .zero 16
+last: .zero 8
     .section .rodata
 runtime.rodata:
 word_type:
@@ -170,7 +188,7 @@ none:
 some:
     .ascii "some of the strings that follow"
     .balign 8
-    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, wrapped, reports
+    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, boxed, wrapped, reports
 runtime.erodata:
 full:
     .asciz "the disk is nearly full"
@@ -385,6 +403,9 @@ first_xs:
     function "main.boxes", boxes
     parameter "p", 0, anys
     .byte 0
+    function "main.boxed", boxed
+    parameter "~r0", 1, any
+    .byte 0
     function "main.wrapped", wrapped
     parameter "n", 0, int
     parameter "~r0", 1, int
@@ -395,5 +416,6 @@ first_xs:
     .byte 0
     assembly "runtime.gcWriteBarrier2", wrote
     assembly "runtime.memequal", equal
+    assembly "runtime.newobject", allocated
     .byte 0
 info_end:

@@ -884,7 +884,14 @@ impl<'a> Importer<'a> {
             {
                 let compiled = self.compiler.as_mut().map_or(Compiled::AsDeclared, |compiler| compiler.prototype(self.types, function));
                 match (compiled, self.types.get(function.prototype)) {
-                    (Compiled::AsDeclared, Type::Function(prototype)) => self.writer.function(addr, prototype),
+                    (Compiled::AsDeclared, Type::Function(prototype)) => {
+                        // The engine refuses a prototype with a result on the stack. The function
+                        // still has Go's convention.
+                        if prototype.convention == Some("golang") {
+                            self.writer.convention(addr, "golang");
+                        }
+                        self.writer.function(addr, prototype);
+                    }
                     (Compiled::As(prototype), _) => self.writer.function(addr, &prototype),
                     _ => {}
                 }

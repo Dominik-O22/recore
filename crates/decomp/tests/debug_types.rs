@@ -266,9 +266,13 @@ fn a_go_function_takes_and_returns_what_its_source_says() {
     assert!(name.contains("p->str = \"some\";"), "{name}");
     let apply = c_of("main.apply");
     assert!(apply.starts_with("\nint8 ") && apply.contains("(**f)(x)"), "{apply}");
-    // An array of two is returned on the stack, which no prototype can say.
+    // An array of two is returned on the stack, which no prototype can say. The number is still in
+    // the register Go puts it in.
     let table = c_of("main.table");
-    assert!(!table.contains("[2]"), "{table}");
+    assert!(!table.contains("[2]") && table.contains("param_1") && !table.contains("in_RAX"), "{table}");
+    // Nothing says what new memory holds, but a string is stored there with its length.
+    let boxed = c_of("main.boxed");
+    assert!(boxed.contains(" = \"some\";"), "{boxed}");
     // The routine that makes room for a pointer the collector is told of keeps `p` and `v`.
     let keep = c_of("main.keep");
     assert!(keep.contains("= v;") && keep.contains("[1] = *p;") && keep.contains("  *p = v;"), "{keep}");
