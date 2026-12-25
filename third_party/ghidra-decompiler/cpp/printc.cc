@@ -2454,6 +2454,10 @@ void PrintC::emitStatement(const PcodeOp *inst)
   emit->endStatement(id);
   if (!isSet(comma_separate))
     emit->print(SEMICOLON);
+  if (glb->isAtomicStore(inst)) {	// recore: say that a store is part of an atomic operation
+    emit->spaces(1);
+    emit->print("/* atomic with its load */",EmitMarkup::comment_color);
+  }
 }
 
 /// \brief Emit a statement representing an unstructured branch

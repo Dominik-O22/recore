@@ -257,6 +257,19 @@ public:
   /// to be its output. It may mark trials of \e active as active, which then make the output,
   /// and says whether it did.
   virtual bool returnsNoValue(Funcdata &data,ParamActive &active) { return false; }
+  /// recore: whether \e op is the load of an atomic operation, whose value another processor may
+  /// have changed. A CALLOTHER from the same instruction stands before it: see Heritage::guardAtomicLoads.
+  virtual bool isAtomicLoad(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is a CALLOTHER that stands for code outside the function, such as the
+  /// kernel's handler of a trap, which may read what a call may: see Heritage::guardOtherCode.
+  virtual bool runsOtherCode(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is a CALLOTHER after which the function does not go on.
+  virtual bool neverReturns(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is the store of an atomic operation, which PrintC says of its statement.
+  virtual bool isAtomicStore(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is a CALLOTHER that stands for the use of a register by an idiom that was
+  /// folded away, which leaves it without a value of the program's.
+  virtual bool isLeftOver(const PcodeOp *op) const { return false; }
   /// recore: called by ActionReturnRecovery once it has judged each trial of \e active at the
   /// function's returns, before it picks the output from the ones marked active.
   virtual void judgedReturns(Funcdata &data,ParamActive &active) {}

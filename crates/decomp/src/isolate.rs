@@ -410,14 +410,17 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             fragments_of.entry(owner).or_default().push(index);
         }
     }
-    // The calls in the function at `entry` that pass text `is_text` accepts, as `(call, callee,
-    // position, text)`: the first argument of each that is such text.
-    let text_calls = |entry: u64, is_text: &dyn Fn(u64) -> bool| -> Vec<(u64, CallTarget, usize, u64)> {
-        // The ranges of the function and of its fragments, in the order of the functions.
+    // The ranges of the function at `entry` and of its fragments, in the order of the functions.
+    let body = |entry: u64| -> Vec<(u64, u64)> {
         let own = analysis.functions.binary_search_by_key(&entry, |function| function.addr).ok().filter(|&index| analysis.functions[index].fragment_of.is_none());
         let mut pieces: Vec<usize> = own.into_iter().chain(fragments_of.get(&entry).into_iter().flatten().copied()).collect();
         pieces.sort_unstable();
-        let body: Vec<(u64, u64)> = pieces.into_iter().flat_map(|index| analysis.functions[index].ranges.iter().copied()).collect();
+        pieces.into_iter().flat_map(|index| analysis.functions[index].ranges.iter().copied()).collect()
+    };
+    // The calls in the function at `entry` that pass text `is_text` accepts, as `(call, callee,
+    // position, text)`: the first argument of each that is such text.
+    let text_calls = |entry: u64, is_text: &dyn Fn(u64) -> bool| -> Vec<(u64, CallTarget, usize, u64)> {
+        let body = body(entry);
         // Each call in the body once, in address order.
         let all = &analysis.calls;
         let mut found: Vec<usize> = body.iter().flat_map(|&(start, end)| all.partition_point(|call| call.at < start)..all.partition_point(|call| call.at < end)).collect();
@@ -526,6 +529,12 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             .map(|r| r.to)
             .collect()
     };
+    // What a stack protector calls when the canary is gone.
+    let canary_failures: Vec<CallTarget> = {
+        let is_failure = |name: &str| name == "__stack_chk_fail";
+        let imports = analysis.imports.iter().filter(|import| is_failure(&import.name)).map(|import| CallTarget::Import(import.slot));
+        facts.names.iter().filter(|(_, name)| is_failure(name)).map(|&(addr, _)| CallTarget::Function(addr)).chain(imports).collect()
+    };
     // Readies the session to decompile the function at `entry`: what the debug information says
     // of it, of its callees with `with_callees`, and of the globals its code refers to if those
     // go in lazily, with the edits' names and types over them as they would be had every global
@@ -544,6 +553,11 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         if !formatted.insert(entry) {
             return;
         }
+        let calls = &analysis.calls;
+        let call = |at: u64| calls.binary_search_by_key(&at, |call| call.at).ok().map(|index| &calls[index]);
+        let fails = |at: u64| call(at).is_some_and(|call| canary_failures.contains(&call.target));
+        let ends = |at: u64| call(at).is_some_and(|call| call.noreturn);
+        session.fold(&recore::idioms::folds(&image, entry, || body(entry), &fails, &ends));
         for (at, target, position, format) in text_calls(entry, &|addr| formats.contains(&addr)) {
             // One the engine does not take leaves the call to be worked out as before.
             let _ = session.format_call(entry, at, target, position, format);

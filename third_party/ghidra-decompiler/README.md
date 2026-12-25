@@ -74,6 +74,36 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   that register's trial active, so the function returns a value in the same decompilation.
   Upstream has no way to take what the callers show. Marked with `recore:` comments.
 
+- `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/printc.cc`,
+  `Architecture::isAtomicLoad`, `Architecture::isAtomicStore` and `Heritage::guardAtomicLoads`:
+  the load and the store of an atomic operation that `crates/decomp` folded out of its retry
+  loop (`crates/core/src/idioms.rs`). The two virtual methods say no in the engine. A global
+  that such a load reads gets a value of its own there, by an `INDIRECT` on a `CALLOTHER` the
+  shim puts before the load, as a store through a pointer gives it one. Without the loop the
+  engine would take the value it read last for the one the operation loads, find that the two
+  agree, and remove the comparison that notices another processor's write. `PrintC` prints
+  `/* atomic with its load */` after the store. `ActionMarkExplicit::baseExplicit` in
+  `cpp/coreaction.cc` gives the loaded value a variable unless it goes into the store alone:
+  printed in place, a comparison of it with an earlier read of the same location would have the
+  same text on both sides. Marked with `recore:` comments.
+
+- `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
+  `AncestorRealistic::enterNode`: a register that an idiom used, such as the status of an
+  exclusive store, holds nothing that a call takes or the function returns, once
+  `crates/decomp` has folded the idiom away. The virtual method says no in the engine. Marked
+  with `recore:` comments.
+
+- `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/flow.cc`,
+  `Architecture::runsOtherCode`, `Heritage::guardOtherCode` and `Architecture::neverReturns`:
+  `crates/decomp` folds the check of a stack canary, with its call to `__stack_chk_fail`, into one
+  `CALLOTHER`, and a trap, such as that of a kernel's `BUG()` or `WARN()`, into another. As a call
+  does, each may read the globals and the variables on the stack whose address is taken, by an
+  `INDIRECT` there. Without it the engine removes the stores that only that code can read. After
+  an operation that never returns, `FlowInfo::xrefControlFlow` ends the path, as it does after
+  such a call. The two virtual methods say no in the engine. `UserOpManage::registerOp` in
+  `cpp/userop.hh` is public, so that `crates/decomp` can give the canary a type. Marked with
+  `recore:` comments.
+
 - `cpp/architecture.hh` and `cpp/coreaction.cc`, `Architecture::judgedReturns` and
   `Architecture::foundReturn`: virtual methods that `ActionReturnRecovery` calls before and after
   it picks the output from the registers at a function's returns, and that do nothing in the
