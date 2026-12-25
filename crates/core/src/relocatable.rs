@@ -349,7 +349,8 @@ fn try_link(data: &[u8]) -> Option<Vec<u8>> {
         add(name(symbol), symbol.kind(), symbol.shndx, address(symbol)?, symbol.size);
     }
     for &name in &externs {
-        add(name, STT_OBJECT, extern_index as u16, undefined[name], 8);
+        // Nothing in the module says how large it is.
+        add(name, STT_OBJECT, extern_index as u16, undefined[name], 0);
     }
 
     let stubs: Vec<u8> = (0..imports.len() as u64).flat_map(|index| machine.stub(plt + STUB * index, got + 8 * index)).collect();

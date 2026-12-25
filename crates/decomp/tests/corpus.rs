@@ -107,3 +107,14 @@ fn a_name_several_functions_share_picks_none_of_them() {
     let refused = run("helper");
     assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("helper names several functions"));
 }
+
+/// `fixtures/named.c` has two functions that each count in a static variable called `calls`.
+#[test]
+fn a_variable_reads_as_the_symbol_table_says() {
+    let named = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/named-x86_64");
+    let run = Command::new(env!("CARGO_BIN_EXE_recore-decompile")).args(["function", named, "0x401000", "0x401077", "0x401087"]).output().unwrap();
+    let c_text = String::from_utf8(run.stdout).unwrap();
+    // As one byte each, they would read as `_said` and `_counter`.
+    assert!(c_text.contains("  said = \"helper\";") && c_text.contains(" + counter;") && !c_text.contains("overlap"), "{c_text}");
+    assert!(c_text.contains("calls_00403048 = calls_00403048 + 1;") && c_text.contains("calls_0040304c = calls_0040304c + 1;"), "{c_text}");
+}

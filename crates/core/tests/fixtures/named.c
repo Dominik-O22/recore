@@ -1,8 +1,11 @@
-// A program that keeps its symbol table, linked from this file compiled twice. build-named.sh.
+// A program that keeps its symbol table, linked from this file compiled four times. build-named.sh.
 #ifdef SECOND
 int counter = 3;
 static __attribute__((noinline)) int helper(int x) { return x * 7 - counter; }
 int second(int x) { return helper(x) + helper(x + 1); }
+#elif defined TALLY
+static int calls;
+int TALLY(void) { return ++calls; }
 #else
 extern int counter;
 int second(int x);

@@ -72,7 +72,7 @@ pub enum Type {
 }
 
 /// The kinds of type that have a name of their own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Named {
     Struct,
     Union,
@@ -97,6 +97,23 @@ pub struct Global {
     pub kind: TypeId,
 }
 
+/// What a member of a struct or union holds, through the structs and unions in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    /// Not known yet: it is being looked through.
+    Open,
+    /// No data: it is a struct with no members, or with only such members.
+    Nothing,
+    /// Data, with structs in it so many levels deep.
+    Data(u32),
+    /// Itself, or structs more than [`NESTED`] levels deep. Only a damaged file has one, and the
+    /// engine would follow it until its stack ends.
+    Endless,
+}
+
+/// The most levels of structs within structs the engine is given.
+const NESTED: u32 = 1000;
+
 /// Everything a reader found in one binary's debug information.
 #[derive(Debug)]
 pub struct Types {
@@ -112,11 +129,24 @@ pub struct Types {
     /// Whether a function with a name has the prototype the source gives that name, as BTF lists
     /// them, which need not be what the function at the address was compiled to take.
     pub functions_by_name: bool,
+    /// The entries that stand for a type another file holds, a kernel where this is one of its
+    /// modules, and the pointers to one. Of such a type an entry says at most how large it is, until
+    /// something else tells which it is: see [`Types::learn`].
+    pub elsewhere: HashSet<TypeId>,
+    /// The structs and unions the table has the members of and not the name, which the file that
+    /// holds the types [`Types::elsewhere`] stands for has. They too are named by
+    /// [`Types::learn`].
+    pub nameless: HashSet<TypeId>,
     /// Bytes in a pointer.
     pub pointer: u64,
     /// The named types so far, by name, with their kind and size. The engine knows a type by
     /// its name alone, so each name is given out once.
     names: HashMap<String, (TypeId, Named, u64)>,
+    /// The names made up for types whose own was given out, by that name, kind and size. The first
+    /// of a kind is there with size 0 too, for a declaration.
+    made_up: HashMap<(String, Named, u64), String>,
+    /// The number the next name made up from each name ends in.
+    next: HashMap<String, u32>,
 }
 
 /// The entries every table starts with: `void`, and eight bytes of which nothing is known.
@@ -132,7 +162,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, pointer, names }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, elsewhere: HashSet::new(), nameless: HashSet::new(), pointer, names, made_up: HashMap::new(), next: HashMap::new() }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
@@ -171,24 +201,31 @@ impl Types {
             };
             return (fresh(self, format!("{prefix}_{}", self.types.len())), true);
         }
-        let mut candidate = name.to_string();
-        for attempt in 2.. {
-            match self.names.get_mut(&candidate) {
-                None => return (fresh(self, candidate), true),
-                Some(&mut (id, found, known)) if found == kind && kind == Named::Typedef && known != TAKEN => return (id, false),
-                Some((id, found, known)) if *found == kind && (*known == size || size == 0) => return (*id, false),
-                Some((id, found, known)) if *found == kind && *known == 0 => {
-                    *known = size;
-                    let id = *id;
-                    if let Type::Composite { size: declared, .. } | Type::Enum { size: declared, .. } = &mut self.types[id as usize] {
-                        *declared = size;
-                    }
-                    return (id, true);
-                }
-                Some(_) => candidate = format!("{name}_{attempt}"),
-            }
+        let fits = |types: &Types, name: &str| types.names.get(name).is_none_or(|&(_, found, known)| found == kind && known != TAKEN && (kind == Named::Typedef || known == size || known == 0 || size == 0));
+        let mut given = name.to_string();
+        if !fits(self, name) {
+            let mut alike = [size, 0].into_iter().filter_map(|size| self.made_up.get(&(name.to_string(), kind, size)));
+            given = alike.find(|&alike| fits(self, alike)).cloned().unwrap_or_else(|| {
+                let next = self.next.entry(name.to_string()).or_insert(2);
+                let untaken = (*next..).find(|number| !self.names.contains_key(&format!("{name}_{number}"))).expect("a file has fewer names");
+                *next = untaken + 1;
+                format!("{name}_{untaken}")
+            });
+            self.made_up.entry((name.to_string(), kind, 0)).or_insert_with(|| given.clone());
+            self.made_up.insert((name.to_string(), kind, size), given.clone());
         }
-        unreachable!("the loop returns")
+        match self.names.get_mut(&given) {
+            None => (fresh(self, given), true),
+            Some((id, _, known)) if *known == 0 && size != 0 && kind != Named::Typedef => {
+                *known = size;
+                let id = *id;
+                if let Type::Composite { size: declared, .. } | Type::Enum { size: declared, .. } = &mut self.types[id as usize] {
+                    *declared = size;
+                }
+                (id, true)
+            }
+            Some((id, ..)) => (*id, false),
+        }
     }
 
     /// Fills in the fields of a struct or union [`Types::named`] handed out.
@@ -263,14 +300,118 @@ impl Types {
         }
     }
 
-    /// Whether the type `id` is a struct or union with no data in it: no members, or only
-    /// members that are hollow themselves.
-    pub fn hollow(&self, id: TypeId, depth: u32) -> bool {
-        match self.get(id) {
-            Type::Typedef { target, .. } if depth > 0 => self.hollow(*target, depth - 1),
-            Type::Composite { size, fields, .. } if depth > 0 => *size > 0 && fields.iter().all(|field| self.hollow(field.kind, depth - 1)),
+    /// Whether `id` is one of [`Types::elsewhere`].
+    pub fn is_elsewhere(&self, id: TypeId) -> bool {
+        self.elsewhere.contains(&self.untypedef(id))
+    }
+
+    /// Fills in what `id` refers to of the types and names another file holds, given that it is the
+    /// type `is`, of which `certain` says what is sure. Everything else that refers to those has
+    /// them from here on.
+    pub fn learn(&mut self, id: TypeId, is: TypeId, certain: &impl Fn(TypeId) -> TypeId) {
+        let (id, is) = (self.untypedef(id), certain(self.untypedef(is)));
+        if self.elsewhere.contains(&id) {
+            // A struct without a layout has no size, and one too large for where the type is used
+            // is another type.
+            let size = self.size(is);
+            if matches!(self.get(is), Type::Function(_)) || size > 0 && size <= self.size(id) {
+                self.elsewhere.remove(&id);
+                self.types[id as usize] = Type::Alias(is);
+            }
+            return;
+        }
+        match (self.get(id), self.get(is)) {
+            (Type::Function(known), Type::Function(is)) => {
+                let pairs: Vec<(TypeId, TypeId)> = known.params.iter().zip(&is.params).map(|(known, is)| (known.1, is.1)).chain([(known.returns, is.returns)]).collect();
+                pairs.into_iter().for_each(|(known, is)| self.learn(known, is, certain));
+            }
+            (&Type::Pointer(known), &Type::Pointer(is)) => self.learn(known, is, certain),
+            (Type::Composite { union, size, .. }, Type::Composite { name, union: is_union, .. }) if union == is_union && self.nameless.contains(&id) => {
+                let (kind, name, size) = (if *union { Named::Union } else { Named::Struct }, name.clone(), *size);
+                self.nameless.remove(&id);
+                self.name(id, kind, name, size);
+            }
+            _ => {}
+        }
+    }
+
+    /// Names the struct or union at `id`, which has no name yet. The name is a declaration's so
+    /// far, which becomes this type, or that of another: one of its size is the same type, and
+    /// next to one of another size this gets a name of its own, as in [`Types::named`].
+    fn name(&mut self, id: TypeId, kind: Named, name: String, size: u64) {
+        let (same, fresh) = self.named(kind, &name, size);
+        let known = std::mem::replace(&mut self.types[id as usize], Type::Alias(same));
+        if let Type::Composite { fields, .. } = known
+            && fresh
+        {
+            self.set_fields(same, fields);
+        }
+    }
+
+    /// The name of the struct or union that a pointer `id`, or one to such pointers, leads to.
+    pub fn pointed_to(&self, id: TypeId) -> Option<&str> {
+        let &Type::Pointer(mut target) = self.get(self.untypedef(id)) else { return None };
+        for _ in 0..16 {
+            match self.get(self.untypedef(target)) {
+                Type::Pointer(next) => target = *next,
+                Type::Composite { name, .. } => return Some(name),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether nothing is known of the type `id` but its size.
+    pub fn is_unknown(&self, id: TypeId) -> bool {
+        match self.get(self.untypedef(id)) {
+            Type::Base { base: Base::Unknown, .. } => true,
+            Type::Array { element, .. } => matches!(self.get(*element), Type::Base { base: Base::Unknown, .. }),
             _ => false,
         }
+    }
+
+    /// What a member of the type `id` holds. `seen` has the answer for each struct and union met
+    /// so far, so that every one is looked through once.
+    pub fn holds(&self, id: TypeId, seen: &mut HashMap<TypeId, Holds>) -> Holds {
+        self.holds_within(id, seen, NESTED)
+    }
+
+    fn holds_within(&self, id: TypeId, seen: &mut HashMap<TypeId, Holds>, depth: u32) -> Holds {
+        let mut kind = self.untypedef(id);
+        let mut arrays = 0;
+        while let Type::Array { element, .. } = self.types[kind as usize] {
+            arrays += 1;
+            if arrays > 32 {
+                return Holds::Endless;
+            }
+            kind = self.untypedef(element);
+        }
+        let Type::Composite { size: 1.., fields, .. } = &self.types[kind as usize] else { return Holds::Data(0) };
+        let holds = match seen.get(&kind) {
+            Some(Holds::Open) => {
+                seen.insert(kind, Holds::Endless);
+                return Holds::Endless;
+            }
+            Some(&holds) => holds,
+            None if depth == 0 => Holds::Endless,
+            None => {
+                seen.insert(kind, Holds::Open);
+                let mut deepest = None;
+                for field in fields {
+                    if let Holds::Data(levels) = self.holds_within(field.kind, seen, depth - 1) {
+                        deepest = deepest.max(Some(levels + 1));
+                    }
+                }
+                match deepest {
+                    _ if seen[&kind] == Holds::Endless => Holds::Endless,
+                    Some(NESTED..) => Holds::Endless,
+                    Some(levels) => Holds::Data(levels),
+                    None => Holds::Nothing,
+                }
+            }
+        };
+        seen.insert(kind, holds);
+        if holds == Holds::Nothing && arrays > 0 { Holds::Data(0) } else { holds }
     }
 
     /// Sorts the functions and globals by address and keeps one of each address: the first in
@@ -394,6 +535,8 @@ pub struct Writer<'a> {
     written: Vec<bool>,
     /// Structs and unions whose fields are still to be written.
     pending: Vec<TypeId>,
+    /// See [`Types::holds`].
+    holds: HashMap<TypeId, Holds>,
     /// The function types written, by name, each with the entry it was written for. Two that
     /// read the same are one type.
     function_types: HashMap<String, TypeId>,
@@ -414,7 +557,7 @@ impl<'a> Writer<'a> {
     /// A writer whose types the engine knows by numbers from `first_id` on, to keep them apart
     /// from those of another table given to the same session.
     pub fn numbered_from(types: &'a Types, first_id: u64) -> Writer<'a> {
-        Writer { types, elements: elements(types), written: vec![false; types.types.len()], pending: Vec::new(), function_types: HashMap::new(), first_id, known: HashMap::new(), labels: HashMap::new(), out: String::new() }
+        Writer { types, elements: elements(types), written: vec![false; types.types.len()], pending: Vec::new(), holds: HashMap::new(), function_types: HashMap::new(), first_id, known: HashMap::new(), labels: HashMap::new(), out: String::new() }
     }
 
     /// Says that the struct at `id` prints as `label`. The engine still knows it by its name,
@@ -605,6 +748,12 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Whether `id` is only so many bytes, as a struct has room for. Passed or returned, a value of
+    /// it is a number or a pointer all the same.
+    fn is_bytes(&self, id: TypeId) -> bool {
+        matches!(self.types.get(self.types.untypedef(id)), Type::Array { .. }) && self.types.is_unknown(id)
+    }
+
     /// Writes the rest of a prototype's opening tag and its `<p>` children.
     fn prototype(&mut self, prototype: &Prototype) {
         if prototype.variadic {
@@ -614,7 +763,7 @@ impl<'a> Writer<'a> {
             let _ = write!(self.out, r#" model="{convention}""#);
         }
         self.out.push_str("><p>");
-        self.reference(prototype.returns);
+        self.reference(if self.is_bytes(prototype.returns) { UNKNOWN } else { prototype.returns });
         self.out.push_str("</p>");
         // A parameter of no size, as Rust's zero-sized types are, is not passed.
         for (index, (name, kind)) in prototype.params.iter().enumerate().filter(|(_, param)| self.types.size(param.1) > 0) {
@@ -622,7 +771,7 @@ impl<'a> Writer<'a> {
             let unique = !name.is_empty() && !prototype.params[..index].iter().any(|earlier| earlier.0 == *name);
             let name = if unique { escaped(name) } else { format!("param_{}", index + 1).into() };
             let _ = write!(self.out, r#"<p name="{name}">"#);
-            self.reference(*kind);
+            self.reference(if self.is_bytes(*kind) { UNKNOWN } else { *kind });
             self.out.push_str("</p>");
         }
     }
@@ -641,8 +790,10 @@ impl<'a> Writer<'a> {
             // a field that overlaps the one before it, as an empty base class does, is left out.
             // A member with nothing in it, as an empty base class is, holds no data, and the
             // engine faults on a struct that is all one such member. A union of the engine holds
-            // no bitfield.
-            let mut kept: Vec<&Field> = fields.iter().filter(|field| !field.name.is_empty() && !types.hollow(field.kind, 8) && !(*union && field.bits.is_some())).collect();
+            // no bitfield. The struct itself is looked through first, which finds whether it is in
+            // one of its members.
+            types.holds(id, &mut self.holds);
+            let mut kept: Vec<&Field> = fields.iter().filter(|field| !field.name.is_empty() && matches!(types.holds(field.kind, &mut self.holds), Holds::Data(_)) && !(*union && field.bits.is_some())).collect();
             if !*union {
                 kept.sort_by_key(|field| (field.offset, field.bits.map_or(0, |bits| bits.0)));
             }
@@ -702,6 +853,11 @@ impl<'a> Writer<'a> {
         self.define_prototype(prototype);
         self.drain();
         let _ = write!(self.out, r#"<function addr="{addr:x}""#);
+        // A module's own BTF may say that a value of a type of the kernel's is returned and not how
+        // large it is: what the code does says more.
+        if self.types.is_elsewhere(prototype.returns) && (self.types.size(prototype.returns) >= self.types.pointer || self.is_bytes(prototype.returns)) {
+            self.out.push_str(r#" returns="unknown""#);
+        }
         self.prototype(prototype);
         self.out.push_str("</function>\n");
     }
@@ -887,7 +1043,7 @@ pub fn load(path: &Path, image: &Image) -> Option<Types> {
         return None;
     }
     let Some(file) = debug_file(path, image) else {
-        return image.il2cpp.as_deref().map(crate::il2cpp::types).or_else(|| kernel(image));
+        return image.il2cpp.as_deref().map(crate::il2cpp::types).or_else(|| kernel(path, image));
     };
     let loaded = if file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("pdb")) {
         crate::pdb::types(&file, image)
@@ -901,8 +1057,13 @@ pub fn load(path: &Path, image: &Image) -> Option<Types> {
 /// and for the functions BTF has none for, the prototypes their kCFI hashes name; or for an arm64
 /// kernel or module without BTF, the latter alone. BTF wins where both give one: it is this
 /// build's, and names the parameters, where a hash names only a shape every kernel shares.
-fn kernel(image: &Image) -> Option<Types> {
-    let Some(mut types) = crate::btf::types(image) else { return crate::kcfi::types(image).map(|(_, types)| types) };
+fn kernel(path: &Path, image: &Image) -> Option<Types> {
+    let btf = if image.kernel_module { crate::btf::module_types(path, image) } else { crate::btf::types(image) };
+    let Some(mut types) = btf else { return crate::kcfi::types(image).map(|(_, types)| types) };
     crate::kcfi::add(image, &mut types);
+    // A module's function of a type that only its kernel has, and no hash told.
+    let mut functions = std::mem::take(&mut types.functions);
+    functions.retain(|function| matches!(types.get(function.prototype), Type::Function(_)));
+    types.functions = functions;
     Some(types)
 }
