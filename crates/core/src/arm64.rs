@@ -327,7 +327,9 @@ impl Insn {
     }
 
     /// The offset and size of what a load or store of general registers reads or writes at an
-    /// immediate offset from its base: two of them for a pair.
+    /// immediate offset from its base: two of them for a pair. None for `ldur` and `stur` and the
+    /// forms that move the base, which costs [`crate::arguments::accesses`] an access and gives it
+    /// no wrong one.
     pub(crate) fn offsets(self) -> impl Iterator<Item = (i64, u64)> {
         let word = self.word;
         let (first, size, count) = if word & 0x3F00_0000 == 0x3900_0000 {

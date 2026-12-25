@@ -107,7 +107,8 @@ pub struct Access {
 }
 
 /// The loads and stores of the function at `entry` whose code is `body` through its arguments and
-/// the registers it copies them to. Each instruction is seen on one path to it, so some are missed.
+/// the registers it copies them to. Some are missed: each instruction is seen on one path to it, and
+/// [`Insn::offsets`] leaves out some forms.
 pub fn accesses(image: &Image, analysis: &Analysis, entry: u64, body: &[(u64, u64)]) -> Vec<Access> {
     /// The registers a call leaves as they were, `x19` to `x29`.
     const KEPT: std::ops::Range<usize> = 19..30;
@@ -128,6 +129,7 @@ pub fn accesses(image: &Image, analysis: &Analysis, entry: u64, body: &[(u64, u6
                 found.extend(insn.offsets().map(|(offset, size)| Access { argument, offset, size }));
             }
             match Arm64::flow(&insn, &State::default(), image) {
+                Some(Flow::Call(_) | Flow::CallIndirect(_)) if analysis.noreturn_calls.binary_search(&addr).is_ok() => break,
                 Some(Flow::Call(_) | Flow::CallIndirect(_)) => (0..32).filter(|register| !KEPT.contains(register)).for_each(|register| held[register] = None),
                 Some(Flow::Branch(target)) => paths.push((target, held)),
                 Some(Flow::Jump(target)) => {
@@ -209,12 +211,23 @@ mod tests {
             0xb900_0440, // str w0, [x2, #4]
             0x9400_0010, // bl +64
             0x3940_0660, // ldrb w0, [x19, #1]
-            0xf940_0001, // ldr x1, [x0]
+            0xf940_0022, // ldr x2, [x1]
             0xd65f_03c0, // ret
         ]);
         let access = |argument, offset, size| Access { argument, offset, size };
-        // `x2` and `x0` hold something else by the time they are an address.
+        // `x2` holds something else by the time it is an address, and `x1` may after the call.
         assert_eq!(accesses(&image, &crate::analyze(&image), BASE, &[(BASE, BASE + 28)]), [access(0, 8, 8), access(0, 16, 8), access(1, 1, 1)]);
+    }
+
+    #[test]
+    fn what_follows_a_call_that_never_returns_is_no_access_of_the_function() {
+        let image = image(&[
+            0xaa00_03f3, // mov x19, x0
+            0x9400_0002, // bl +8
+            0xf940_0660, // ldr x0, [x19, #8]
+            0x1400_0000, // b +0
+        ]);
+        assert_eq!(accesses(&image, &crate::analyze(&image), BASE, &[(BASE, BASE + 12)]), []);
     }
 
     #[test]

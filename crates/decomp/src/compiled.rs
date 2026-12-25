@@ -210,25 +210,27 @@ impl Passed {
     }
 }
 
-/// How deep [`is_member`] looks into structs in structs.
-const NESTED: u32 = 16;
+/// The most structs, arrays and numbers [`starts_member`] looks at. Unions can overlap at every level.
+const VISITS: u32 = 256;
 
-/// Whether a load or store of `size` bytes at `offset` in a `kind` can be of a member there: it does
-/// not start inside a number or pointer or read only the first bytes of one. True where nothing is
-/// known of the bytes, and in an array of numbers, which may be a bitmap.
-fn is_member(types: &Types, kind: TypeId, offset: u64, size: u64, depth: u32) -> bool {
+/// Whether a member of `kind` can start at `offset`: it is not inside a number or pointer. True where
+/// nothing is known of the bytes, and in an array of numbers, which may be a bitmap.
+fn starts_member(types: &Types, kind: TypeId, offset: u64, visits: &mut u32) -> bool {
     let kind = types.untypedef(kind);
+    if *visits == 0 || types.is_unknown(kind) {
+        return true;
+    }
+    *visits -= 1;
     match types.get(kind) {
-        _ if depth == 0 || types.is_unknown(kind) => true,
         Type::Composite { fields, .. } => {
             let mut there = fields.iter().filter(|field| (field.offset..field.offset + types.size(field.kind)).contains(&offset)).peekable();
-            there.peek().is_none() || there.any(|field| field.bits.is_some() || is_member(types, field.kind, offset - field.offset, size, depth - 1))
+            there.peek().is_none() || there.any(|field| field.bits.is_some() || starts_member(types, field.kind, offset - field.offset, visits))
         }
         Type::Array { element, .. } => match types.get(types.untypedef(*element)) {
-            Type::Composite { size: stride @ 1.., .. } => is_member(types, *element, offset % stride, size, depth - 1),
+            Type::Composite { size: stride @ 1.., .. } => starts_member(types, *element, offset % stride, visits),
             _ => true,
         },
-        _ => offset == 0 && types.size(kind) <= size,
+        _ => offset == 0,
     }
 }
 
@@ -442,22 +444,23 @@ impl<'a> Compiler<'a> {
     }
 
     /// Whether what the function at `entry` loads and stores through its argument in `register`
-    /// are members of `kind`. `None` where it uses none.
+    /// starts where members of `kind` do. `None` where it uses none. One byte says nothing: Clang
+    /// loads the byte of a number that a flag is in. Nor does a load of the first half of a number.
     fn fits(&mut self, types: &Types, entry: u64, register: usize, kind: TypeId) -> Option<bool> {
         if !self.accesses.contains_key(&entry) {
             let found = accesses(self.image, self.analysis, entry, &self.body(entry));
             self.accesses.insert(entry, found);
         }
-        let mut through = self.accesses[&entry].iter().filter(|access| usize::from(access.argument) == register).peekable();
+        let mut through = self.accesses[&entry].iter().filter(|access| usize::from(access.argument) == register && access.size > 1).peekable();
         through.peek()?;
-        Some(through.all(|access| u64::try_from(access.offset).map_or(true, |offset| is_member(types, kind, offset, access.size, NESTED))))
+        Some(through.all(|access| u64::try_from(access.offset).map_or(true, |offset| starts_member(types, kind, offset, &mut { VISITS }))))
     }
 
     /// `declared`, the prototype of the name of `function`, without the structs that are another
     /// function's of that name. BTF has one prototype for a name, and static functions in several
     /// files can share it: `elf_load` takes an `elf64_phdr *` in one and an `elf32_phdr *` in the
-    /// other. A struct is another's if this function uses it as if it had other members, and the
-    /// other does not.
+    /// other. A struct is another's if this function loads or stores from inside one of its members,
+    /// and the other does not.
     fn own(&mut self, types: &Types, function: &Function, declared: &Prototype) -> Compiled {
         let namesakes = self.namesakes(types, function).to_vec();
         if namesakes.len() < 2 || crate::kcfi::is_hashed(self.image, function.addr) {
@@ -468,6 +471,7 @@ impl<'a> Compiler<'a> {
         for param in &mut own.params {
             let Some(passed) = Passed::of(types, param.1).filter(|_| register < REGISTERS) else { break };
             if let &Type::Pointer(target) = types.get(types.untypedef(param.1))
+                && matches!(types.get(types.untypedef(target)), Type::Composite { .. })
                 && self.fits(types, function.addr, register, target) == Some(false)
                 && namesakes.iter().any(|&other| self.fits(types, other, register, target) == Some(true))
             {
@@ -630,23 +634,37 @@ mod tests {
 
     #[test]
     fn a_struct_of_another_files_function_of_the_same_name_is_not_taken() {
-        // `ldr w9, [x0, #4]; str w1, [x3]; str x2, [x3]`, and `ldr x9, [x0]` in the other. The
-        // struct is one number of eight bytes.
-        let named_alike = |other: &str| {
-            let (image, mut types) = kernel(&[0xb940_0409, 0xb900_0061, 0xf900_0062], &[0xf940_0009], false);
+        const SECOND_HALF: u32 = 0xb940_0409; // ldr w9, [x0, #4]
+        const FIFTH_BYTE: u32 = 0x3940_1009; // ldrb w9, [x0, #4]
+        const WHOLE: u32 = 0xf940_0009; // ldr x9, [x0]
+        // `load` in `f(filp, ..)` and `other_load` in the function called `other`, where `filp`
+        // points to a number of eight bytes, in a struct or not.
+        let named_alike = |load, other: &str, other_load, hashed, in_struct: bool| {
+            // `str w1, [x3]; str x2, [x3]`.
+            let (image, mut types) = kernel(&[load, 0xb900_0061, 0xf900_0062], &[other_load], hashed);
             let whole = types.add(Type::Base { base: Base::Uint, size: 8 });
             let (file, _) = types.named(Named::Struct, "file", 8);
             types.set_fields(file, vec![crate::types::Field { name: "f_mode".into(), offset: 0, kind: whole, bits: None }]);
+            if !in_struct {
+                let number = types.add(Type::Pointer(whole));
+                let Type::Function(prototype) = &mut types.types[types.functions[1].prototype as usize] else { panic!() };
+                prototype.params[0].1 = number;
+            }
             types.functions[2].name = other.into();
             let analysis = recore::analyze(&image);
             let mut compiler = Compiler::new(&image, &analysis, &types).unwrap();
             types.functions[1..].iter().map(|function| compiler.prototype(&types, function)).collect::<Vec<_>>()
         };
-        let [Compiled::As(own), Compiled::AsDeclared] = &named_alike("f")[..] else { panic!() };
+        let [Compiled::As(own), Compiled::AsDeclared] = &named_alike(SECOND_HALF, "f", WHOLE, false, true)[..] else { panic!() };
         assert_eq!(own.params[0], ("filp".into(), UNKNOWN));
         assert_eq!(own.params[1..].iter().map(|param| param.0.as_str()).collect::<Vec<_>>(), ["cmd", "arg", "thread"]);
-        // No other function has its name, so the struct is taken as declared.
-        assert!(matches!(named_alike("g")[..], [Compiled::AsDeclared, Compiled::AsDeclared]));
+
+        let as_declared = |compiled: Vec<Compiled>| matches!(compiled[..], [Compiled::AsDeclared, Compiled::AsDeclared]);
+        assert!(as_declared(named_alike(SECOND_HALF, "g", WHOLE, false, true)), "no other function has the name");
+        assert!(as_declared(named_alike(SECOND_HALF, "f", SECOND_HALF, false, true)), "the struct fits neither");
+        assert!(as_declared(named_alike(SECOND_HALF, "f", WHOLE, true, true)), "the hash has told them apart");
+        assert!(as_declared(named_alike(FIFTH_BYTE, "f", WHOLE, false, true)), "a flag in a number");
+        assert!(as_declared(named_alike(SECOND_HALF, "f", WHOLE, false, false)), "an array of numbers");
     }
 
     #[test]
