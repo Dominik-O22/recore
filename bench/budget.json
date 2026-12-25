@@ -1,11 +1,11 @@
 {
   "corpus-arm64/bin/deb__cmake__ctest": {
     "analysis": 1650771346,
-    "again": 68496939,
-    "setup": 839982859,
+    "again": 63959348,
+    "setup": 829149289,
     "decompile": 2390516060,
-    "lookups": 309781684,
-    "dataflow": 1957001315,
+    "lookups": 297825806,
+    "dataflow": 1924450104,
     "diff": 1067813133
   },
   "corpus-arm64/bin/deb__coreutils__seq": {
@@ -15,11 +15,11 @@
     "decompile": 229726768,
     "lookups": 36518899,
     "dataflow": 6006809358,
-    "diff": 3356116
+    "diff": 3322274
   },
   "corpus-arm64/bin/deb__git__git-imap-send": {
     "analysis": 327547838,
-    "again": 20534071,
+    "again": 19600942,
     "setup": 489961811,
     "decompile": 2338121922,
     "lookups": 93140140,
@@ -55,11 +55,11 @@
   },
   "corpus-armel/bin/deb__cmake__ctest": {
     "analysis": 5106613394,
-    "again": 725560867,
+    "again": 716584363,
     "setup": 1985610762,
     "decompile": 1300696048,
-    "lookups": 216937617,
-    "dataflow": 2137127992,
+    "lookups": 206348164,
+    "dataflow": 2113121488,
     "diff": 3857819736
   },
   "corpus-armel/bin/deb__coreutils__expr": {
@@ -73,7 +73,7 @@
   },
   "corpus-armel/bin/deb__git__git-imap-send": {
     "analysis": 1026100000,
-    "again": 81231142,
+    "again": 79249371,
     "setup": 451096558,
     "decompile": 1675224359,
     "lookups": 76922145,
@@ -109,10 +109,10 @@
   },
   "corpus-armhf/bin/deb__cmake__ctest": {
     "analysis": 6898805598,
-    "again": 733272149,
+    "again": 723744197,
     "setup": 2484341901,
     "decompile": 5066217008,
-    "lookups": 210272138,
+    "lookups": 200274409,
     "dataflow": 2621689100,
     "diff": 3993551015
   },
@@ -127,10 +127,10 @@
   },
   "corpus-armhf/bin/deb__git__git-imap-send": {
     "analysis": 1054006515,
-    "again": 90373621,
-    "setup": 499083517,
+    "again": 88476821,
+    "setup": 492593274,
     "decompile": 5444260585,
-    "lookups": 76632525,
+    "lookups": 74904625,
     "dataflow": 27127866284,
     "diff": 746165439
   },
@@ -145,7 +145,7 @@
   },
   "corpus-armhf/bin/deb__openssh-client__ssh-agent": {
     "analysis": 90065133,
-    "again": 14997700,
+    "again": 14806144,
     "setup": 256835908,
     "decompile": 756121622,
     "lookups": 62052200,
@@ -163,21 +163,21 @@
   },
   "corpus-large/bin/godot__godot": {
     "analysis": 26972305114,
-    "again": 794987465,
-    "setup": 5352226141,
-    "decompile": 3651049788,
-    "lookups": 3722857633,
-    "dataflow": 8024483054,
-    "diff": 57908897245
+    "again": 744468378,
+    "setup": 5293608851,
+    "decompile": 3438755649,
+    "lookups": 3521511354,
+    "dataflow": 7421910117,
+    "diff": 28432054802
   },
   "corpus-pe/bin/git__git-remote-https.exe": {
     "analysis": 534510474,
-    "again": 23764595,
-    "setup": 597761770,
+    "again": 21232917,
+    "setup": 590075204,
     "decompile": 864642194,
     "lookups": 93364476,
     "dataflow": 949389254,
-    "diff": 1095812666
+    "diff": 510994561
   },
   "corpus-pe/bin/mingw__bzip2.exe": {
     "analysis": 22954226,
@@ -186,106 +186,106 @@
     "decompile": 1539301883,
     "lookups": 69953059,
     "dataflow": 2136143076,
-    "diff": 42005522
+    "diff": 17564737
   },
   "corpus-pe/bin/node4__node-v4.9.1-x64.exe": {
     "analysis": 2240277460,
-    "again": 73237687,
-    "setup": 1005613727,
+    "again": 60113415,
+    "setup": 991865238,
     "decompile": 2400667584,
-    "lookups": 221791028,
-    "dataflow": 1424059706,
-    "diff": 4376586826
+    "lookups": 201028404,
+    "dataflow": 1372914048,
+    "diff": 2046334781
   },
   "corpus-pe/bin/obs__frontend-tools.dll": {
     "analysis": 76014192,
-    "again": 8177582,
+    "again": 7650859,
     "setup": 490855596,
     "decompile": 273645830,
-    "lookups": 42996495,
+    "lookups": 40264820,
     "dataflow": 1926758341,
-    "diff": 107760395
+    "diff": 52564656
   },
   "corpus-pe/bin/obs__obs-browser.dll": {
-    "analysis": 181576951,
-    "again": 10259116,
-    "setup": 478285460,
+    "analysis": 179736186,
+    "again": 9043785,
+    "setup": 472940897,
     "decompile": 736132439,
-    "lookups": 53901589,
+    "lookups": 52194534,
     "dataflow": 667400000,
-    "diff": 319804821
+    "diff": 152662449
   },
   "corpus-pe/bin/php83__php_ldap.dll": {
     "analysis": 54844998,
-    "again": 6057602,
+    "again": 5838453,
     "setup": 435386090,
     "decompile": 853468846,
     "lookups": 54971411,
     "dataflow": 1440269173,
-    "diff": 92417329
+    "diff": 42637153
   },
   "corpus-pe32/bin/dell__DELL_IspLibrary.dll": {
     "analysis": 69931820,
-    "again": 6664685,
+    "again": 6441692,
     "setup": 411257322,
     "decompile": 545588431,
     "lookups": 62598556,
     "dataflow": 845369249,
-    "diff": 105462714
+    "diff": 52267036
   },
   "corpus-pe32/bin/mingw__mujs.exe": {
     "analysis": 133200000,
-    "again": 6186388,
+    "again": 5990263,
     "setup": 446095397,
     "decompile": 1707611750,
     "lookups": 79366716,
     "dataflow": 3172317825,
-    "diff": 162704133
+    "diff": 74549245
   },
   "corpus-pe32/bin/node4__node-v4.9.1-x86.exe": {
     "analysis": 3403296662,
-    "again": 77324920,
+    "again": 62686028,
     "setup": 3709850230,
-    "decompile": 1071380000,
-    "lookups": 348467577,
-    "dataflow": 978254634,
-    "diff": 4100220765
+    "decompile": 1027832023,
+    "lookups": 316992474,
+    "dataflow": 902911414,
+    "diff": 2036651073
   },
   "corpus-pe32/bin/obs__inject-helper32.exe": {
     "analysis": 36248715,
-    "again": 4981500,
+    "again": 4896528,
     "setup": 357100923,
     "decompile": 489606770,
-    "lookups": 38550513,
+    "lookups": 37423729,
     "dataflow": 952524916,
-    "diff": 42017351
+    "diff": 21357205
   },
   "corpus-pe32/bin/php83__php_ldap.dll": {
     "analysis": 64873960,
-    "again": 6220680,
+    "again": 6033557,
     "setup": 402929424,
     "decompile": 1120169514,
     "lookups": 61504360,
     "dataflow": 1082244353,
-    "diff": 93888063
+    "diff": 45136101
   },
   "corpus-pe32/bin/php83__php_opcache.dll": {
     "analysis": 161918758,
-    "again": 7757009,
+    "again": 7618765,
     "setup": 553665976,
     "decompile": 1865098910,
     "lookups": 98113807,
     "dataflow": 2908941508,
-    "diff": 304167758
+    "diff": 138760388
   },
   "corpus-pe32/bin/py__libcrypto-3.dll": {
     "analysis": 1443961288,
-    "again": 48236165,
-    "setup": 1352875696,
-    "decompile": 764238824,
-    "lookups": 222577774,
-    "dataflow": 1046169616,
-    "diff": 1390990766
+    "again": 40649326,
+    "setup": 1338801937,
+    "decompile": 717642784,
+    "lookups": 173997565,
+    "dataflow": 933569581,
+    "diff": 759486245
   },
   "corpus/bin/binutils__strip": {
     "analysis": 25618744,
@@ -294,16 +294,16 @@
     "decompile": 2466435008,
     "lookups": 93664354,
     "dataflow": 6453235283,
-    "diff": 42693416
+    "diff": 18403313
   },
   "corpus/bin/deb__cmake__ctest": {
     "analysis": 2383069597,
-    "again": 74167436,
-    "setup": 966501178,
+    "again": 69561956,
+    "setup": 953327450,
     "decompile": 1626234074,
-    "lookups": 289623855,
-    "dataflow": 7712338775,
-    "diff": 5675389613
+    "lookups": 279123302,
+    "dataflow": 7622148961,
+    "diff": 2487933315
   },
   "corpus/bin/deb__fish__fish_key_reader": {
     "analysis": 212587354,
@@ -312,7 +312,7 @@
     "decompile": 2629008866,
     "lookups": 109874276,
     "dataflow": 3608614492,
-    "diff": 358637050
+    "diff": 152836187
   },
   "corpus/bin/diffutils__cmp": {
     "analysis": 10824430,
@@ -321,33 +321,33 @@
     "decompile": 1693717882,
     "lookups": 60823615,
     "dataflow": 7770443625,
-    "diff": 10537677
+    "diff": 4376977
   },
   "corpus/bin/fd__fd": {
-    "analysis": 651680795,
-    "again": 16620366,
+    "analysis": 644521842,
+    "again": 15934022,
     "setup": 492614224,
     "decompile": 1808575815,
     "lookups": 135057364,
     "dataflow": 7104680975,
-    "diff": 1188852767
+    "diff": 520808808
   },
   "corpus/bin/htop__htop": {
     "analysis": 61241690,
     "again": 6746947,
     "setup": 437798704,
     "decompile": 853077805,
-    "lookups": 66283302,
+    "lookups": 64413841,
     "dataflow": 780432386,
-    "diff": 125097615
+    "diff": 55058963
   },
   "il2cpp/GameAssembly.so": {
     "analysis": 14702231933,
-    "again": 2703353137,
-    "setup": 9891463679,
-    "decompile": 3546965856,
-    "lookups": 3635304168,
-    "dataflow": 6065518922,
-    "diff": 29730852268
+    "again": 2617773759,
+    "setup": 9725479839,
+    "decompile": 2998779207,
+    "lookups": 3121088743,
+    "dataflow": 4643076263,
+    "diff": 15389306298
   }
 }
