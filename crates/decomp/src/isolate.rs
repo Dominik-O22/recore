@@ -1113,7 +1113,8 @@ impl Worker {
     }
 
     /// From `until` on, no callee is decompiled ahead of its caller any more, and a function that
-    /// failed is not tried again, so that what is under way comes to an end. `None` sets no end.
+    /// crashed its child is not tried again, so that what is under way comes to an end. `None`
+    /// sets no end.
     pub fn until(&mut self, until: Option<Instant>) {
         self.until = until;
         self.callees_left = 0;
@@ -1151,11 +1152,13 @@ impl Worker {
         without.sort_unstable();
         let start = Instant::now();
         let mut result = self.ask(request(addr), timeout);
-        if result.is_err() {
+        if let Err(failure) = &result {
             self.avoid.insert(addr);
-            if ahead > 0 && !self.out_of_time() {
-                // Known parameters at its calls can send a function astray that decompiles well
-                // without them. The new child knows none.
+            // Known parameters at its calls can send a function astray that decompiles well
+            // without them. The new child knows none. One that ran out of time is not tried
+            // again: none in the corpora that reaches 30 seconds is done in them without either,
+            // and the caller would wait twice.
+            if ahead > 0 && failure.status != Status::Timeout && !self.out_of_time() {
                 result = self.ask(request(addr), timeout);
             }
         }
