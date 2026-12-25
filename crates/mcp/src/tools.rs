@@ -15,8 +15,8 @@ use recore::FxHashMap;
 use recore::arch::{Arch, FieldUse};
 use recore::arm64::Arm64;
 use recore::x86::X86;
-use recore::diff::{Change, Evidence, Pair};
-use recore::report::{CallTarget, DataRef};
+use recore::diff::{Change, Evidence, Pair, Switch};
+use recore::report::{CallSite, CallTarget, DataRef, JumpTable};
 use recore::structs::Refusal;
 use recore_decomp::ObjectReport;
 use recore_decomp::isolate::Status;
@@ -230,7 +230,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
         ),
         on_binary(
             "disassemble",
-            "Instructions as Ghidra's listing prints them, grouped into basic blocks with where each block goes next. Each line carries the instruction's bytes and what the analysis knows about it: the function it calls, the string or data it refers to, a switch's targets, a comment. Give `function` for a whole function, or `addr` to start anywhere in code.",
+            "Instructions as Ghidra's listing prints them, grouped into basic blocks with where each block goes next. Each line carries the instruction's bytes and what the analysis knows about it: the function it calls, the string or data it refers to, a switch's targets, a comment. A switch's targets come by the index into its table, which is the case less what the code subtracts from it before. Where the line names a byte table, as in MSVC's code, the case less that is the place in the byte table, and the byte there is the index. Give `function` for a whole function, or `addr` to start anywhere in code.",
             code::disassemble,
         ),
         on_binary(
@@ -396,6 +396,32 @@ fn changed_lines(old: &mut Binary, new: &mut Binary, pair: &Pair, paired: &FxHas
     Ok(merged)
 }
 
+/// Lists, after `indent`, what the function at `entry` of the earlier build uses in place of other
+/// variables of the same name, which its C shows alike: `most` of it.
+fn write_switched(out: &mut String, found: &recore::diff::Diff, entry: u64, indent: &str, most: usize) -> Result<()> {
+    let switches = found.switched.get(&entry).map_or(&[][..], Vec::as_slice);
+    for Switch { name, before, moved, after } in switches.iter().take(most) {
+        let now = moved.map_or_else(String::new, |moved| format!(" (after: {moved:#x})"));
+        writeln!(out, "{indent}now uses another {name}: {after:#x}, where it used {before:#x}{now}")?;
+    }
+    if switches.len() > most {
+        writeln!(out, "{indent}...{}", cut(most, switches.len(), "variables ", format_args!("`diff` with `function` {entry:#x} and a `limit` shows more")))?;
+    }
+    Ok(())
+}
+
+/// Why two functions are taken for the same one.
+fn paired_by(evidence: Evidence) -> &'static str {
+    match evidence {
+        Evidence::Name => "same name",
+        Evidence::Body => "same code",
+        Evidence::Shape => "the only two with these instructions",
+        Evidence::Callee => "called from the same place",
+        Evidence::Callers => "same callers",
+        Evidence::Order => "same place among its neighbours",
+    }
+}
+
 /// The C of one function before and after, as the lines that went and the lines that came.
 fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, page: Page, timeout: Duration) -> Result<String> {
     /// Unchanged lines shown around a change.
@@ -413,10 +439,12 @@ fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, page: Page,
     let merged = changed_lines(old, new, pair, &paired, timeout, page.from > 1)?;
     let mut out = String::new();
     writeln!(out, "{} -> {}", old.program.label(pair.old), new.program.label(pair.new))?;
+    write_switched(&mut out, &found, pair.old, "", page.usual(USERS_SHOWN).most())?;
     let changed: Vec<usize> = merged.iter().enumerate().filter(|(_, line)| line.0 != ' ').map(|(index, _)| index).collect();
     if changed.is_empty() {
         let how = match pair.change {
             Change::Same => "and so is its code",
+            Change::Variable => "and so is its code but for that",
             Change::Numbers => "though numbers in its code differ that the C does not show",
             Change::Code => "though its instructions differ: the compiler arranged them otherwise",
             Change::Unknown => "but whether its instructions differ is not known: recore could not compare them",
@@ -466,7 +494,8 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     time_limits(new, args.timeout, None)?;
     let mut in_c: FxHashMap<u64, Vec<String>> = FxHashMap::default();
     let mut no_time = 0;
-    for pair in found.pairs.iter().filter(|pair| pair.change == Change::Code).skip(page.from - 1).take(page.most().min(COMPARED)) {
+    let rewritten = |pair: &&Pair| matches!(pair.change, Change::Code | Change::Variable);
+    for pair in found.pairs.iter().filter(rewritten).skip(page.from - 1).take(page.most().min(COMPARED)).filter(|pair| pair.change == Change::Code) {
         if new.out_of_time() {
             no_time += 1;
             continue;
@@ -479,7 +508,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     let (old, new) = (&old.program, &new.program);
     let (old_sizes, new_sizes) = (old.sizes(), new.sizes());
     let size = |sizes: &FxHashMap<u64, u64>, entry: &u64| sizes.get(entry).copied().unwrap_or_default();
-    let changed: Vec<_> = found.pairs.iter().filter(|pair| pair.change == Change::Code).collect();
+    let changed: Vec<_> = found.pairs.iter().filter(rewritten).collect();
     let renumbered: Vec<_> = found.pairs.iter().filter(|pair| pair.change == Change::Numbers).collect();
     let count = |change: Change| found.pairs.iter().filter(|pair| pair.change == change).count();
     let (same, unknown) = (count(Change::Same), count(Change::Unknown));
@@ -502,6 +531,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     };
     // Lists what only the earlier build of a function refers to, and what only the later does.
     let references = |out: &mut String, pair: &Pair| -> Result<()> {
+        write_switched(out, &found, pair.old, "    ", USERS_SHOWN)?;
         let (calls_before, strings_before) = refers(old, pair.old, &|callee| paired.get(&callee).copied());
         let (calls_after, strings_after) = refers(new, pair.new, &|callee| Some(callee));
         for (what, before, after) in [("calls", &calls_before, &calls_after), ("uses", &strings_before, &strings_after)] {
@@ -516,16 +546,10 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         Ok(())
     };
     let (listed, cut_off) = rows(&changed, page, ANSWER / 2, |out, pair| {
-        let how = match pair.evidence {
-            Evidence::Name => "same name",
-            Evidence::Body => "same code",
-            Evidence::Callee => "called from the same place",
-            // Being called from the same places does not make it the same function.
-            Evidence::Callers => "same callers: this function changed, or another took its place",
-            Evidence::Order => "same place among its neighbours",
-        };
+        // Being called from the same places does not make it the same function.
+        let doubt = if pair.evidence == Evidence::Callers { ": this function changed, or another took its place" } else { "" };
         let listed = table_names(new, pair.new).first().map_or_else(String::new, |(_, name)| format!(", listed as {name:?}"));
-        writeln!(out, "{} {} -> {} {}  ({how}{listed})", old.label(pair.old), size(&old_sizes, &pair.old), new.label(pair.new), size(&new_sizes, &pair.new))?;
+        writeln!(out, "{} {} -> {} {}  ({}{doubt}{listed})", old.label(pair.old), size(&old_sizes, &pair.old), new.label(pair.new), size(&new_sizes, &pair.new), paired_by(pair.evidence))?;
         references(out, pair)?;
         if let Some(lines) = in_c.get(&pair.old) {
             for line in lines.iter().take(LINES) {
@@ -558,7 +582,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
             let (before, after) = (numbers(old, &old_slots, pair.old), numbers(new, &new_slots, pair.new));
             let differ: Vec<String> = if before.len() == after.len() { before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, b)| format!("{} -> {}", number(a), number(b))).collect() } else { Vec::new() };
             let listed = differ.iter().take(NUMBERS).cloned().collect::<Vec<_>>().join(", ");
-            writeln!(out, "{} -> {}  {listed}{}", old.label(pair.old), new.label(pair.new), cut(NUMBERS, differ.len(), "", format_args!("`diff` with `function` {:#x} shows the C", pair.old)))?;
+            writeln!(out, "{} -> {}  ({})  {listed}{}", old.label(pair.old), new.label(pair.new), paired_by(pair.evidence), cut(NUMBERS, differ.len(), "", format_args!("`diff` with `function` {:#x} shows the C", pair.old)))?;
             references(out, pair)
         })?;
         writeln!(out, "\nchanged in numbers only, {}{cut_off}: the same instructions with other constants or offsets, as when a structure gained a field or an assertion moved to another line of the source; after each, the numbers that differ, before -> after", renumbered.len())?;
@@ -911,7 +935,7 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
         return format!("vtable of {}", class.name);
     }
     match binary.program.image.section_at(addr) {
-        Some(section) if section.executable => pool_word(binary, addr, depth).unwrap_or_else(|| format!("code in {}", binary.program.site_label(addr))),
+        Some(section) if section.executable => pool_word(binary, addr, depth).or_else(|| table_entry(binary, addr)).unwrap_or_else(|| format!("code in {}", binary.program.site_label(addr))),
         Some(section) => match holding(binary, addr, depth) {
             Some(record) => format!("{} holding {record}", section.name),
             None => section.name.clone(),
@@ -947,6 +971,29 @@ fn pool_word(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
         sites.push(format!("and {more} more"));
     }
     Some(format!("a literal pool word, not code, holding {value:#x}{meaning}, loaded at {}", sites.join(", ")))
+}
+
+/// The jumps that read the jump tables that [`Program::table_entries`] found.
+fn table_jumps(program: &Program, tables: &[(&JumpTable, usize)]) -> Option<String> {
+    let jumps: Vec<String> = tables.iter().map(|(table, _)| format!("{:#x} in {}", table.jump, program.site_label(table.jump))).collect();
+    Some(format!("read by the jump at {}", few(&jumps, USERS_SHOWN, format_args!("`xrefs` of {:#x} lists all", tables.first()?.0.table))))
+}
+
+/// Which entry of a jump table among the code is at `addr`, or which byte of the table of indexes
+/// after one, where it leads, and the jump that reads it.
+fn table_entry(binary: &Binary, addr: u64) -> Option<String> {
+    let program = &binary.program;
+    let tables = program.table_entries(addr);
+    let &(table, index) = tables.first()?;
+    let target = match table.entries().nth(index)? {
+        Some(target) => format!("which leads to {target:#x}"),
+        None => "a case that never happens".into(),
+    };
+    let place = match table.entry_at(addr) {
+        Some(_) => format!("entry {}, from 0, of the jump table at {:#x}, not code", code::number(index), table.table),
+        None => format!("byte {}, from 0, of the byte table at {:#x}, not code, which holds index {} into the jump table at {:#x}", code::number((addr - table.end()) as usize), table.end(), code::number(index), table.table),
+    };
+    Some(format!("{place}, {target}, {}", table_jumps(program, &tables)?))
 }
 
 /// What a pointer-sized slot of data holds.
@@ -1282,6 +1329,8 @@ options! {
         name: Option<String> = json!({ "type": "string", "description": "The same as `function`, by its name or a part of it that only one function has." }),
         from: Option<usize> = schema::from(),
         limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most rows of each of its lists (default {DEFAULT_LIMIT}, or as many as fit).") }),
+        #[serde(default)]
+        sites: bool = json!({ "type": "boolean", "description": "List every call of a function that makes many. Without it each callee is listed once, at its first call, with the number of calls." }),
     }
 }
 
@@ -1294,6 +1343,8 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
     };
     /// Characters of one of the lists, of which the calls, the strings and the globals can be long.
     const LIST: usize = ANSWER / 4;
+    /// Calls up to which each is listed. Of more, a callee is listed once, at its first call.
+    const EACH: usize = 20;
     let page = Page::new(args.from, args.limit)?;
     let body = binary.program.body(entry);
     let mut out = String::new();
@@ -1331,8 +1382,8 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
 
     let unresolved = graph.unresolved_calls.iter().map(|&site| (site, None));
     let calls: Vec<_> = unresolved.chain(body.iter().flat_map(|&(start, end)| binary.program.calls_in(start, end)).map(|call| (call.at, Some(call)))).collect();
-    let (listed, cut) = rows(&calls, page, LIST, |out, &(site, call)| {
-        let Some(call) = call else { return Ok(writeln!(out, "  {site:#x} calls through a register or pointer the analysis could not resolve")?) };
+    let to = |call: Option<&CallSite>| {
+        let Some(call) = call else { return "calls through a register or pointer the analysis could not resolve".to_string() };
         let target = match call.target {
             CallTarget::Function(target) => binary.program.label(target),
             CallTarget::Import(slot) => binary.program.import_name(slot).unwrap_or("?").to_string(),
@@ -1342,9 +1393,24 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
             Some(send) => format!("{}{}", send.label(), send.implementation.map_or_else(String::new, |method| format!(", implemented only by {}", binary.program.label(method)))),
             None => target,
         };
-        Ok(writeln!(out, "  {site:#x} {} {target}", if call.tail { "tail-calls" } else { "calls" })?)
-    })?;
-    writeln!(out, "calls{cut}:")?;
+        format!("{} {target}", if call.tail { "tail-calls" } else { "calls" })
+    };
+    let each = args.sites || calls.len() <= EACH;
+    let mut listed: Vec<(u64, String, usize)> = Vec::new();
+    let mut first: FxHashMap<String, usize> = FxHashMap::default();
+    for &(site, call) in &calls {
+        let to = to(call);
+        match first.get(&to).filter(|_| !each) {
+            Some(&index) => listed[index].2 += 1,
+            None => {
+                first.insert(to.clone(), listed.len());
+                listed.push((site, to, 1));
+            }
+        }
+    }
+    let grouped = if listed.len() < calls.len() { format!(", {} in all, `sites` lists each", calls.len()) } else { String::new() };
+    let (listed, cut) = rows(&listed, page, LIST, |out, (site, to, count)| Ok(writeln!(out, "  {site:#x} {to}{}", if *count > 1 { format!(", {count} times") } else { String::new() })?))?;
+    writeln!(out, "calls{grouped}{cut}:")?;
     out += &listed;
     if let Some(next) = binary.program.function(entry).and_then(|function| function.runs_on) {
         writeln!(out, "  runs on into {}, which returns for both", binary.program.label(next))?;
@@ -1368,7 +1434,10 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
             .filter(|(_, at)| !at.is_empty())
             .map(|(how, at)| format!("{how} {}", sites(**addr, at)))
             .collect();
-        Ok(writeln!(out, "  {addr:#x} {}: {}", describe(binary, **addr), uses.join("; "))?)
+        // A function that reads a table is after all of it, not its first entry.
+        let tables = binary.program.table_entries(**addr);
+        let table = table_jumps(&binary.program, &tables).filter(|_| tables[0].0.table == **addr).map(|jumps| format!("jump table, {jumps}"));
+        Ok(writeln!(out, "  {addr:#x} {}: {}", table.unwrap_or_else(|| describe(binary, **addr)), uses.join("; "))?)
     })?;
     writeln!(out, "globals{cut}:")?;
     out += &listed;
@@ -1528,7 +1597,7 @@ options! {
         function: Option<String> = json!({ "type": "string", "description": "The same as `functions` with one." }),
         #[serde(default)]
         addresses: bool = json!({ "type": "boolean", "description": "Print before each line of C the address of the instruction it came from, to match a line with what `xrefs`, `disassemble` and `comment` say about an address." }),
-        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given. For a word of a 32-bit ARM literal pool, the lines are those that load it"),
+        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given. For a word of a literal pool or a jump table among the code, the lines are those that load it"),
         from: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": "The line of one function's C to start at, where an earlier answer stopped." }),
         limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most lines of C to show of each function (default as many as fit an answer of {ANSWER} characters, which says what it leaves out).") }),
         timeout: Option<f64> = json!({ "type": "number", "exclusiveMinimum": 0, "description": "Seconds each function may take (default 30)." }),
@@ -1624,8 +1693,12 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     }
     ensure!(!functions.is_empty(), "`decompile` needs at least one function, or `around`");
     let timeout = time_limits(binary, args.timeout, args.deadline)?;
-    // A word of a literal pool, which is in no function, stands for the code that loads it.
-    let loads = |addr: u64| -> Vec<u64> { binary.program.pool_loads(addr).into_iter().map(|(load, _)| load).collect() };
+    // A word of a literal pool or of a jump table, which is in no function, stands for the code
+    // that loads it.
+    let loads = |addr: u64| -> Vec<u64> {
+        let pool = binary.program.pool_loads(addr).into_iter().map(|(load, _)| load);
+        pool.chain(binary.program.table_entries(addr).into_iter().map(|(table, _)| table.jump)).collect()
+    };
     let entry_and_word = |function: &String| {
         let code = resolve_code(binary, function)?;
         Ok(loads(code).first().map_or((code, None), |&load| (binary.program.function_at(load).unwrap_or(load), Some(code))))
@@ -1637,6 +1710,8 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
 
     /// What is left of an answer, in characters, for a function still to be worth beginning.
     const LEAST: usize = 2_000;
+    /// The characters of one function's C from which on the answer names the way to a part of it.
+    const LONG: usize = 5_000;
     /// Names of no function that are told why, and the others that are named.
     const REASONS: usize = 5;
     // The smallest first, so that one that takes all the time or room there is costs no other.
@@ -1723,6 +1798,9 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
         }
     }
     let mut out = answers.concat();
+    if near.is_none() && page.from == 1 && answers.iter().any(|answer| answer.len() > LONG) {
+        writeln!(out, "// `around` with an address in a long function, such as that of a call or a reference, shows only the C near it")?;
+    }
     if !left_out.is_empty() {
         left_out.sort_unstable();
         let again: Vec<String> = left_out.iter().map(|&index| functions[index].clone()).collect();

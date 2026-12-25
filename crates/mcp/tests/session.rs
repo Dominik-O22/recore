@@ -93,14 +93,34 @@ fn an_answer_stays_readable_and_tells_how_to_get_the_rest() {
     assert!(client.tool("strings", json!({ "limit": 0 })).unwrap_err().contains("`limit` is at least 1"));
     // The function that lists every rule of the decompiler, with thousands of calls and lines of C.
     let long = "ActionDatabase::universalAction";
-    let function = client.tool("function", json!({ "name": long })).unwrap();
+    let function = client.tool("function", json!({ "name": long, "sites": true })).unwrap();
     // How many calls fit depends on how long the names are that this binary's compiler left.
     let calls = |text: &str| goes_on(text.lines().find(|line| line.starts_with("calls (")).unwrap());
     let from = calls(&function).unwrap();
     assert!(function.len() < READABLE && from > 1 && function.contains(&format!("\ncalls ({} of ", from - 1)), "{function}");
-    let next = client.tool("function", json!({ "name": long, "from": from })).unwrap();
+    let next = client.tool("function", json!({ "name": long, "sites": true, "from": from })).unwrap();
     let after = calls(&next).unwrap();
     assert!(after > from && next.contains(&format!("\ncalls ({from} to {} of ", after - 1)), "{next}");
+    // Without `sites` a callee is one line, and the calls add up to as many.
+    let grouped = client.tool("function", json!({ "name": long, "limit": 1_000_000 })).unwrap();
+    let all = client.tool("function", json!({ "name": long, "limit": 1_000_000, "sites": true })).unwrap();
+    let called = |text: &str| -> Vec<(String, usize)> {
+        let lines = text.lines().skip_while(|line| !line.starts_with("calls")).skip(1).take_while(|line| line.starts_with("  "));
+        lines.map(|line| line.trim_start().split_once(' ').unwrap().1).map(|callee| match callee.strip_suffix(" times").and_then(|callee| callee.rsplit_once(", ")) {
+            Some((callee, times)) => (callee.to_string(), times.parse().unwrap()),
+            None => (callee.to_string(), 1),
+        }).collect()
+    };
+    let mut expected: Vec<(String, usize)> = Vec::new();
+    for (callee, _) in called(&all) {
+        match expected.iter_mut().find(|(seen, _)| *seen == callee) {
+            Some((_, count)) => *count += 1,
+            None => expected.push((callee, 1)),
+        }
+    }
+    assert!(expected.iter().any(|&(_, count)| count > 1));
+    assert_eq!(called(&grouped), expected);
+    assert!(grouped.contains(&format!("\ncalls, {} in all, `sites` lists each:\n", called(&all).len())), "{grouped}");
     for pcode in [false, true] {
         let listing = client.tool("disassemble", json!({ "function": long, "pcode": pcode })).unwrap();
         assert!(listing.len() < READABLE && listing.lines().last().unwrap().contains(" shown; continue with addr 0x"), "{listing}");
@@ -138,7 +158,11 @@ fn several_functions_share_an_answer() {
     let entry = client.entry();
     let text = client.tool("decompile", json!({ "functions": [long, entry], "timeout": 120.0 })).unwrap();
     assert!(text.len() < 25_000 && text.contains(" goes on)\n"), "{text}");
-    assert!(text.rsplit("\n// ").next().unwrap().starts_with(&entry), "{text}");
+    let (functions, hint) = text.trim_end().rsplit_once("\n// ").unwrap();
+    assert!(functions.rsplit("\n// ").next().unwrap().starts_with(&entry), "{text}");
+    assert!(hint.starts_with("`around` with an address in a long function"), "{text}");
+    let short = client.tool("decompile", json!({ "functions": [entry] })).unwrap();
+    assert!(!short.contains("`around`"), "{short}");
     let listed = client.tool("functions", json!({ "sort": "size", "limit": 2_000 })).unwrap();
     let many: Vec<&str> = listed.lines().rev().take(60).map(|line| line.split(' ').next().unwrap()).collect();
     let text = client.tool("decompile", json!({ "functions": many, "timeout": 120.0 })).unwrap();
@@ -427,7 +451,7 @@ fn a_function_changed_in_numbers_only_shows_the_numbers() {
     // and on line 1009 in the other.
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data");
     let diff = Client::start().tool("diff", json!({ "path": format!("{data}/lines.elf"), "to": format!("{data}/lines-moved.elf") })).unwrap();
-    assert!(diff.contains("\n0x1160 -> 0x1160  0x3e9 -> 0x3f1\n\n"), "{diff}");
+    assert!(diff.contains("\n0x1160 -> 0x1160  (called from the same place)  0x3e9 -> 0x3f1\n\n"), "{diff}");
     // With another text for the assertion too, that comes under the numbers.
     let mut reworded = std::fs::read(format!("{data}/lines-moved.elf")).unwrap();
     let at = reworded.windows(9).position(|text| text == b"value > 0").unwrap();
@@ -436,7 +460,24 @@ fn a_function_changed_in_numbers_only_shows_the_numbers() {
     std::fs::write(&path, reworded).unwrap();
     let diff = Client::start().tool("diff", json!({ "path": format!("{data}/lines.elf"), "to": path })).unwrap();
     std::fs::remove_file(&path).unwrap();
-    assert!(diff.contains("\n0x1160 -> 0x1160  0x3e9 -> 0x3f1\n    no longer uses \"value > 0\"\n    now uses \"value > 1\"\n\n"), "{diff}");
+    assert!(diff.contains("\n0x1160 -> 0x1160  (called from the same place)  0x3e9 -> 0x3f1\n    no longer uses \"value > 0\"\n    now uses \"value > 1\"\n\n"), "{diff}");
+}
+
+#[test]
+fn a_function_that_switches_to_a_variable_of_the_same_name_is_a_change() {
+    // Two static variables are called `count`, and the C of `next` reads the same with either.
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    let mut client = Client::start();
+    let mut diff = |to: &str, function: Option<&str>| client.tool("diff", json!({ "path": format!("{data}/alike.elf"), "to": format!("{data}/{to}"), "function": function })).unwrap();
+    let switched = diff("alike-switched.elf", None);
+    assert!(switched.starts_with("4 functions before, 4 after: 3 the same, 1 changed, 0 removed, 0 added\n"), "{switched}");
+    let line = "now uses another count: 0x403034, where it used 0x403030 (after: 0x403030)";
+    assert!(switched.contains(&format!("(same name)\n    {line}\n\n")), "{switched}");
+    let next = diff("alike-switched.elf", Some("next"));
+    assert!(next.contains(&format!("\n{line}\nthe C is the same line for line, and so is its code but for that\n")), "{next}");
+    // Both variables change places, and each function still uses its own.
+    let moved = diff("alike-moved.elf", None);
+    assert!(moved.starts_with("4 functions before, 4 after: 4 the same, 0 changed, 0 removed, 0 added\n"), "{moved}");
 }
 
 #[test]
@@ -459,16 +500,55 @@ fn a_literal_pool_word_leads_to_the_code_that_loads_it() {
     // STR R1, [R0]; BX LR; then the pool at 0x10 and 0x14, and the text at 0x18.
     let code = b"\x00\x10\x00\x20\x09\x00\x00\x00\x01\x48\x02\x49\x01\x60\x70\x47\x00\x00\x00\x20\x18\x00\x00\x00Host\0\0\0\0";
     let dir = edits_dir();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("code.bin"), code).unwrap();
-    std::fs::write(dir.join("image.toml"), format!("machine = \"cortex-m\"\n[[region]]\nfile = \"code.bin\"\noffset = 0\nlength = {}\naddress = 0\nexecutable = true\n", code.len())).unwrap();
-    let path = dir.join("image.toml");
+    let path = cortex_m(&dir, code);
     let mut client = Client::start_in(&dir.join("edits"));
     let near = client.tool("decompile", json!({ "path": path, "around": "0x14" })).unwrap();
     assert!(near.starts_with("// 0x14: a literal pool word, not code, holding 0x18 (string \"Host\"), loaded at 0xa in 0x8\n// 0x8 ("), "{near}");
     assert!(near.contains("0x18;\n"), "{near}");
     let users = client.tool("xrefs", json!({ "path": path, "addr": "0x14" })).unwrap();
     assert!(users.ends_with("1 references\n0xa in 0x8 loads it\n"), "{users}");
+    drop(client);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A layout file in `dir` for `code`, a Cortex-M image loaded at 0.
+fn cortex_m(dir: &std::path::Path, code: &[u8]) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("code.bin"), code).unwrap();
+    let path = dir.join("image.toml");
+    std::fs::write(&path, format!("machine = \"cortex-m\"\n[[region]]\nfile = \"code.bin\"\noffset = 0\nlength = {}\naddress = 0\nexecutable = true\n", code.len())).unwrap();
+    path
+}
+
+/// The stack pointer and the reset handler, 8: CMP R0, #5; BHI 0x22; TBB [PC, R0]; its table at
+/// 0x10, for the cases 0 to 5; then at 0x16, 0x1a and 0x1e MOVS R0, #1, #2 and #3, each with
+/// BX LR, and at 0x22, the default and the cases 1 and 4, MOVS R0, #0; BX LR.
+#[rustfmt::skip]
+const SWITCH: [u8; 0x26] = [
+    0x00, 0x10, 0x00, 0x20, 0x09, 0x00, 0x00, 0x00, 0x05, 0x28, 0x0a, 0xd8, 0xdf, 0xe8, 0x00, 0xf0,
+    0x03, 0x09, 0x05, 0x05, 0x09, 0x07,
+    0x01, 0x20, 0x70, 0x47, 0x02, 0x20, 0x70, 0x47, 0x03, 0x20, 0x70, 0x47, 0x00, 0x20, 0x70, 0x47,
+];
+
+#[test]
+fn an_entry_of_a_switch_table_leads_to_its_switch() {
+    let dir = edits_dir();
+    let path = cortex_m(&dir, &SWITCH);
+    let mut client = Client::start_in(&dir.join("edits"));
+    let near = client.tool("decompile", json!({ "path": path, "around": "0x11" })).unwrap();
+    assert!(near.starts_with("// 0x11: entry 1, from 0, of the jump table at 0x10, not code, which leads to 0x22, read by the jump at 0xc in 0x8\n// 0x8 ("), "{near}");
+    assert!(near.contains("switch("), "{near}");
+    drop(client);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_switch_lists_its_targets_by_index() {
+    let dir = edits_dir();
+    let path = cortex_m(&dir, &SWITCH);
+    let mut client = Client::start_in(&dir.join("edits"));
+    let listing = client.tool("disassemble", json!({ "path": path, "function": "0x8" })).unwrap();
+    assert!(listing.contains("; switch by index 0: 0x16, 2-3: 0x1a, 5: 0x1e, others up to 5: 0x22, table at 0x10\n"), "{listing}");
     drop(client);
     std::fs::remove_dir_all(&dir).unwrap();
 }

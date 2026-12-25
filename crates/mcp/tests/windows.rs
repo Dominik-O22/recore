@@ -1,6 +1,7 @@
 //! `run` on a 32-bit Windows program: the stand-ins for the system functions the MSVC C runtime
 //! calls, and a run that starts from a snapshot of a process. The program is written here, a PE
-//! of hand-assembled functions that import what they test.
+//! of hand-assembled functions that import what they test. One of them is a switch as MSVC compiles
+//! it, for the tools that tell of its tables.
 
 mod common;
 
@@ -130,7 +131,19 @@ fn functions() -> Vec<(&'static str, Vec<u8>)> {
         // FEMMS, an AMD instruction the run has no meaning for, and a function that calls it.
         ("femms", vec![0x0f, 0x0e, RET]),
         ("calls_femms", vec![0x90, 0xe8, 0xf7, 0xff, 0xff, 0xff, RET]),
+        ("switch", switch(0)),
     ]
+}
+
+/// A switch as MSVC compiles one with few targets for its cases, at `at`: MOV EAX, [ESP+4];
+/// SUB EAX, 8; CMP EAX, 5; JA the default; MOVZX EAX, byte ptr [EAX + bytes];
+/// JMP [EAX*4 + table]; then three targets and the default, each MOV EAX, #n and RET; the table,
+/// whose gaps the third target fills; and the bytes.
+fn switch(at: u64) -> Vec<u8> {
+    let returns = |value: u8| vec![0xb8, value, 0, 0, 0, RET];
+    let table = [0x1a, 0x26, 0x20, 0x26].map(|target| le(at + target)).concat();
+    let head = [&[0x8b, 0x44, 0x24, 0x04, 0x83, 0xe8, 0x08, 0x83, 0xf8, 0x05, 0x77, 0x20, 0x0f, 0xb6, 0x80][..], &le(at + 0x42), &[0xff, 0x24, 0x85], &le(at + 0x32)].concat();
+    [head, returns(1), returns(2), returns(3), returns(0), table, vec![0, 1, 2, 3, 0, 2]].concat()
 }
 
 /// The address of each function in `.text`, after the entry, which calls them all.
@@ -149,8 +162,8 @@ fn layout() -> (Vec<u8>, Vec<(&'static str, u64)>) {
         text.extend((addr.wrapping_sub(from) as u32).to_le_bytes());
     }
     text.push(RET);
-    for (_, code) in functions {
-        text.extend(code);
+    for ((name, code), &(_, addr)) in functions.into_iter().zip(&placed) {
+        text.extend(if name == "switch" { switch(addr) } else { code });
     }
     (text, placed)
 }
@@ -446,4 +459,17 @@ fn coverage_lists_what_a_run_would_stop_on_without_running() {
     assert_eq!(called, format!("a run stops on 1 of the 5 instructions of {inside} and the functions it reaches, 2 in all, if it reaches them:\n  FEMMS: the processor operation FastExitMediaState is not run, 1 at {}\n", program.addr("femms")));
     let clock = program.run("clock", json!({ "coverage": true }));
     assert!(clock.contains("  the run called GetTickCount, which answers only with `ticks`, 1 at "), "{clock}");
+}
+
+#[test]
+fn a_switch_names_the_byte_table_its_index_is_read_from() {
+    let mut program = Program::new();
+    let at = program.functions.iter().find(|(name, _)| *name == "switch").unwrap().1;
+    let listing = program.client.tool("disassemble", json!({ "path": program.path, "function": program.addr("switch") })).unwrap();
+    // The target that fills the gaps is not the default, at 0x2c, so the line says how far it goes.
+    let line = format!("; switch by index read from the byte table at {:#x}, 0: {:#x}, 2: {:#x}, others up to 3: {:#x}, table at {:#x}\n", at + 0x42, at + 0x1a, at + 0x20, at + 0x26, at + 0x32);
+    assert!(listing.contains(&line), "{listing}");
+    let near = program.client.tool("decompile", json!({ "path": program.path, "around": format!("{:#x}", at + 0x47) })).unwrap();
+    let byte = format!("// {:#x}: byte 5, from 0, of the byte table at {:#x}, not code, which holds index 2 into the jump table at {:#x}, which leads to {:#x}, read by the jump at {:#x} in {at:#x}\n// {at:#x} (", at + 0x47, at + 0x42, at + 0x32, at + 0x20, at + 0x13);
+    assert!(near.starts_with(&byte), "{near}");
 }
