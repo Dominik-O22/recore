@@ -244,10 +244,10 @@ fn switches(old: &Program, new: &Program, pairs: &[Pair]) -> BTreeMap<u64, Vec<S
         by_function
     };
     let (mut before, mut after) = (uses(old, &names_before), uses(new, &names_after));
-    // In a pair of which only one uses any, none took the place of another. The weaker evidence
-    // may pair two functions that differ in nothing but the variable they use, crosswise.
-    let certain = |pair: &&Pair| matches!(pair.evidence, Evidence::Name | Evidence::Body | Evidence::Callee);
-    let used: Vec<(&Pair, Vec<u64>, Vec<u64>)> = pairs.iter().filter(certain).filter_map(|pair| Some((pair, before.remove(&pair.old)?, after.remove(&pair.new)?))).collect();
+    // In a pair of which only one uses any, none took the place of another. All evidence but the
+    // name may pair two functions that differ in nothing but the variable they use, crosswise.
+    let named = pairs.iter().filter(|pair| pair.evidence == Evidence::Name);
+    let used: Vec<(&Pair, Vec<u64>, Vec<u64>)> = named.filter_map(|pair| Some((pair, before.remove(&pair.old)?, after.remove(&pair.new)?))).collect();
 
     // Use by use, which variable of the new build stands where one of the old did, in a function
     // whose instructions did not change.
@@ -458,21 +458,25 @@ mod tests {
     }
 
     #[test]
-    fn functions_paired_by_order_do_not_say_which_variable_is_which() {
-        // Two source files, each with a static `count`, a static function that reads it and a
-        // named one that sets it. The linker of the later build put the two that read it, alike
-        // but for the variable, the other way round.
-        let build = |read: [u64; 2]| {
+    fn only_functions_paired_by_name_say_which_variable_is_which() {
+        // Two source files, each with a static `count`, a static function that reads it and calls
+        // another that reads it, and a named one that sets it. The linker of the later build put
+        // the static ones, alike but for the variable, the other way round.
+        let build = |counts: [u64; 2], extra: &[Option<&str>]| {
+            let names: Vec<_> = [None, None, Some("set_a"), None, None].iter().chain(extra).chain(&[Some("set_b")]).copied().collect();
             // mov eax, [rip]; ret
-            let Program { mut image, mut analysis, .. } = program(Machine::X86_64, [0x8B, 5, 0, 0, 0, 0, 0xC3, 0xCC].repeat(4));
+            let Program { mut image, mut analysis, .. } = program(Machine::X86_64, [0x8B, 5, 0, 0, 0, 0, 0xC3, 0xCC].repeat(names.len()));
             let main = analysis.functions[0].clone();
-            analysis.functions = [None, None, Some("set_a"), Some("set_b")].into_iter().zip((0..).step_by(8)).map(|(name, addr)| AnalyzedFunction { addr, ranges: vec![(addr, addr + 7)], name: name.map(Into::into), ..main.clone() }).collect();
+            let last = names.len() as u64 * 8 - 8;
+            analysis.functions = names.into_iter().zip((0..).step_by(8)).map(|(name, addr)| AnalyzedFunction { addr, ranges: vec![(addr, addr + 7)], name: name.map(Into::into), ..main.clone() }).collect();
+            analysis.calls = [(0, 0x18), (8, 0x20)].map(|(at, to)| CallSite { at, target: CallTarget::Function(to), noreturn: false, tail: false, conditional: false }).to_vec();
             image.symbol_names.extend([(0x100, "count".into()), (0x104, "count".into())]);
-            analysis.data_refs = [read[0], read[1], 0x100, 0x104].into_iter().zip((0..).step_by(8)).map(|(to, from)| DataRef { from, to, access: true }).collect();
+            analysis.data_refs = [(0, counts[0]), (8, counts[1]), (0x10, 0x100), (0x18, counts[0]), (0x20, counts[1]), (last, 0x104)].map(|(from, to)| DataRef { from, to, access: true }).to_vec();
             Program::new(image, analysis)
         };
-        let found = diff(&build([0x100, 0x104]), &build([0x104, 0x100]));
-        assert_eq!(found.pairs[0].evidence, Evidence::Order);
+        // One function more among those called, so that their order does not pair them.
+        let found = diff(&build([0x100, 0x104], &[]), &build([0x104, 0x100], &[None]));
+        assert_eq!([0, 1, 3, 4].map(|index| found.pairs[index].evidence), [Evidence::Order, Evidence::Order, Evidence::Callee, Evidence::Callee]);
         assert_eq!(found.switched, BTreeMap::new());
     }
 

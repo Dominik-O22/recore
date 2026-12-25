@@ -27,7 +27,7 @@ struct Hash(u64);
 
 impl Hash {
     fn new() -> Hash {
-        Hash(0xcbf2_9ce4_8422_2325)
+        Hash(SEED)
     }
     fn feed(&mut self, byte: u8) {
         self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
@@ -132,11 +132,12 @@ pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64,
     found
 }
 
-/// What a hash starts as. Not zero, which [`feed`] leaves as it is when it takes in a zero, so that
-/// code would hash as the same without the `add [rax], al` it starts with, two zero bytes.
-/// AArch64 starts at zero all the same: the tables of library functions were built so, and its zero
-/// word is no instruction a function starts with.
-const SEED: u64 = 1;
+/// What a hash starts as, the offset basis of FNV-1a. A hash of zero stays zero when [`feed`] takes
+/// in a zero, so code would hash as the same with one `add [rax], al` more, two zero bytes. From
+/// zero that holds for the code's start, and from a small number for what follows an instruction of
+/// a few bytes. AArch64 starts at zero all the same: the tables of library functions were built so,
+/// and its zero word is no instruction a function starts with.
+const SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// Takes one more value into a hash: one multiplication, and a rotation that carries high bits
 /// back into the low ones.
@@ -965,10 +966,11 @@ mod tests {
     }
 
     #[test]
-    fn x86_hashes_keep_leading_zeros_and_where_branches_go() {
+    fn x86_hashes_keep_zeros_and_where_branches_go() {
         let hashes = |code: &[u8]| x86(64, code, &FxHashMap::default(), 0x1000, 0x1000 + code.len() as u64, None, None).unwrap();
-        // ret, and the same after add [rax], al, which is two zero bytes.
+        // add [rax], al, which is two zero bytes: before a ret, and between and [rax], al and it.
         assert_ne!(hashes(&[0xC3]).1, hashes(&[0, 0, 0xC3]).1);
+        assert_ne!(hashes(&[0x20, 0, 0xC3]).1, hashes(&[0x20, 0, 0, 0, 0xC3]).1);
         // je past one of the two inc eax or past both, inside the function.
         let (one, both) = (hashes(&[0x74, 2, 0xFF, 0xC0, 0xFF, 0xC0, 0xC3]), hashes(&[0x74, 4, 0xFF, 0xC0, 0xFF, 0xC0, 0xC3]));
         assert!(one.0 != both.0 && one.1 != both.1);
