@@ -5,6 +5,7 @@
 //   clang $F module-btf.c -o module-btf.o && pahole -J --btf_base=kernel.btf module-btf.o
 //   llvm-strip --strip-debug --keep-section=.BTF module-btf.o
 //   llvm-objcopy --redefine-sym state_show_2=state_show module-btf.o
+// The same for x86_64-linux-gnu, up to the renaming, makes module-btf-x86.o.
 struct platform_device {
     const char *name;
     int id;
@@ -41,6 +42,7 @@ int request(struct platform_device **pdevs, unsigned long flags) { return pdevs[
 void *parent(struct device *dev) { return dev->parent; }
 int locked(rwlock_t *lock, fmode_t mode) { return lock->owner && mode; }
 _Bool bytes(size_t length, unsigned char byte) { return length == byte; }
+int half(unsigned short value, short bits, unsigned long long flags) { return value + bits + flags; }
 struct kobject { const char *name; };
 long shown(struct kobject *kobj, struct kobj_attribute *attr) { return attr->mode + *kobj->name; }
 #else
@@ -97,6 +99,20 @@ struct gauge {
 };
 _Bool gauge_ready(struct gauge *gauge) { return gauge->ready; }
 int gauge_poll(struct gauge *gauge) { return gauge->poll(gauge) ? 3 : 4; }
+
+// The module says no size of the last four types. The function reads a byte of the first, two of the
+// next, a bit of the third, and two bytes of the last, of which `widget_free` hands on all eight.
+void widget_request(struct widget *widget, char request, unsigned short value, short flags, unsigned long at) {
+    widget->steps[0] = request;
+    widget->steps[1] = value;
+    if (flags & 8) widget->steps[2] = (unsigned short)at;
+}
+
+// One bit is all that is read of the flags, and the highest of a byte. x86-64 tests a byte's sign.
+__attribute__((noinline)) void widget_flag(struct widget *widget, unsigned long long flags) {
+    if (flags & 0x80) widget->brightness = 1;
+}
+void widget_flags(struct widget *widget) { widget_flag(widget, 0x12380); }
 
 int (*const probes[])(struct platform_device *) __attribute__((used)) = {widget_probe};
 int (*const modes[])(struct device *) __attribute__((used)) = {widget_mode};
