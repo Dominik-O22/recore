@@ -260,8 +260,12 @@ public:
   /// recore: whether \e op is the load of an atomic operation, whose value another processor may
   /// have changed. A CALLOTHER from the same instruction stands before it: see Heritage::guardAtomicLoads.
   virtual bool isAtomicLoad(const PcodeOp *op) const { return false; }
+  /// recore: whether \e op is such a load of a global. What it gives has a variable of its own, since
+  /// the global's name would read as a second load.
+  bool isAtomicLoadOfGlobal(const PcodeOp *op) const {
+    return op->code() == CPUI_COPY && op->getIn(0)->isPersist() && isAtomicLoad(op); }
   /// recore: whether \e op is a CALLOTHER that stands for code outside the function, such as the
-  /// kernel's handler of a trap, which may read what a call may: see Heritage::guardOtherCode.
+  /// kernel's handler of a trap or the hypervisor, which may read what a call may: see Heritage::guardOtherCode.
   virtual bool runsOtherCode(const PcodeOp *op) const { return false; }
   /// recore: whether \e op is a CALLOTHER after which the function does not go on.
   virtual bool neverReturns(const PcodeOp *op) const { return false; }

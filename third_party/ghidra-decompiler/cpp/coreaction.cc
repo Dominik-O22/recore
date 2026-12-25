@@ -3241,7 +3241,7 @@ int4 ActionMarkExplicit::baseExplicit(Varnode *vn,int4 maxref)
       return -1;		// INSERT output is explicit unless it is immediately used by STORE
   }
 
-  if (def->code() == CPUI_LOAD && !staysWithAtomicStore(def)) return -1;	// recore
+  if ((def->code() == CPUI_LOAD || def->getParent()->getFuncdata()->getArch()->isAtomicLoadOfGlobal(def)) && !staysWithAtomicStore(def)) return -1;	// recore
 
   if (def->code() == CPUI_PTRSUB) { // A dereference
     Varnode *basevn = def->getIn(0);

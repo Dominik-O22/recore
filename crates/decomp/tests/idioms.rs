@@ -185,3 +185,24 @@ fn a_trap_that_may_be_something_else_keeps_its_text() {
     assert!(says(&c, "SoftwareBreakpoint(0x800,") && !says(&c, "BUG()") && !says(&c, "WARN()"), "{c:#?}");
     assert!(says(&decompiled("checks_no_call"), "SoftwareBreakpoint(0x8228,"));
 }
+
+#[test]
+fn a_hypercall_takes_its_arguments_and_gives_its_results() {
+    let c = decompiled("hypercall");
+    let body = ["iVar1 = CallHyperVisor(0,0x1b,0);", "uVar2 = smccc_result(1);", "if (iVar1 == 0) {", "return uVar2;", "}", "return 0xffffffffffffffea;", "}"];
+    assert_eq!(c[4..], body);
+    let c = decompiled("hypercall_after_scratch");
+    assert!(says(&c, "CallHyperVisor(0,0x1b,&param_1->field_0x8->field_0x10);"), "{c:#?}");
+}
+
+#[test]
+fn a_hypercall_may_read_and_write_a_buffer() {
+    let c = decompiled("hypercall_with_buffer");
+    assert!(says(&c, "auStack_8[0] = 5;") && says(&c, "return auStack_8[0];"), "{c:#?}");
+}
+
+#[test]
+fn what_an_atomic_operation_loads_from_a_global_has_a_variable() {
+    let c = decompiled("lock_global");
+    assert!(says(&c, "iVar1 = users;") && says(&c, "if (iVar1 == 0) {") && says(&c, "wait_for_lock(iVar1,"), "{c:#?}");
+}

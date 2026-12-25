@@ -108,12 +108,15 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `/* atomic with its load */` after the store. `ActionMarkExplicit::baseExplicit` in
   `cpp/coreaction.cc` gives the loaded value a variable unless it goes into the store alone:
   printed in place, a comparison of it with an earlier read of the same location would have the
-  same text on both sides. Marked with `recore:` comments.
+  same text on both sides. `Architecture::isAtomicLoadOfGlobal` keeps `RulePropagateCopy` in
+  `cpp/ruleaction.cc` and `Merge::mergeOpcode` and `Merge::mergeAdjacent` in `cpp/merge.cc` from
+  putting a global in the place of what was loaded from it. Marked with `recore:` comments.
 
 - `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
   `AncestorRealistic::enterNode`: a register that an idiom used, such as the status of an
   exclusive store, holds nothing that a call takes or the function returns, once
-  `crates/decomp` has folded the idiom away. The virtual method says no in the engine. Marked
+  `crates/decomp` has folded the idiom away. The same goes for what an `hvc` or `smc` returns in
+  `x1` to `x3` when no other instruction reads it. The virtual method says no in the engine. Marked
   with `recore:` comments.
 
 - `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/flow.cc`,
@@ -121,7 +124,8 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `crates/decomp` folds the check of a stack canary, with its call to `__stack_chk_fail`, into one
   `CALLOTHER`, and a trap, such as that of a kernel's `BUG()` or `WARN()`, into another. As a call
   does, each may read the globals and the variables on the stack whose address is taken, by an
-  `INDIRECT` there. Without it the engine removes the stores that only that code can read. After
+  `INDIRECT` there. Without it the engine removes the stores that only that code can read. An
+  `hvc` and an `smc` count as such code too, since the other side may read and write memory. After
   an operation that never returns, `FlowInfo::xrefControlFlow` ends the path, as it does after
   such a call. The two virtual methods say no in the engine. `UserOpManage::registerOp` in
   `cpp/userop.hh` is public, so that `crates/decomp` can give the canary a type. Marked with

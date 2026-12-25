@@ -396,6 +396,64 @@
 1:	bl	__stack_chk_fail
 	.size hands_on, . - hands_on
 
+	// The result of a hypercall is not what `x0` held before it, and nothing reads `x2`.
+	function hypercall
+	mov	w0, #27
+	mov	x1, xzr
+	hvc	#0
+	cbnz	x0, 1f
+	mov	x0, x1
+	ret
+1:	mov	x0, #-22
+	ret
+	.size hypercall, . - hypercall
+
+	// `x4` only helps to compute `x1`, and `x5` holds something for later.
+	function hypercall_after_scratch
+	ldr	x4, [x0, #8]
+	mov	w5, #99
+	add	x1, x4, #16
+	mov	w0, #27
+	hvc	#0
+	str	w5, [x4]
+	ret
+	.size hypercall_after_scratch, . - hypercall_after_scratch
+
+	// The hypervisor writes its answer to a buffer.
+	function hypercall_with_buffer
+	sub	sp, sp, #16
+	mov	w9, #5
+	str	w9, [sp, #8]
+	add	x1, sp, #8
+	mov	w0, #27
+	hvc	#0
+	ldr	w0, [sp, #8]
+	add	sp, sp, #16
+	ret
+	.size hypercall_with_buffer, . - hypercall_with_buffer
+
+	// Like `queued_spin_lock` of a global.
+	function lock_global
+	adrp	x8, users
+	add	x8, x8, :lo12:users
+	mov	w10, wzr
+	mov	w11, #1
+	prfm	pstl1strm, [x8]
+1:	ldaxr	w0, [x8]
+	eor	w9, w0, w10
+	cbnz	w9, 2f
+	stxr	w9, w11, [x8]
+	cbnz	w9, 1b
+2:	cbnz	w0, 3f
+	ret
+3:	b	wait_for_lock
+	.size lock_global, . - lock_global
+
+	function wait_for_lock
+	str	w0, [x1]
+	ret
+	.size wait_for_lock, . - wait_for_lock
+
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps
 	.type cpu_hwcaps, %object

@@ -240,6 +240,10 @@ class SectionImage : public LoadImage {
   // Instructions that read as one of OPERATIONS, and the index the engine knows the first by.
   unordered_map<uint64_t, pair<uint4, uint32_t>> operations;
   uint4 first_operation = 0;
+  // The engine's operations for arm64's `hvc` and `smc`, and the registers `x0` to `x7`. They hold
+  // the arguments, and the first four then the results. Empty for other processors.
+  vector<uintb> monitor_calls;
+  VarnodeData monitor_registers[8];
   // The loads and the stores that atomic operations are made of.
   unordered_set<uint64_t> atomic_loads, atomic_stores;
   // The registers that instructions of an idiom leave without a value of the program's.
@@ -342,6 +346,18 @@ class SectionImage : public LoadImage {
       if (sec.readonly && !sec.data.empty()) list.insertRange(space, sec.addr, sec.end() - 1);
   }
 
+  bool is_monitor_call(uintb operation) const {
+    return std::find(monitor_calls.begin(), monitor_calls.end(), operation) != monitor_calls.end();
+  }
+
+  // The instruction at `at`, or 0 where the file has none.
+  uint32_t word(uint64_t at) const {
+    const Section *section = find(at);
+    if (section == nullptr) return 0;
+    const uint1 *bytes = section->data.data() + (at - section->addr);
+    return bytes[0] | bytes[1] << 8 | bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+  }
+
   string getArchType() const override { return language; }
   void adjustVma(long) override {}
 };
@@ -396,12 +412,56 @@ class Placed : public PcodeEmit {
   }
 };
 
-// The operations an idiom can read as, which come after the processor's own. The last two are
-// not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
+// The operations an idiom can read as, which come after the processor's own. The next to last two
+// are not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
 // The other sets a register that an idiom leaves without a value of the program's: see
-// AncestorRealistic::enterNode.
-static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "BUG", "WARN", "cfi_failure", "__builtin_trap", "__builtin_ubsantrap", "atomic_load", "left_over"};
-enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, BUG, WARN, CFI_FAILURE, TRAP, UBSAN_TRAP, ATOMIC_LOAD, LEFT_OVER };
+// AncestorRealistic::enterNode. The last gives a result of an `hvc` or `smc` but the first.
+static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "BUG", "WARN", "cfi_failure", "__builtin_trap", "__builtin_ubsantrap", "atomic_load", "left_over", "smccc_result"};
+enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, BUG, WARN, CFI_FAILURE, TRAP, UBSAN_TRAP, ATOMIC_LOAD, LEFT_OVER, SMCCC_RESULT };
+
+// Hands on the p-code of an instruction, with what `hvc` and `smc` take and return: the
+// processor's description has them read and write nothing. A caller finds `x4` to `x17` as they were since
+// version 1.1 of Arm's convention, which is what the kernel's inlined calls count on.
+class Returning : public PcodeEmit {
+  PcodeEmit &out;
+  const SectionImage &image;
+  const int4 arguments;
+
+ public:
+  Returning(PcodeEmit &o, const SectionImage &i, int4 count) : out(o), image(i), arguments(count) {}
+  void dump(const Address &addr, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+    if (opc != CPUI_CALLOTHER || !image.is_monitor_call(vars[0].offset)) {
+      out.dump(addr, opc, outvar, vars, isize);
+      return;
+    }
+    vector<VarnodeData> in(vars, vars + isize);
+    in.insert(in.end(), image.monitor_registers, image.monitor_registers + arguments);
+    VarnodeData result = image.monitor_registers[0];
+    out.dump(addr, opc, &result, in.data(), in.size());
+    for (uintb i = 1; i < 4; ++i) {
+      result = image.monitor_registers[i];
+      VarnodeData in[] = {{image.constant, image.first_operation + SMCCC_RESULT, 4}, {image.constant, i, 4}};
+      out.dump(addr, CPUI_CALLOTHER, &result, in, 2);
+    }
+  }
+};
+
+// Which of the registers `x0` to `x7` an instruction reads and which it sets, a bit for each.
+class Touched : public PcodeEmit {
+  const VarnodeData &first;
+
+  uint4 bit(const VarnodeData &place) const {
+    return place.space == first.space && place.offset >= first.offset && place.offset < first.offset + 64 ? 1 << (place.offset - first.offset) / 8 : 0;
+  }
+
+ public:
+  uint4 reads = 0, sets = 0;
+  Touched(const VarnodeData &x0) : first(x0) {}
+  void dump(const Address &, OpCode, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+    for (int4 i = 0; i < isize; ++i) reads |= bit(vars[i]) & ~sets;
+    if (outvar != nullptr) sets |= bit(*outvar);
+  }
+};
 
 // The translator, which decodes what the image lets the function being decompiled see.
 class SectionSleigh : public Sleigh {
@@ -416,6 +476,41 @@ class SectionSleigh : public Sleigh {
   }
 
   int4 oneInstruction(PcodeEmit &emit, const Address &addr) const override {
+    if (image.monitor_calls.empty()) return instruction(emit, addr);
+    bool calls = (image.word(addr.getOffset()) & 0xffe0001e) == 0xd4000002;  // hvc, smc
+    Returning returning(emit, image, calls ? monitor_arguments(addr) : 0);
+    return instruction(returning, addr);
+  }
+
+ private:
+  // How many registers from `x0` on the code before the `hvc` or `smc` at `call` sets for it, which
+  // are its arguments. The search goes back to where control comes from elsewhere for sure, such as
+  // a call, and not past the function's start. The arguments end before the first register that the
+  // code reads itself after it sets it, other than to branch on it: it only computes with that one.
+  int4 monitor_arguments(const Address &call) const {
+    const int4 FARTHEST = 32;
+    uint4 sets = 0, reads = 0;
+    for (int4 back = 1; back <= FARTHEST && image.current != ~(uint64_t)0 && call.getOffset() >= image.current + 4 * back; ++back) {
+      Address at = call - 4 * back;
+      uint32_t word = image.word(at.getOffset());
+      if ((word & 0x7c000000) == 0x14000000 || (word & 0xfe000000) == 0xd6000000 || (word & 0xff000000) == 0xd4000000) break;  // b, bl, br, ret, traps
+      if ((word & 0x7c000000) == 0x34000000) continue;  // cbz, cbnz, tbz, tbnz
+      Touched touched(image.monitor_registers[0]);
+      try {
+        Sleigh::oneInstruction(touched, at);
+      } catch (const LowlevelError &) {
+        break;
+      }
+      sets |= touched.sets;
+      reads |= touched.reads & ~sets;
+    }
+    uint4 scratch = sets & reads, arguments = sets & ((scratch & -scratch) - 1);
+    int4 count = 0;
+    while (arguments >> count != 0) ++count;
+    return count;
+  }
+
+  int4 instruction(PcodeEmit &emit, const Address &addr) const {
     uintb at = addr.getOffset();
     if (image.hidden(at)) throw BadDataError("The instruction is the entry of another function");
     if (image.folds && image.current != ~(uint64_t)0) {
@@ -821,6 +916,11 @@ class SectionArchitecture : public SleighArchitecture {
     image->space = getDefaultCodeSpace();
     image->constant = translate->getConstantSpace();
     image->first_operation = userops.getOp(OPERATIONS[0])->getIndex();
+    for (const char *name : {"CallHyperVisor", "CallSecureMonitor"}) {
+      const UserPcodeOp *call = userops.getOp(name);
+      if (call != nullptr) image->monitor_calls.push_back(call->getIndex());
+    }
+    for (int4 i = 0; i < 8 && !image->monitor_calls.empty(); ++i) image->monitor_registers[i] = translate->getRegister("x" + to_string(i));
     // A number, as what the function loaded was: without a type, more arrays take the slot in.
     Datatype *canary = types->getBase(8, TYPE_UINT);
     userops.registerOp(new DatatypeUserOp(OPERATIONS[STACK_CANARY], this, image->first_operation + STACK_CANARY, canary));
@@ -857,6 +957,7 @@ class SectionArchitecture : public SleighArchitecture {
     return image->folds && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
   }
   bool runsOtherCode(const PcodeOp *op) const override {
+    if (image->is_monitor_call(op->getIn(0)->getOffset())) return true;
     uintb operation = op->getIn(0)->getOffset() - image->first_operation;
     return image->folds && operation >= STACK_CANARY_CHECK && operation <= UBSAN_TRAP;
   }
@@ -865,7 +966,9 @@ class SectionArchitecture : public SleighArchitecture {
     return image->folds && (operation == BUG || operation == TRAP || operation == UBSAN_TRAP);
   }
   bool isLeftOver(const PcodeOp *op) const override {
-    return image->folds && op->getIn(0)->getOffset() == image->first_operation + LEFT_OVER;
+    // Nor is a second result of a `hvc` meant for the next call when nothing here reads it.
+    uintb operation = op->getIn(0)->getOffset() - image->first_operation;
+    return operation == LEFT_OVER || operation == SMCCC_RESULT;
   }
   bool isAtomicStore(const PcodeOp *op) const override {
     if (!image->folds || image->atomic_stores.count(op->getAddr().getOffset()) == 0) return false;
@@ -1657,13 +1760,12 @@ static Symbol *local_at(Funcdata *fd, const string &place) {
 
 // Keeps what stands in for an idiom without being part of the program out of the C: the marks
 // before atomic loads, and what an idiom leaves in a register, whose variable gets no name, so that
-// the printer declares none.
+// the printer declares none. And the results of a `hvc` or `smc` that nothing reads.
 static void hide_folded(const SectionImage &image, Funcdata *fd) {
-  if (!image.folds) return;
   for (auto it = fd->beginOp(CPUI_CALLOTHER); it != fd->endOp(CPUI_CALLOTHER); ++it) {
     PcodeOp *op = *it;
-    uintb operation = op->getIn(0)->getOffset();
-    if (operation != image.first_operation + ATOMIC_LOAD && operation != image.first_operation + LEFT_OVER) continue;
+    uintb operation = op->getIn(0)->getOffset() - image.first_operation;
+    if (operation != ATOMIC_LOAD && operation != LEFT_OVER && (operation != SMCCC_RESULT || op->getOut() != nullptr)) continue;
     fd->opMarkNonPrinting(op);
     HighVariable *left = op->getOut() == nullptr ? nullptr : op->getOut()->getHigh();
     if (left != nullptr && left->numInstances() == 1 && left->getSymbol() != nullptr) fd->getScopeLocal()->renameSymbol(left->getSymbol(), "");
