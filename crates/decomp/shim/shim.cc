@@ -3301,6 +3301,17 @@ static void type_kernel_values(RdSession *session, Funcdata &fd) {
       if (!vn->isWritten() || vn->getDef()->code() != CPUI_COPY) return;
     }
   };
+  // A variable that is `current` on one path only, as a slot of the stack is that two variables
+  // share, would hand the type to what it is on the others.
+  auto merges = [](const Varnode *vn) {
+    vector<const Varnode *> copies{vn};
+    for (size_t i = 0; i < copies.size(); ++i)
+      for (auto use = copies[i]->beginDescend(); use != copies[i]->endDescend(); ++use) {
+        if ((*use)->code() == CPUI_MULTIEQUAL) return true;
+        if ((*use)->code() == CPUI_COPY) copies.push_back((*use)->getOut());
+      }
+    return false;
+  };
   const VarnodeData *task = current != nullptr ? &arch->translate->getRegister("sp_el0") : nullptr;
   // Where in the `trace_iterator` a function takes first the record is.
   int8 entry = -1;
@@ -3315,7 +3326,7 @@ static void type_kernel_values(RdSession *session, Funcdata &fd) {
     PcodeOp *op = *it;
     Varnode *out = op->getOut();
     if (op->code() == CPUI_CALLOTHER) {
-      if (task != nullptr && out != nullptr && op->numInput() == 2 && op->getIn(1)->getSpace() == task->space && op->getIn(1)->getOffset() == task->offset && dynamic_cast<VolatileReadOp *>(arch->userops.getOp((int4)op->getIn(0)->getOffset())) != nullptr)
+      if (task != nullptr && out != nullptr && op->numInput() == 2 && op->getIn(1)->getSpace() == task->space && op->getIn(1)->getOffset() == task->offset && dynamic_cast<VolatileReadOp *>(arch->userops.getOp((int4)op->getIn(0)->getOffset())) != nullptr && !merges(out))
         set_type(out, current);
     } else if (record != nullptr && op->code() == CPUI_CALL) {
       const FuncCallSpecs *call = fd.getCallSpecs(op);

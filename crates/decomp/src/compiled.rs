@@ -13,11 +13,11 @@
 //! that could hold either of two parameters gets no name, because a wrong one cannot be told from a
 //! right one, and a type only where both have it.
 //!
-//! From version 1.25 pahole, which makes a kernel's BTF, leaves out a function whose parameters do
-//! not arrive where its prototype says. What it still lists has lost arguments only at its end. The
-//! kernel's embedded configuration has the version. pahole goes by name, so of a name that several
-//! functions have it says nothing of the others. It also keeps functions that take a struct in two
-//! registers, whatever they lost.
+//! From Linux 6.5 a kernel's build has pahole, which makes its BTF, leave out a function whose
+//! parameters do not arrive where its prototype says, where pahole is 1.25 or newer. What it still
+//! lists has lost arguments only at its end. The kernel's embedded configuration has both versions.
+//! pahole goes by name, so of a name that several functions have it says nothing of the others. It
+//! also keeps a function that takes a struct by value, whatever it lost.
 //!
 //! A drop from a function that lists more arguments than fit in registers and still reads all
 //! eight is not seen.
@@ -43,20 +43,29 @@ const REACH: usize = 512;
 /// The most calls to a function looked at.
 const CALLERS: usize = 32;
 
-/// The first version of pahole that leaves out functions which take other arguments than their
-/// source lists, as `CONFIG_PAHOLE_VERSION` has it.
-const FILTERS: u32 = 125;
-
-/// The version of pahole that made the BTF of the kernel `image`, from the configuration a kernel
-/// built with `CONFIG_IKCONFIG` holds: a gzip file after `IKCFG_ST`.
-fn pahole_version(image: &Image) -> Option<u32> {
+/// Whether pahole left out of the BTF of the kernel `image` the functions that take other arguments
+/// than their source lists. The configuration that a kernel built with `CONFIG_IKCONFIG` holds, a
+/// gzip file after `IKCFG_ST`, says which pahole it had and which release it is. pahole does so only
+/// when asked. Every release from 6.5 on asks. Of 5.15 and 6.1 only later point releases do, and
+/// they are taken for ones that do not.
+fn is_filtered(image: &Image) -> bool {
     /// Larger than any kernel's configuration.
     const LIMIT: u64 = 4 << 20;
+    const PAHOLE: u32 = 125;
+    const RELEASE: (u32, u32) = (6, 5);
     let mark = b"IKCFG_ST";
-    let packed = image.sections.iter().find_map(|section| Some(&section.data[memchr::memmem::find(&section.data, mark)? + mark.len()..]))?;
+    let Some(packed) = image.sections.iter().find_map(|section| Some(&section.data[memchr::memmem::find(&section.data, mark)? + mark.len()..])) else { return false };
     let mut config = String::new();
-    flate2::read::GzDecoder::new(packed).take(LIMIT).read_to_string(&mut config).ok()?;
-    config.lines().find_map(|line| line.strip_prefix("CONFIG_PAHOLE_VERSION="))?.parse().ok()
+    if flate2::read::GzDecoder::new(packed).take(LIMIT).read_to_string(&mut config).is_err() {
+        return false;
+    }
+    let pahole = config.lines().find_map(|line| line.strip_prefix("CONFIG_PAHOLE_VERSION=")?.parse().ok());
+    // `# Linux/arm64 6.12.23 Kernel Configuration`
+    let release = config.lines().find_map(|line| {
+        let mut numbers = line.strip_prefix("# Linux/")?.split(' ').nth(1)?.split('.').map(str::parse);
+        Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+    });
+    pahole.is_some_and(|version: u32| version >= PAHOLE) && release.is_some_and(|release: (u32, u32)| release >= RELEASE)
 }
 
 /// The first `count` registers.
@@ -333,9 +342,10 @@ impl<'a> Compiler<'a> {
 
     /// Whether the arguments that `function` lost are the last ones of `params`, which its source
     /// lists.
-    fn loses_the_last(&self, types: &Types, function: &Function, params: &[Passed]) -> bool {
-        let is_filtered = || pahole_version(self.image).is_some_and(|version| version >= FILTERS);
-        params.iter().all(|param| param.registers == 1) && *self.filtered.get_or_init(is_filtered) && types.functions.iter().filter(|other| other.name == function.name).count() == 1
+    fn loses_the_last(&self, types: &Types, function: &Function, params: &[(String, TypeId)]) -> bool {
+        !params.iter().any(|param| matches!(types.get(types.untypedef(param.1)), Type::Composite { .. }))
+            && *self.filtered.get_or_init(|| is_filtered(self.image))
+            && types.functions.iter().filter(|other| other.name == function.name).count() == 1
     }
 
     /// What the function at `function.addr` takes, whose name has the prototype in the source
@@ -367,7 +377,9 @@ impl<'a> Compiler<'a> {
             // something else, so what a register holds has to be the same for fewer.
             left = left.max(count(self.calls_to(entry).iter().fold(first(registers), |every, &site| every & set_before(self.image, site))));
         }
-        if self.loses_the_last(types, function, &params) && params[..left].iter().enumerate().all(|(register, param)| param.fits(register, &taken)) {
+        // A function may read more registers than BTF lists arguments.
+        let in_order = left < params.len() && params.iter().all(|param| param.registers == 1);
+        if in_order && self.loses_the_last(types, function, &declared.params) && params[..left].iter().enumerate().all(|(register, param)| param.fits(register, &taken)) {
             return Compiled::As(Prototype { params: declared.params[..left].to_vec(), ..declared.clone() });
         }
         let Some(mut found) = candidates(&params, left, &taken) else { return Compiled::Unknown };
@@ -495,29 +507,35 @@ mod tests {
     fn the_last_argument_is_the_lost_one_where_pahole_filtered() {
         // `ldr x8, [x0]; str w1, [x0]; str x2, [x0]`: `cmd` or `arg`, then `arg` or `thread`.
         let code = [POINTERS[0], 0xb900_0001, 0xf900_0002];
-        let names = |version: u32, code: &[u32], change: fn(&mut Types)| {
+        let built = |release: &str, pahole: u32, code: &[u32], change: fn(&mut Types)| {
             let (mut image, mut types) = kernel(code, THREE, false);
             let mut config = flate2::write::GzEncoder::new(b"IKCFG_ST".to_vec(), flate2::Compression::fast());
-            write!(config, "CONFIG_ARM64=y\nCONFIG_PAHOLE_VERSION={version}\n").unwrap();
+            write!(config, "#\n# Linux/arm64 {release} Kernel Configuration\n#\nCONFIG_ARM64=y\nCONFIG_PAHOLE_VERSION={pahole}\n").unwrap();
             image.sections.push(Section { name: ".rodata".into(), addr: BASE + 0x1000, data: config.finish().unwrap(), file_offset: None, executable: false, writable: false });
             change(&mut types);
             let analysis = recore::analyze(&image);
-            names(Compiler::new(&image, &analysis, &types).unwrap().prototype(&types, types.function_at(ENTRY).unwrap()))
+            Compiler::new(&image, &analysis, &types).unwrap().prototype(&types, types.function_at(ENTRY).unwrap())
         };
-        assert_eq!(names(125, &code, |_| ()), ["filp", "cmd", "arg"]);
-        assert_eq!(names(123, &code, |_| ()), ["filp", "", ""]);
+        let made_by = |release, pahole| names(built(release, pahole, &code, |_| ()));
+        let names = |code: &[u32], change| names(built("6.12.23", 125, code, change));
+        assert_eq!(names(&code, |_| ()), ["filp", "cmd", "arg"]);
+        assert_eq!(made_by("6.12.23", 123), ["filp", "", ""]);
+        assert_eq!(made_by("6.1.57", 125), ["filp", "", ""]);
         // Two functions of the name, and pahole kept the prototype for one of them.
-        assert_eq!(names(125, &code, |types| types.functions[0].name = "f".into()), ["filp", "", ""]);
+        assert_eq!(names(&code, |types| types.functions[0].name = "f".into()), ["filp", "", ""]);
         // `ldr x9, [x2]` loads from the third, so it is not `arg`.
-        assert_eq!(names(125, &POINTERS, |_| ()), ["filp", "", "thread"]);
-        // `str x3, [x0]` too: `filp`, `cmd` and an `arg` of two registers, or `cmd` is the lost one.
+        assert_eq!(names(&POINTERS, |_| ()), ["filp", "", "thread"]);
+        // A `cmd` that is a struct, as `pte_t` is, could be in any of the three.
         let with_struct = |types: &mut Types| {
-            let pair = types.named(Named::Struct, "pair", 16).0;
+            let wrapped = types.named(Named::Struct, "wrapped", 8).0;
             let Type::Function(mut prototype) = types.get(types.functions[1].prototype).clone() else { panic!() };
-            prototype.params[2].1 = pair;
+            prototype.params[1].1 = wrapped;
             types.functions[1].prototype = types.add(Type::Function(prototype));
         };
-        assert_ne!(names(125, &[code[0], code[1], code[2], 0xf900_0003], with_struct)[1], "cmd");
+        assert_eq!(names(&code, with_struct), ["", "", ""]);
+        // `str x4, [x0]` stores a fifth register, and the source lists four arguments.
+        let five = [code[0], code[1], code[2], 0xf900_0003, 0xf900_0004];
+        assert!(matches!(built("6.12.23", 125, &five, |_| ()), Compiled::Unknown));
     }
 
     #[test]

@@ -72,19 +72,23 @@ mod tests {
     /// `order` and puts the sum in the record it reserves, `trace_raw_output_ping(iter)` and
     /// `trace_raw_output_other(iter)`, which return a word of the record `iter` leads to,
     /// `__traceiter_ping()`, which returns the data of the first function of `__tracepoint_ping`,
-    /// and `canary()` and `__kvm_nvhe_canary()`, which read the second word `sp_el0` leads to.
+    /// `canary()` and `__kvm_nvhe_canary()`, which read the second word `sp_el0` leads to, and
+    /// `either(void *other, int order)`, which reads that of `other` or, where `order` is not 0,
+    /// of `sp_el0`.
     fn decompiled(name: &str) -> String {
         const RET: u32 = 0xd65f_03c0;
         // `ldr x8, [x0, #8]; ldr w0, [x8, #8]` and `mrs x8, sp_el0; ldr x0, [x8, #8]`.
         const OUTPUT: &[u32] = &[0xf940_0408, 0xb940_0900, RET];
         const CANARY: &[u32] = &[0xd538_4108, 0xf940_0500, RET];
+        // `mov x8, x0; cbz w1, 1f; mrs x8, sp_el0; 1: ldr x0, [x8, #8]`.
+        const EITHER: &[u32] = &[0xaa00_03e8, 0x3400_0041, 0xd538_4108, 0xf940_0500, RET];
         // `stp x29, x30, [sp, #-32]!; str x19, [sp, #16]; ldr x8, [x0, #8]; add w19, w1, w8;
         // bl trace_event_buffer_reserve; str w19, [x0, #8]; ldr x19, [sp, #16];
         // ldp x29, x30, [sp], #32`.
         const FILL: &[u32] = &[0xa9be_7bfd, 0xf900_0bf3, 0xf940_0408, 0x0b08_0033, 0x97ff_fffb, 0xb900_0813, 0xf940_0bf3, 0xa8c2_7bfd, RET];
         // `adrp x8, DATA; ldr x8, [x8, #8]; ldr x0, [x8, #8]`.
         const ITERATE: &[u32] = &[0xb000_0008, 0xf940_0508, 0xf940_0500, RET];
-        let bodies: [(&str, &[u32]); 7] = [
+        let bodies: [(&str, &[u32]); 8] = [
             ("trace_event_buffer_reserve", &[RET]),
             ("trace_event_raw_event_ping", FILL),
             ("trace_raw_output_ping", OUTPUT),
@@ -92,6 +96,7 @@ mod tests {
             ("__traceiter_ping", ITERATE),
             ("canary", CANARY),
             ("__kvm_nvhe_canary", CANARY),
+            ("either", EITHER),
         ];
 
         let mut types = Types::new(8);
@@ -127,6 +132,7 @@ mod tests {
                 "trace_event_buffer_reserve" => (any, vec![("file".to_string(), any)]),
                 _ if name.starts_with("trace_event_raw_event_") => (VOID, vec![("__data".to_string(), any), ("order".to_string(), int)]),
                 _ if name.starts_with("trace_raw_output_") => (int, vec![("iter".to_string(), to_iterator)]),
+                "either" => (word, vec![("other".to_string(), any), ("order".to_string(), int)]),
                 _ => (word, Vec::new()),
             };
             let prototype = types.add(Type::Function(Prototype { returns, params, variadic: false, convention: None }));
@@ -176,5 +182,7 @@ mod tests {
     fn sp_el0_holds_the_task_but_in_the_hypervisor() {
         shows("canary", "->stack_canary");
         assert!(!decompiled("__kvm_nvhe_canary").contains("stack_canary"));
+        // Nor is a variable a task that is something else on another path.
+        assert!(!decompiled("either").contains("stack_canary"), "{}", decompiled("either"));
     }
 }
