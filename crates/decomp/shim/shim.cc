@@ -992,6 +992,9 @@ struct RdSession {
   map<pair<uint64_t, uintb>, int4> read_by_callers;
   // Whether the function being decompiled returns what its callers read, not what its code shows.
   bool result_from_callers = false;
+  // The result the function being decompiled passes on, by its code, where its callers show that it
+  // returns nothing. Its type is null where they do not.
+  ParameterPieces ignored_result = {Address(), nullptr, 0};
   // The registers rd_keep_registers named for each function.
   map<uint64_t, vector<VarnodeData>> kept_registers;
   // recore's side of struct recovery, which plans the structs: see rd_set_struct_hooks.
@@ -2641,6 +2644,15 @@ int rd_override_return(RdSession *session, uint64_t function, uint64_t jump, cha
   });
 }
 
+// Locks what a function returns. That locks the calling convention with it, which may still have to
+// be recovered, so it stays as it was.
+static void lock_output(FuncProto &proto, const ParameterPieces &piece) {
+  bool model_locked = proto.isModelLocked();
+  proto.setOutput(piece);
+  proto.setOutputLock(true);
+  proto.setModelLock(model_locked);
+}
+
 // Whether rd_returns_like gave the function its result, and no declaration has since.
 static bool settled_here(const RdSession *session, uint64_t function, const FuncProto &proto) {
   return session->settled.count(function) != 0 && (!proto.isInputLocked() || session->kept.count(function) != 0);
@@ -2675,11 +2687,7 @@ int rd_returns_like(RdSession *session, uint64_t function, uint64_t callee, int 
     // The caller or an edit has said what it returns. What `drop_leftover` said depends on what was
     // known of the callers then.
     if (fd->getFuncProto().isOutputLocked() && !settled_here(session, function, fd->getFuncProto())) return;
-    bool model_locked = fd->getFuncProto().isModelLocked();
-    fd->getFuncProto().setOutput(piece);
-    fd->getFuncProto().setOutputLock(true);
-    // Locking the output locks the calling convention with it, which is still to be recovered.
-    fd->getFuncProto().setModelLock(model_locked);
+    lock_output(fd->getFuncProto(), piece);
     session->returns_like.insert(function);
     session->settled.insert(function);
     returns = true;
@@ -3320,17 +3328,12 @@ static void drop_leftover(RdSession *session, Funcdata &fd) {
     bool unread = (found & AS_ENTERED) != 0 ? !pointer : (found & (PRINTED | DECLARED_INT)) != 0 && (found & (OTHER_RESULT | CONSTANT)) == 0;
     if (!prints && !unread) return;
     nothing = callers_ignore(session, function, result, prints);
+    if (nothing) session->ignored_result = {proto.getOutput()->getAddress(), proto.getOutputType(), 0};
   }
   if (!nothing) return;
   for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op)
     while (!(*op)->isDead() && (*op)->numInput() > 1) fd.opRemoveInput(*op, (*op)->numInput() - 1);
-  bool model_locked = proto.isModelLocked();
-  ParameterPieces piece;
-  piece.type = session->arch->types->getTypeVoid();
-  piece.flags = 0;
-  proto.setOutput(piece);
-  proto.setOutputLock(true);
-  proto.setModelLock(model_locked);
+  lock_output(proto, {Address(), session->arch->types->getTypeVoid(), 0});
 }
 
 // The same of a function that calls one like `printf` last and then returns.
@@ -3343,7 +3346,10 @@ static void drop_printed(RdSession *session, Funcdata &fd, ParamActive &active) 
     ParamTrial &trial(active.getTrial(i));
     if (!trial.isActive() || trial.getAddress() != low) continue;
     int4 found = returned(session, fd, trial.getSlot(), low);
-    if ((found & PRINTED) != 0 && (found & ~(PRINTED | AS_ENTERED)) == 0 && callers_ignore(session, session->offset(fd.getAddress()), result, true)) trial.markInactive();
+    if ((found & PRINTED) != 0 && (found & ~(PRINTED | AS_ENTERED)) == 0 && callers_ignore(session, session->offset(fd.getAddress()), result, true)) {
+      trial.markInactive();
+      session->ignored_result = {low, session->arch->types->getBase(4, TYPE_INT), 0};
+    }
   }
 }
 
@@ -4495,6 +4501,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
   bool spills = false;
   bool inlined = false;
   session->result_from_callers = false;
+  session->ignored_result.type = nullptr;
   session->arch->result_at = Address();
   bool ok = guarded(err, errlen, [&] {
     fd = session->function(addr);
@@ -4685,6 +4692,9 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     out->jump_table_count = session->jump_addrs.size();
     out->jump_targets = session->jump_targets.data();
     session->outputs.erase(addr);
+    // That only its callers show it to return nothing is this decompilation's too: one of a caller
+    // may come before, when they were not known, and is to say the same after.
+    if (session->ignored_result.type != nullptr) session->outputs[addr] = session->ignored_result;
     // The size of a result only its callers show is a guess where a register also passes an
     // argument, so it stays this decompilation's: other functions find what they make of the
     // call themselves, and one that jumps here is told nothing of it.
@@ -4738,6 +4748,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     // that argument.
     fd->getFuncProto().setOutputLock(false);
   }
+  if (fd != nullptr && session->ignored_result.type != nullptr && fd->getFuncProto().isOutputLocked()) lock_output(fd->getFuncProto(), session->ignored_result);
   // A result only the callers show is this decompilation's.
   if (fd != nullptr && session->result_from_callers) fd->getFuncProto().setOutputLock(false);
   guarded(nullptr, 0, [&] { set_kept_registers(session, addr, false); });
