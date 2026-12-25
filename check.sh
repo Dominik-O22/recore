@@ -58,15 +58,23 @@ while [ $# -gt 0 ]; do
 done
 # What still runs in the background ends with this script, however that ends. It would else hold
 # the machine's lock, and write beside the next run's output.
+# All of them from one listing, since a corpus that starts between two would be missed.
 descendants() {
-  local child
-  for child in $(pgrep -P "$1" || true); do echo "$child"; descendants "$child"; done
+  ps -eo pid=,ppid= | awk -v root="$1" '
+    { children[$2] = children[$2] " " $1 }
+    function walk(pid, of, count, i) {
+      count = split(children[pid], of, " ")
+      for (i = 1; i <= count; i++) { print of[i]; walk(of[i]) }
+    }
+    END { walk(root) }'
 }
 trap 'kill $(descendants "$$") 2>/dev/null || true' EXIT
 trap 'exit 130' INT TERM
 # Only the crates the loop needs; other crates may be mid-change. The base is built with the same
 # ones, since cargo picks the features of what they share by them, and the programs would differ.
 crates=(-p recore -p recore-corpus -p recore-decomp)
+# What they build. A commit's own run and one that has it as its base keep the same ones.
+programs="recore recore-corpus recore-decompile"
 cargo build --profile ci -q "${crates[@]}"
 corpora="${RECORE_CORPORA:-$HOME/recore-corpora}"
 # store <dir> <files>...: copies them into a new directory, sharing their blocks where it can.
@@ -118,10 +126,10 @@ mine= build=target/corpus/bin
 if unchanged; then
   keep "$head"
   mine="$kept" build="$kept/bin"
-  once "$build" built store "$build" target/ci/{recore,recore-corpus,recore-decompile}
+  once "$build" "$programs" store "$build" $(printf 'target/ci/%s ' $programs)
 else
   rm -rf target/corpus/bin
-  store "$build" target/ci/{recore,recore-corpus,recore-decompile}
+  store "$build" $(printf 'target/ci/%s ' $programs)
 fi
 # Only crates/*/tests may name the program a test needs. CI runs this scan with the other
 # tests; the loop runs it first, so a leaked name fails before the corpora are scored. It reads
@@ -145,7 +153,7 @@ if [ -n "$against" ]; then
       git worktree remove --force "$shared/src"
     ) 8>"$shared/build.lock"
   }
-  once "$base/bin" built build_base "$base/bin" ci "recore recore-decompile" "${crates[@]}"
+  once "$base/bin" "$programs" build_base "$base/bin" ci "$programs" "${crates[@]}"
 fi
 # The eight newest stay, and one that a run still holds.
 { ls -dt "$shared"/????????????????????????????????????????*/ 2>/dev/null || true; } | tail -n +9 | while read -r old; do
@@ -198,13 +206,13 @@ run_corpus() {
 }
 # made <programs> <dir> [flags]: runs $program of those programs on $bin.
 made() {
-  local programs="$1" dir="$2" alone=()
+  local from="$1" dir="$2" alone=()
   shift 2
   # A base from before the slots would run a decompiler per core for every corpus at once.
-  if [ "$program" = recore-decompile ] && ! grep -q RECORE_DECOMPILE_SLOTS "$programs/$program"; then
+  if [ "$program" = recore-decompile ] && ! grep -q RECORE_DECOMPILE_SLOTS "$from/$program"; then
     alone=(flock "$slots/alone")
   fi
-  "${alone[@]}" "$programs/$program" corpus "$bin" "$dir" "$@" >"$dir.log" 2>&1
+  "${alone[@]}" "$from/$program" corpus "$bin" "$dir" "$@" >"$dir.log" 2>&1
 }
 # taken <run> <dir>: copies a run's output, with the log, which names the binaries it could not read
 # and whose analyses a comparison then does not miss.
