@@ -178,16 +178,19 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
     // Older linkers list the same in opcode streams, and leave each rebased slot holding its
     // target already.
     if let Some(command) = dyld_info {
+        // None for an offset past 2^64, where no slot is.
+        let slot_at = |index: u8, offset: u64| anyhow::Ok(segment(index.into())?.0.checked_add(offset));
         let mut rebases = command.rebases(endian, data, 8)?;
         while let Some(rebase) = rebases.next()? {
-            let slot = segment(rebase.segment_index.into())?.0 + rebase.segment_offset;
+            let Some(slot) = slot_at(rebase.segment_index, rebase.segment_offset)? else { continue };
             if let Some(pointer) = pointer_at(&mut sections, slot).filter(|_| rebase.kind == macho::REBASE_TYPE_POINTER) {
                 relative_targets.push((slot, u64::from_le_bytes((&*pointer).try_into().expect("eight bytes"))));
             }
         }
         for mut binds in [command.binds(endian, data, 8)?, command.lazy_binds(endian, data, 8)?] {
             while let Some(bind) = binds.next()? {
-                import_slots.insert(segment(bind.segment_index.into())?.0 + bind.segment_offset, plain_name(bind.symbol));
+                let Some(slot) = slot_at(bind.segment_index, bind.segment_offset)? else { continue };
+                import_slots.insert(slot, plain_name(bind.symbol));
             }
         }
     }
@@ -283,6 +286,8 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
         symbol_names,
         frames,
         relative_targets,
+        got: None,
+        position_independent: false,
         relocations_stripped: false,
         version_resource: None,
         data_in_code: false,
