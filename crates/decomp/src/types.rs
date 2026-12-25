@@ -293,6 +293,16 @@ impl Types {
         VOID
     }
 
+    /// What the array `id` holds, through arrays of arrays and typedefs, or what `id` stands for if
+    /// it is no array.
+    pub fn innermost(&self, id: TypeId) -> TypeId {
+        let element = |&id: &TypeId| match self.get(id) {
+            Type::Array { element, .. } => Some(self.untypedef(*element)),
+            _ => None,
+        };
+        std::iter::successors(Some(self.untypedef(id)), element).take(16).last().unwrap_or(VOID)
+    }
+
     /// The size of a type in bytes; 0 for `void`, a function, and a type only declared.
     pub fn size(&self, id: TypeId) -> u64 {
         self.size_within(id, 32)
@@ -486,22 +496,11 @@ fn base_name(base: Base, size: u64) -> String {
 fn elements(types: &Types) -> Vec<bool> {
     let mut in_array: Vec<bool> = types.types.iter().map(|kind| matches!(kind, Type::Composite { union: true, .. })).collect();
     let mut member = vec![false; types.types.len()];
-    // What an array holds, through arrays of arrays, or `id` itself if it is none.
-    let innermost = |id: TypeId| {
-        let id = types.untypedef(id);
-        std::iter::successors(Some(id), |&id| match types.get(id) {
-            Type::Array { element, .. } => Some(types.untypedef(*element)),
-            _ => None,
-        })
-        .take(16)
-        .last()
-        .filter(|&element| element != id)
-    };
     for kind in &types.types {
         match kind {
-            Type::Array { element, .. } => in_array[innermost(*element).unwrap_or_else(|| types.untypedef(*element)) as usize] = true,
+            Type::Array { element, .. } => in_array[types.innermost(*element) as usize] = true,
             Type::Composite { fields, .. } => {
-                for field in fields.iter().filter(|field| innermost(field.kind).is_none()) {
+                for field in fields.iter().filter(|field| !matches!(types.get(types.untypedef(field.kind)), Type::Array { .. })) {
                     member[types.untypedef(field.kind) as usize] = true;
                 }
             }

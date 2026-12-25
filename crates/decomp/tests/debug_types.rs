@@ -214,6 +214,52 @@ fn a_typedef_called_as_a_type_of_the_engine_is_what_it_stands_for() {
     assert_eq!(debug.get(prototype.params[0].1), &Type::Base { base: Base::Bool, size: 1 });
 }
 
+/// Go describes each interface as a typedef of a typedef of the same name. Taken for one type, that
+/// stood for itself, and reading it never ended.
+#[test]
+fn a_typedef_of_one_with_its_name_is_what_that_stands_for() {
+    let path = fixture("again.elf");
+    let debug = types::load(&path, &recore::Image::load(&path).unwrap()).expect("the fixture has debug information");
+    let state = debug.globals.iter().find(|global| global.name == "state").expect("the variable is described");
+    let Type::Composite { fields, .. } = debug.get(state.kind) else { panic!("state is no struct") };
+    let last = fields[1].kind;
+    assert!(matches!(debug.get(last), Type::Typedef { name, .. } if name == "error"));
+    let Type::Composite { fields, .. } = debug.get(debug.untypedef(last)) else { panic!("error is no struct") };
+    assert_eq!(fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["table", "data"]);
+}
+
+/// The debug information of `again.elf` with `bytes` written at `offset` of its `.debug_info`.
+fn altered(name: &str, offset: usize, bytes: &[u8]) -> types::Types {
+    use object::{Object, ObjectSection};
+    let mut data = std::fs::read(fixture("again.elf")).unwrap();
+    let start = object::File::parse(&*data).unwrap().section_by_name(".debug_info").unwrap().file_range().unwrap().0 as usize + offset;
+    data[start..start + bytes.len()].copy_from_slice(bytes);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, data).unwrap();
+    recore_decomp::dwarf::types(&path, recore::image::Machine::X86_64).unwrap()
+}
+
+/// Go has a calling convention of its own, which its debug information does not say.
+#[test]
+fn a_go_program_gives_types_and_variables_and_no_prototypes() {
+    const LANGUAGE: usize = 0x11;
+    let debug = altered("again-go", LANGUAGE, &[gimli::DW_LANG_Go.0 as u8]);
+    assert!(debug.functions.is_empty());
+    assert!(matches!(debug.get(debug.globals[0].kind), Type::Composite { name, .. } if name == "state"));
+}
+
+/// No compiler writes these, but a file can hold them: the type of `*table` is made `const` itself,
+/// and then `iface` a typedef of `error`, which is one of `iface`.
+#[test]
+fn a_type_that_is_part_of_itself_is_read_to_an_end() {
+    const CONST: (usize, u32) = (0x63, 0x62);
+    const IFACE: (usize, u32) = (0x70, 0x74);
+    for (name, (offset, target)) in [("again-const", CONST), ("again-iface", IFACE)] {
+        let debug = altered(name, offset, &target.to_le_bytes());
+        assert_eq!(debug.globals[0].name, "state");
+    }
+}
+
 #[test]
 fn a_register_holds_every_variable_that_points_to_a_struct_from_it() {
     let holding = recore_decomp::dwarf::held(&fixture("held.o"), recore::image::Machine::Aarch64).unwrap();

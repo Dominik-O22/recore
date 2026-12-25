@@ -201,6 +201,8 @@ struct Reader<'a> {
     /// Structs and unions whose members are still to be read. Reading them later, not where
     /// the struct is first met, keeps the recursion as shallow as a chain of pointers.
     pending: Vec<(TypeId, Die)>,
+    /// The typedefs whose targets are being read, the outermost first.
+    filling: Vec<TypeId>,
     /// Classes that C++ passes and returns through a pointer even where the source says by
     /// value, because copying one runs code: the ones the compiler marks, and the ones with a
     /// destructor.
@@ -291,16 +293,19 @@ fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Re
         let clones: HashSet<u64> = file.symbols().filter(|symbol| symbol.name().is_ok_and(|name| [".isra.", ".constprop.", ".part."].iter().any(|mark| name.contains(mark)))).map(|symbol| symbol.address()).collect();
         let (mut functions, mut globals) = (Vec::new(), Vec::new());
         for (index, (survey, ())) in surveys.into_iter().enumerate() {
-            functions.extend(survey.functions.into_iter().map(|(offset, addr)| ((index, offset), addr)));
+            // Go passes arguments and results in registers of its own, and describes a result as one
+            // more parameter: read as C's, its prototypes are wrong.
+            let prototypes = reader.language(index) != Some(gimli::DW_LANG_Go);
+            functions.extend(survey.functions.into_iter().map(|(offset, addr)| ((index, offset), addr, prototypes)));
             globals.extend(survey.globals.into_iter().map(|(offset, addr)| ((index, offset), addr)));
         }
         let mut parameters = BTreeMap::new();
-        for (die, addr) in functions {
+        for (die, addr, prototype) in functions {
             if locations && !parameters.contains_key(&addr) {
                 let found = reader.parameters(die, addr);
                 parameters.insert(addr, found);
             }
-            if !clones.contains(&addr) {
+            if prototype && !clones.contains(&addr) {
                 reader.function(die, addr);
             }
         }
@@ -398,7 +403,7 @@ fn with_reader<S: Send, R>(
     surveyed.sort_by_key(|unit| (unit.0, unit.1));
 
     let sup_from = surveyed.iter().position(|unit| unit.0).unwrap_or(surveyed.len());
-    let mut reader = Reader { dwarf, sup, sup_from, variants: locations, virtual_bases: HashSet::new(), units: Vec::new(), starts: Vec::new(), scopes: Vec::new(), seen: HashMap::new(), pending: Vec::new(), by_reference: HashSet::new(), types: Types::new(pointer) };
+    let mut reader = Reader { dwarf, sup, sup_from, variants: locations, virtual_bases: HashSet::new(), units: Vec::new(), starts: Vec::new(), scopes: Vec::new(), seen: HashMap::new(), pending: Vec::new(), filling: Vec::new(), by_reference: HashSet::new(), types: Types::new(pointer) };
     let mut found = Vec::new();
     for (from_sup, start, unit, (mut survey, more)) in surveyed {
         reader.starts.push(start);
@@ -498,6 +503,15 @@ impl<'a> Reader<'a> {
         self.units[die.0].entry(die.1).ok()
     }
 
+    /// The language the source of the unit at `unit` is written in.
+    fn language(&self, unit: usize) -> Option<gimli::DwLang> {
+        let mut entries = self.units[unit].entries();
+        match entries.next_dfs().ok()??.attr_value(gimli::DW_AT_language)? {
+            gimli::AttributeValue::Language(language) => Some(language),
+            _ => None,
+        }
+    }
+
     /// The debug information the unit at `unit` is part of: the file's, or the supplementary
     /// file's.
     fn dwarf_of(&self, unit: usize) -> &gimli::Dwarf<Slice<'a>> {
@@ -578,6 +592,8 @@ impl<'a> Reader<'a> {
             return id;
         }
         let Some(entry) = self.entry(die) else { return VOID };
+        // What an entry that is part of itself, which only a malformed file has, holds there.
+        self.seen.insert(die, VOID);
         let number = |name| entry.attr(name).and_then(|attr| attr.udata_value());
         let id = match entry.tag() {
             gimli::DW_TAG_base_type => {
@@ -702,13 +718,21 @@ impl<'a> Reader<'a> {
             return self.type_of(die);
         }
         let (id, fill) = self.types.named(Named::Typedef, &name, 0);
+        self.seen.insert(die, id);
         if fill {
-            self.seen.insert(die, id);
-            match self.type_of(die) {
+            self.filling.push(id);
+            let target = self.type_of(die);
+            self.filling.pop();
+            match target {
                 // A name for `void` is no type the engine can hold.
                 VOID => self.types.types[id as usize] = Type::Alias(VOID),
                 target => self.types.set_target(id, target),
             }
+        } else if self.filling.contains(&id) {
+            // What a typedef of the same name is made of, as Go describes an interface: `error` is
+            // a typedef of a typedef `error` of `runtime.iface`. The name is the outer one's, which
+            // would else stand for itself.
+            return self.type_of(die);
         }
         id
     }
@@ -817,15 +841,10 @@ impl<'a> Reader<'a> {
     /// even where the source passes or returns it by value, and on x86-64 a class with no data
     /// in it is not passed at all.
     fn as_passed(&mut self, machine: Machine) {
+        // The struct or union a value of type `id` is, if it is one.
+        let class = |types: &Types, id: TypeId| Some(types.untypedef(id)).filter(|&id| matches!(types.get(id), Type::Composite { .. }));
         // A class that holds one passed by pointer is passed by pointer too.
-        let held_by_value = |types: &Types, mut id: TypeId| loop {
-            match types.get(id) {
-                Type::Typedef { target, .. } => id = *target,
-                Type::Array { element, .. } => id = *element,
-                Type::Composite { .. } => return Some(types.resolve(id)),
-                _ => return None,
-            }
-        };
+        let held_by_value = |types: &Types, id: TypeId| class(types, types.innermost(id));
         loop {
             let before = self.by_reference.len();
             for id in 0..self.types.types.len() as TypeId {
@@ -842,14 +861,6 @@ impl<'a> Reader<'a> {
         for id in 0..self.types.types.len() {
             let Type::Function(prototype) = &self.types.types[id] else { continue };
             let mut prototype = prototype.clone();
-            // The struct or union a value of type `id` is, if it is one.
-            let class = |types: &Types, mut id: TypeId| loop {
-                match types.get(id) {
-                    Type::Typedef { target, .. } => id = *target,
-                    Type::Composite { .. } => return Some(types.resolve(id)),
-                    _ => return None,
-                }
-            };
             let mut params = Vec::with_capacity(prototype.params.len() + 1);
             if machine != Machine::Aarch64 && class(&self.types, prototype.returns).is_some_and(|class| self.by_reference.contains(&class)) {
                 // The caller passes where the result goes, before everything else, and gets
