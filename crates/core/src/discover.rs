@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arch::{Arch, Flow, Table};
-use crate::image::{Image, Section};
+use crate::image::{Image, Machine, Section};
 use crate::noreturn::is_noreturn_import;
 use crate::phase;
 use crate::report::{JumpTable, Origin};
@@ -1014,11 +1014,17 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     count = count.min(((next - table.address) / table.entry_size) as usize);
                 }
                 let function_end = self.frame_end(*jump);
-                let mut targets: Vec<u64> =
-                    table.entries[..count].iter().copied().filter(|&target| Some(target) != function_end).collect();
+                let entries = &table.entries[..count];
+                let mut targets: Vec<u64> = entries.iter().copied().filter(|&target| Some(target) != function_end).collect();
                 targets.sort_unstable();
                 targets.dedup();
-                JumpTable { jump: *jump, targets }
+                let listed = match self.image.machine {
+                    Machine::I8051 => &[],
+                    Machine::Arm if crate::arm::may_fall_through(self.image, *jump) => &entries[..count.min(table.entries.len().saturating_sub(1))],
+                    _ => entries,
+                };
+                let order = listed.iter().map(|target| targets.binary_search(target).map_or(JumpTable::UNREACHABLE, |index| index as u16)).collect();
+                JumpTable { jump: *jump, targets, table: table.address, entry_size: table.entry_size as u8, order }
             })
             .collect();
         tables.sort_by_key(|t| t.jump);

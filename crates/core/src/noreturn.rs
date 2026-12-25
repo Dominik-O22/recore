@@ -119,6 +119,16 @@ pub const KERNEL_NAMES: &[&str] = &[
     "xen_start_kernel",
 ];
 
+/// The functions of Go's runtime that end the program and still have a return after that. The ones
+/// that call them always, such as `runtime.throw`, follow from the code.
+const GO_NAMES: &[&str] = &["runtime.fatalpanic", "runtime.fatalthrow"];
+
+/// The functions of `image` that its symbols say never return.
+pub fn noreturn_symbols(image: &Image) -> impl Iterator<Item = u64> {
+    let names = image.is_go().then_some(&image.symbol_names);
+    names.into_iter().flatten().filter(|(_, name)| GO_NAMES.contains(&name.as_str())).map(|(&addr, _)| addr)
+}
+
 /// Whether the import `name` of `image` never returns. The kernel's names count only in a kernel
 /// module: in a user-space program an import called `panic` is some library's own function.
 pub fn is_noreturn_import(image: &Image, name: &str) -> bool {

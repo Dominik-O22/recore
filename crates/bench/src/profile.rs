@@ -42,7 +42,7 @@ pub fn run(what: What, binary: &Path, functions: &[String], seconds: f64, top: u
                 let loaded = start.elapsed();
                 let facts = Facts::derive(image, analysis);
                 session.add_functions(&facts)?;
-                session.add_strings(analysis)?;
+                session.add_strings(image, analysis)?;
                 session.add_classes(analysis)?;
                 if image.format == Format::Pe {
                     session.override_jump_tables(analysis, &facts)?;
@@ -57,7 +57,7 @@ pub fn run(what: What, binary: &Path, functions: &[String], seconds: f64, top: u
             let facts = Facts::derive(image, analysis);
             let mut session = Session::from_image(image, analysis)?;
             session.add_functions(&facts)?;
-            session.add_strings(analysis)?;
+            session.add_strings(image, analysis)?;
             session.add_classes(analysis)?;
             if image.format == Format::Pe {
                 session.override_jump_tables(analysis, &facts)?;

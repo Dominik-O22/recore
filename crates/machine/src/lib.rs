@@ -8,7 +8,10 @@
 mod coverage;
 pub mod image;
 pub mod ops;
+pub mod packed;
 pub mod sse;
+pub mod vex;
+pub mod wide;
 pub mod x87;
 
 use std::{collections::HashMap, fs::File, io::Read, path::Path, sync::OnceLock};

@@ -773,6 +773,13 @@ fn dispatch_a32(insn: A32) -> Option<Dispatch> {
     }
 }
 
+/// Whether the A32 jump at `addr` is conditional, so that its table has the instruction after it
+/// as one more case, which no entry of the table holds.
+pub(crate) fn may_fall_through(image: &Image, addr: u64) -> bool {
+    let word = || image.bytes_from(addr)?.first_chunk().map(|&bytes| u32::from_le_bytes(bytes));
+    image.instruction_set(addr).0 == InstructionSet::A32 && word().is_some_and(|word| A32 { addr, word, literal: None }.conditional())
+}
+
 /// The table behind an A32 jump. One that may fall through has the instruction after it as a
 /// case as well.
 fn resolve_a32(state: &State, image: &Image, jump: A32, is_target: &dyn Fn(u64) -> bool) -> Option<Table> {
@@ -1436,6 +1443,10 @@ mod tests {
         // BX LR at each and at the default.
         let words = [0xE350_0001, 0x979F_F100, 0xEA00_0003, 0x1014, 0x1018, 0xE12F_FF1E, 0xE12F_FF1E, 0xE12F_FF1E];
         assert_eq!(tables(&words), [(0x1004, vec![0x1008, 0x1014, 0x1018])]);
+        // The table itself has two entries, and the default is in neither.
+        let analysis = crate::analysis::analyze(&image(&words, &[], 0x1000));
+        assert_eq!(analysis.jump_tables[0].entries().collect::<Vec<_>>(), [Some(0x1014), Some(0x1018)]);
+        assert_eq!([0x100C, 0x1013, 0x1014].map(|addr| analysis.jump_tables[0].entry_at(addr)), [Some(0), Some(1), None]);
     }
 
     #[test]

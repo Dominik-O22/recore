@@ -5,10 +5,12 @@
 //! size says whether the registers are MMX (8 bytes) or XMM (16 bytes). A register is a row of
 //! lanes, and lane 0 is its lowest bits.
 //!
-//! Not here: the string compares (`pcmpestri` and its kin), `maskmovdqu`, which writes memory,
-//! and the VEX forms, which the specification names apart (`vpshufb_avx` and so on).
+//! Not here: the string compares (`pcmpestri` and its kin), whose flags the specification does not
+//! give, `maskmovdqu`, which writes memory, and the VEX forms, which the specification names
+//! apart: see [`vex`](crate::vex).
 
 use crate::ops::{mask, signed as sext};
+use crate::packed;
 
 /// One of the operations, resolved from its name when the instruction is lifted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +44,8 @@ pub enum Op {
     MinPosition,
     /// The low lanes of the source extended from `from` bytes to `to`.
     Widen { from: usize, to: usize, signed: bool },
+    /// Floats: see [`packed`].
+    Packed(packed::Op),
     /// The source as it is: `lddqu` and `movntdqa`, and `movdq2q` into a smaller register.
     Move,
 }
@@ -98,6 +102,7 @@ impl Op {
             "pmulld" => Op::Lanes(MulLow, 4),
             // The specification calls these once for each lane, with operands of the lane's size.
             "pavgb" | "pavgw" => Op::Lanes(Average, last?),
+            "PackedAverageUnsignedBytes" => Op::Lanes(Average, 1),
             "pabsb" | "pabsw" | "pabsd" => Op::Lanes(Abs, last?),
             "psignb" | "psignw" | "psignd" => Op::Lanes(Sign, last?),
             "pmaddwd" => Op::MaddWords,
@@ -124,6 +129,7 @@ impl Op {
             "movmskpd" => Op::MoveMask(8),
             "phminposuw" => Op::MinPosition,
             "lddqu" | "movntdqa" | "movdq2q" => Op::Move,
+            _ if packed::Op::parse(name).is_some() => Op::Packed(packed::Op::parse(name)?),
             _ => {
                 let rest = name.strip_prefix("pmovsx").map(|rest| (rest, true)).or_else(|| name.strip_prefix("pmovzx").map(|rest| (rest, false)));
                 let (&[from, to], signed) = rest.map(|(rest, signed)| (rest.as_bytes(), signed))? else { return None };
@@ -131,6 +137,20 @@ impl Op {
                 (from < to).then_some(Op::Widen { from, to, signed })?
             }
         })
+    }
+
+    /// The operation with a source operand of `size` bytes: `insertps` picks a lane of a register,
+    /// and has none to pick in memory.
+    pub fn reading(self, size: usize) -> Op {
+        match self {
+            Op::Packed(packed::Op::Insert { .. }) => Op::Packed(packed::Op::Insert { memory: size == 4 }),
+            op => op,
+        }
+    }
+
+    /// Whether the processor only approximates what this gives exactly: see [`packed`].
+    pub fn approximated(self) -> bool {
+        matches!(self, Op::Packed(op) if op.approximated())
     }
 
     /// What the operation leaves in a destination of `size` bytes, given the values of its
@@ -205,6 +225,7 @@ impl Op {
                 let value = lane_of(src, from, lane);
                 if signed { sext(value, from) as u128 } else { value }
             })),
+            Op::Packed(op) => op.run(size, dest, src, third),
             Op::Move => src,
         };
         result & mask(size)
@@ -212,17 +233,17 @@ impl Op {
 }
 
 /// The lane of `width` bytes at `index` in `value`.
-fn lane_of(value: u128, width: usize, index: usize) -> u128 {
+pub(crate) fn lane_of(value: u128, width: usize, index: usize) -> u128 {
     value >> (index * width * 8) & mask(width)
 }
 
 /// Lanes of `width` bytes, lowest first, as one value. Each lane is cut to its width.
-fn join(width: usize, lanes: impl Iterator<Item = u128>) -> u128 {
+pub(crate) fn join(width: usize, lanes: impl Iterator<Item = u128>) -> u128 {
     lanes.enumerate().fold(0, |value, (index, lane)| value | (lane & mask(width)) << (index * width * 8))
 }
 
 /// `f` applied to each pair of lanes of `width` bytes of `a` and `b`.
-fn lanewise(size: usize, width: usize, a: u128, b: u128, f: impl Fn(u128, u128) -> u128) -> u128 {
+pub(crate) fn lanewise(size: usize, width: usize, a: u128, b: u128, f: impl Fn(u128, u128) -> u128) -> u128 {
     join(width, (0..size / width).map(|lane| f(lane_of(a, width, lane), lane_of(b, width, lane))))
 }
 
