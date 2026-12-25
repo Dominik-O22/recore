@@ -15,7 +15,7 @@
     "decompile": 270149299,
     "lookups": 36518899,
     "dataflow": 6079226329,
-    "diff": 3325995
+    "diff": 3369145
   },
   "corpus-arm64/bin/deb__git__git-imap-send": {
     "analysis": 327547838,
