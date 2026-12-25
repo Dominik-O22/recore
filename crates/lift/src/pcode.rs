@@ -108,14 +108,14 @@ pub enum Semantics {
 }
 
 impl Semantics {
-    /// What `instruction` does: on x86 an x87 instruction runs whole, anything else as its
-    /// p-code, put right where that is wrong.
-    pub fn of(spaces: &mut Spaces, instruction: &recore_decomp::Instruction, x86: bool) -> Semantics {
+    /// What `instruction` does: on x86, where `x86` is the bits of an address, an x87 instruction
+    /// runs whole, anything else as its p-code, put right where that is wrong.
+    pub fn of(spaces: &mut Spaces, instruction: &recore_decomp::Instruction, x86: Option<u32>) -> Semantics {
         let mnemonic = instruction.text.split(' ').next().unwrap_or_default();
         match x87::Instruction::parse(mnemonic) {
-            Some(whole) if x86 => Semantics::X87(whole),
+            Some(whole) if x86.is_some() => Semantics::X87(whole),
             _ => Semantics::Pcode(instruction.pcode.iter().map(|line| parse_op(spaces, line)).collect::<Result<Vec<_>>>().map_err(|error| format!("{error:#}")).and_then(|mut ops| {
-                if x86 && correct(mnemonic, &mut ops).is_none() {
+                if x86.is_some_and(|bits| correct(mnemonic, bits == 64, &mut ops).is_none()) {
                     return Err(format!("the processor specification has {mnemonic} wrong"));
                 }
                 Ok(ops)

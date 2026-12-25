@@ -152,8 +152,8 @@ enum Needs {
     Floats,
     /// The MMX, SSE, SSSE3 and SSE4.1 integer instructions, which only x86 has.
     Vectors,
-    /// FMA, which the x86 specification decodes in 64-bit code only.
-    Fma,
+    /// `Vectors` with 64-bit registers, and FMA, which the x86 specification decodes only there.
+    WideVectors,
 }
 
 struct Function {
@@ -163,7 +163,7 @@ struct Function {
     needs: Needs,
 }
 
-use Needs::{Everything, Floats, Fma, Vectors, Wide};
+use Needs::{Everything, Floats, Vectors, Wide, WideVectors};
 use Ty::{F32, F64, I16, I32, I64, U8, U32, U64};
 
 const FUNCTIONS: &[Function] = &[
@@ -202,7 +202,9 @@ const FUNCTIONS: &[Function] = &[
     Function { name: "avx2", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "floating", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "scalar_avx", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
-    Function { name: "fused", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Fma },
+    Function { name: "fused", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: WideVectors },
+    Function { name: "converting", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "converting64", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: WideVectors },
     Function { name: "stored", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "floating41", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
 ];
@@ -420,6 +422,39 @@ VECTOR uint32_t fused(uint32_t a, uint32_t b, uint32_t c) {
         ^ fold_pd(OF3("vfmsub213sd", z, w, u)) * 7 ^ fold_pd(OF3("vfnmsub231pd", z, w, u)) * 11 ^ fold_pd(OF3("vfmaddsub132pd", z, w, u)) * 13;
 }
 
+#define TO(name, x) ({ __m128i r; __asm__(name " %1, %0" : "=x"(r) : "xm"(x)); r; })
+#define TO_MMX(name, x) ({ __m64 r; __asm__(name " %1, %0" : "=y"(r) : "xm"(x)); (uint32_t)_mm_cvtsi64_si32(r) ^ (uint32_t)_mm_cvtsi64_si32(_mm_srli_si64(r, 32)) * 3; })
+// The integer, and the register next to its own, which a write of eight bytes would reach.
+#define TO_INT(name, x, next) ({ uint32_t r, n = next; __asm__(name " %2, %%eax" : "=a"(r), "+c"(n) : "x"(x)); r ^ n * 3; })
+
+// Of halves, which round to the even integer, and of any bits, most of them out of range.
+VECTOR uint32_t converting(uint32_t a, uint32_t b, uint32_t c) {
+    __m128i v = spread(a, b, c), n = _mm_srai_epi32(v, 24), count = _mm_set_epi32((int)c, (int)b, (int)(c % 3 == 0), (int)(a % 40));
+    __m128 x = _mm_mul_ps(_mm_cvtepi32_ps(n), _mm_set1_ps(0.5f)), y = _mm_castsi128_ps(v);
+    __m128d z = _mm_mul_pd(_mm_cvtepi32_pd(n), _mm_set1_pd(0.5)), w = _mm_castsi128_pd(v);
+    uint32_t r = fold(TO("cvtps2dq", x)) ^ fold(TO("cvtps2dq", y)) * 3 ^ fold(TO("cvtpd2dq", z)) * 5 ^ fold(TO("cvtpd2dq", w)) * 7
+        ^ TO_MMX("cvtps2pi", x) * 11 ^ TO_MMX("cvtps2pi", y) * 13 ^ TO_MMX("cvtpd2pi", z) * 17 ^ TO_MMX("cvtpd2pi", w) * 19;
+    __asm__("psrad %1, %0" : "+x"(v) : "xm"(count));
+    r ^= fold(v) * 23 ^ TO_INT("cvtss2si", x, b) * 29 ^ TO_INT("cvtsd2si", z, b) * 31 ^ TO_INT("vcvtss2si", x, b) * 37 ^ TO_INT("vcvtsd2si", z, b) * 41
+        ^ TO_INT("vcvttss2si", y, b) * 43 ^ TO_INT("vcvttsd2si", z, b) * 47;
+    _mm_empty();
+    return r;
+}
+
+#ifdef WIDE
+// Both halves of the register, which starts full.
+#define TO_LOW(name, x) ({ uint64_t r = ~0ull; __asm__(name " %1, %k0" : "+r"(r) : "x"(x)); (uint32_t)r ^ (uint32_t)(r >> 32) * 3; })
+#define TO_LONG(name, x) ({ uint64_t r; __asm__(name " %1, %q0" : "=r"(r) : "x"(x)); (uint32_t)r ^ (uint32_t)(r >> 32) * 3; })
+
+VECTOR uint32_t converting64(uint32_t a, uint32_t b, uint32_t c) {
+    __m128i n = _mm_srai_epi32(spread(a, b, c), 24);
+    __m128 x = _mm_mul_ps(_mm_cvtepi32_ps(n), _mm_set1_ps(0.5f));
+    __m128d z = _mm_mul_pd(_mm_cvtepi32_pd(n), _mm_set1_pd(0.5));
+    return TO_LOW("vcvtss2si", x) ^ TO_LOW("vcvtsd2si", z) * 3 ^ TO_LOW("vcvttss2si", x) * 5 ^ TO_LOW("vcvttsd2si", z) * 7
+        ^ TO_LONG("cvtss2si", x) * 11 ^ TO_LONG("cvtsd2si", z) * 13 ^ TO_LONG("vcvtss2si", x) * 17 ^ TO_LONG("vcvtsd2si", z) * 19;
+}
+#endif
+
 // EXTRACTPS stores four bytes, and leaves those after them.
 VECTOR uint32_t stored(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t words[2] = {a, b};
@@ -610,7 +645,7 @@ impl Machine {
             Wide => self.wide,
             Floats => self.floats.is_some(),
             Vectors => self.vectors,
-            Fma => self.vectors && self.wide,
+            WideVectors => self.vectors && self.wide,
         }
     }
 }

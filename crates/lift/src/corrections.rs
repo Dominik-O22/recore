@@ -3,11 +3,12 @@
 use recore_machine::ops::Code;
 use recore_machine::{packed, sse, vex};
 
-use crate::pcode::{CONST, Op, REGISTER, Userop, Varnode};
+use crate::pcode::{CONST, Op, REGISTER, UNIQUE, Userop, Varnode};
 
 /// Puts right the operations the specification gives for `mnemonic`, if it is one of those it has
-/// wrong. `None` where they are not the wrong operations known here, which must not run.
-pub(crate) fn correct(mnemonic: &str, ops: &mut Vec<Op>) -> Option<()> {
+/// wrong. `None` where they are not the wrong operations known here, which must not run. `long`
+/// says that it is 64-bit code.
+pub(crate) fn correct(mnemonic: &str, long: bool, ops: &mut Vec<Op>) -> Option<()> {
     match mnemonic {
         // They clear the lanes above the lowest, which come from the first operand.
         "VADDSS" | "VADDSD" | "VSUBSS" | "VSUBSD" | "VMULSS" | "VMULSD" => {
@@ -42,9 +43,67 @@ pub(crate) fn correct(mnemonic: &str, ops: &mut Vec<Op>) -> Option<()> {
             }
             Some(())
         }
+        // They cut to an integer, round halves up, or leave the rounded value a float.
+        "CVTPS2DQ" | "CVTPD2DQ" | "CVTPS2PI" | "CVTPD2PI" | "CVTSS2SI" | "CVTSD2SI" => {
+            to_nearest(ops);
+            Some(())
+        }
+        "VCVTSS2SI" | "VCVTSD2SI" => {
+            to_nearest(ops);
+            clear_upper(ops, long)
+        }
+        "VCVTTSS2SI" | "VCVTTSD2SI" => clear_upper(ops, long),
+        // By a register or memory it counts by the low four bytes and not by eight.
+        "PSRAD" => {
+            for op in ops.iter_mut() {
+                match (op.code, &mut op.out) {
+                    (Code::Copy, Some(count)) if count.size == 4 => (count.size, op.inputs[0].size) = (8, 8),
+                    (Code::SRight, _) if op.inputs[1].space == UNIQUE => op.inputs[1].size = 8,
+                    _ => {}
+                }
+            }
+            Some(())
+        }
+        // The first two pick other bits and the last has its registers the wrong way round. No
+        // program of the corpora has one.
+        "EXTRQ" | "INSERTQ" | "MOVDQ2Q" => None,
         _ if ["VFMADD", "VFMSUB", "VFNMADD", "VFNMSUB"].iter().any(|start| mnemonic.starts_with(start)) => fuse(ops),
         _ => Some(()),
     }
+}
+
+/// Makes the conversions of `ops` to an integer round to the nearest.
+fn to_nearest(ops: &mut Vec<Op>) {
+    // What a rounding went to, and the float it took.
+    let mut rounded: Vec<(Varnode, Varnode)> = Vec::new();
+    ops.retain_mut(|op| {
+        match (op.code, op.out) {
+            (Code::Round, Some(out)) if out.space == UNIQUE => {
+                rounded.push((out, op.inputs[0]));
+                return false;
+            }
+            (Code::Round | Code::Trunc, _) => {
+                if let Some(&(_, from)) = rounded.iter().find(|(place, _)| *place == op.inputs[0]) {
+                    op.inputs[0] = from;
+                }
+                op.code = Code::Nearest;
+            }
+            _ => {}
+        }
+        true
+    });
+}
+
+/// Ends `ops` with clearing the upper half of the register that the last of them writes the lower
+/// half of, as every write of four bytes does in 64-bit code.
+fn clear_upper(ops: &mut Vec<Op>, long: bool) -> Option<()> {
+    let last = ops.last()?;
+    let out = last.out?;
+    if long && out.size == 4 {
+        let whole = Op { code: Code::ZExt, out: Some(Varnode { size: 8, ..out }), inputs: vec![out], ..last.clone() };
+        ops.push(whole);
+    }
+    Some(())
 }
 
 /// Ends `ops` with putting what the one at `at` gives in the lowest lane of the register at
