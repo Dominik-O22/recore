@@ -74,7 +74,7 @@
   "corpus-armel/bin/deb__git__git-imap-send": {
     "analysis": 1026100000,
     "again": 81231142,
-    "setup": 456068721,
+    "setup": 451096558,
     "decompile": 1675224359,
     "lookups": 76922145,
     "dataflow": 1042266168,
@@ -164,7 +164,7 @@
   "corpus-large/bin/godot__godot": {
     "analysis": 38268850822,
     "again": 794987465,
-    "setup": 5414120573,
+    "setup": 5352226141,
     "decompile": 3651049788,
     "lookups": 3722857633,
     "dataflow": 8024483054,
@@ -191,7 +191,7 @@
   "corpus-pe/bin/node4__node-v4.9.1-x64.exe": {
     "analysis": 3215474927,
     "again": 73237687,
-    "setup": 1016749577,
+    "setup": 1005613727,
     "decompile": 2400667584,
     "lookups": 221791028,
     "dataflow": 1424059706,
@@ -326,7 +326,7 @@
   "corpus/bin/fd__fd": {
     "analysis": 914800000,
     "again": 16527084,
-    "setup": 497902504,
+    "setup": 492614224,
     "decompile": 1808575815,
     "lookups": 135057364,
     "dataflow": 7104680975,
