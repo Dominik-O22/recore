@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use object::macho;
 use recore::image::{Format, Image, Machine};
 use recore::report::CallTarget;
 
@@ -108,4 +109,28 @@ fn string_literals_are_listed_without_a_pointer_to_them() {
     let strings = recore::analyze(&fixture("shapes-x86_64")).strings;
     let text: Vec<&str> = strings.iter().map(|string| string.text.as_str()).collect();
     assert!(text.contains(&"i20@0:8i16") && text.contains(&"@16@0:8"), "{text:?}");
+}
+
+#[test]
+fn a_slot_past_the_end_of_memory_is_left_out() {
+    const SEGMENT: u8 = 2;
+    const LARGEST_OFFSET: [u8; 10] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+    let set_type = |opcode: u8| opcode | macho::BIND_TYPE_POINTER.0;
+    let streams = [
+        // Where the file's `LC_DYLD_INFO_ONLY` says its rebases and its binds lie.
+        (0x4000, [&[set_type(macho::REBASE_OPCODE_SET_TYPE_IMM.0), macho::REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB.0 | SEGMENT][..], &LARGEST_OFFSET, &[macho::REBASE_OPCODE_DO_REBASE_IMM_TIMES.0 | 1, 0]].concat()),
+        (
+            0x4028,
+            [&[macho::BIND_OPCODE_SET_DYLIB_ORDINAL_IMM.0 | 1, set_type(macho::BIND_OPCODE_SET_TYPE_IMM.0), macho::BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM.0][..], b"_nowhere\0", &[macho::BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB.0 | SEGMENT], &LARGEST_OFFSET, &[macho::BIND_OPCODE_DO_BIND.0, 0]].concat(),
+        ),
+    ];
+    let mut file = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shapes-x86_64")).unwrap();
+    for (at, stream) in streams {
+        file[at..at + stream.len()].copy_from_slice(&stream);
+    }
+
+    let image = Image::parse("shapes".into(), file).unwrap();
+    assert!(!image.import_slots.values().any(|import| import == "nowhere"));
+    // The lazily bound ones are in a stream of their own.
+    assert_eq!(slot_of(&image, "puts"), 0x100003018);
 }
