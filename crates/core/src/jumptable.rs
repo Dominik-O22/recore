@@ -70,9 +70,20 @@ pub struct State {
     compare: Option<(usize, u64, bool)>,
 }
 
+/// The number of the general register that `register` is all or part of. Asked several times an
+/// instruction, so it is worked out from the order iced lists the registers in, which takes
+/// fewer instructions than its table.
 fn index_of(register: Register) -> Option<usize> {
-    let full = register.full_register();
-    full.is_gpr64().then(|| full.number())
+    const BYTES: usize = Register::AL as usize;
+    const WORDS: usize = Register::AX as usize;
+    const LAST: usize = Register::R15 as usize;
+    match register as usize {
+        // AX to R15W, EAX to R15D and RAX to R15 follow each other.
+        at @ WORDS..=LAST => Some((at - WORDS) % 16),
+        // AL, CL, DL, BL, AH, CH, DH, BH, and then SPL to R15L.
+        at @ BYTES..WORDS => Some(if at - BYTES < 8 { (at - BYTES) % 4 } else { at - BYTES - 4 }),
+        _ => None,
+    }
 }
 
 impl State {
@@ -99,41 +110,41 @@ impl State {
     /// Updates the state for one instruction that falls through.
     /// `caller_saved` lists the registers a call may overwrite under the calling convention.
     pub fn step(&mut self, instr: &Instruction, caller_saved: &[Register]) {
+        const RSP: usize = 4;
         self.compare = None;
-        let dest = (instr.op0_kind() == OpKind::Register).then(|| instr.op0_register());
+        let mnemonic = instr.mnemonic();
+        let dest = if instr.op0_kind() == OpKind::Register { index_of(instr.op0_register()) } else { None };
         let source = (instr.op1_kind() == OpKind::Register).then(|| instr.op1_register());
 
         // Anything that moves the stack pointer shifts every spill offset.
-        let moves_stack = matches!(instr.mnemonic(), Mnemonic::Push | Mnemonic::Pop)
-            || dest.is_some_and(|d| d.full_register() == Register::RSP);
-        if moves_stack {
+        if matches!(mnemonic, Mnemonic::Push | Mnemonic::Pop) || dest == Some(RSP) {
             self.spills = Default::default();
         }
-        if instr.mnemonic() == Mnemonic::Mov {
+        if mnemonic == Mnemonic::Mov {
             if let (Some(offset), Some(source)) = (stack_slot(instr, 0), source) {
                 self.spill(offset, self.get(source));
                 return;
             }
-            if let (Some(offset), Some(dest)) = (stack_slot(instr, 1), dest.and_then(index_of)) {
+            if let (Some(offset), Some(dest)) = (stack_slot(instr, 1), dest) {
                 self.registers[dest] = self.spilled(offset);
                 return;
             }
         }
 
-        let value = match instr.mnemonic() {
+        let value = match mnemonic {
             Mnemonic::Cmp => {
-                if let (Some(register), true) = (dest.and_then(index_of), is_immediate(instr.op1_kind())) {
+                if let (Some(register), true) = (dest, is_immediate(instr.op1_kind())) {
                     self.compare = Some((register, instr.immediate(1), false));
                 }
                 return;
             }
             Mnemonic::Sub => {
-                if let (Some(register), true) = (dest.and_then(index_of), is_immediate(instr.op1_kind())) {
+                if let (Some(register), true) = (dest, is_immediate(instr.op1_kind())) {
                     self.compare = Some((register, instr.immediate(1), true));
                 }
                 Value::Unknown
             }
-            Mnemonic::Neg => match dest.map(|d| self.get(d)) {
+            Mnemonic::Neg => match dest.map(|d| self.registers[d]) {
                 Some(Value::Bounded { first, last }) => Value::Bounded { first: -last, last: -first },
                 _ => Value::Unknown,
             },
@@ -168,7 +179,7 @@ impl State {
             }
             Mnemonic::Movsxd if instr.op1_kind() == OpKind::Memory => self.load(instr),
             Mnemonic::Movzx if instr.op1_kind() == OpKind::Memory && instr.memory_size() == MemorySize::UInt8 => self.index_byte(instr),
-            Mnemonic::Add => match (dest.map(|d| self.get(d)), source.map(|s| self.get(s))) {
+            Mnemonic::Add => match (dest.map(|d| self.registers[d]), source.map(|s| self.get(s))) {
                 (Some(Value::BasedEntry { base_register, table_offset, limit }), _)
                     if source.and_then(index_of) == Some(usize::from(base_register)) =>
                 {
@@ -215,7 +226,7 @@ impl State {
             }
             _ => Value::Unknown,
         };
-        if let Some(i) = dest.and_then(index_of) {
+        if let Some(i) = dest {
             self.registers[i] = value;
         }
     }
@@ -535,6 +546,14 @@ mod tests {
         let is_code = |target: u64| (0x401000..0x401100).contains(&target);
         let table = state.resolve(&image, &FxHashMap::default(), jump, &is_code, &is_code, 4)?;
         Some((table.address, table.entries))
+    }
+
+    #[test]
+    fn a_register_has_the_number_of_the_one_it_is_part_of() {
+        for register in Register::values() {
+            let full = register.full_register();
+            assert_eq!(index_of(register), full.is_gpr64().then(|| full.number()), "{register:?}");
+        }
     }
 
     const CODE: [u32; 8] = [0x401080, 0x401088, 0x401090, 0x401098, 0x4010a0, 0x4010a8, 0x4010b0, 0x4010b8];

@@ -711,6 +711,40 @@ void Merge::trimOpInput(PcodeOp *op,int4 slot)
     data.opInsertBefore(copyop,op);
 }
 
+/// \brief recore: Test that the output and the first inputs of the given PcodeOp have no pairwise intersections
+///
+/// Upstream tests every pair again after each trim of mergeOp(), which for the joins of a large switch,
+/// with hundreds of inputs, took most of the function's time.  One pair that intersects settles the
+/// result, so the pair the last test failed on is tried before the others.
+/// \param op is the given PcodeOp
+/// \param max is the number of inputs to test
+/// \param clash holds the slots of the pair that failed, with -1 for the output, or two equal numbers for none
+/// \return \b true if there are no intersections
+bool Merge::mergeTestOp(PcodeOp *op,int4 max,pair<int4,int4> &clash)
+
+{
+  auto highAt = [op](int4 slot) { return (slot < 0 ? op->getOut() : op->getIn(slot))->getHigh(); };
+  if (clash.first != clash.second) {
+    HighVariable *a = highAt(clash.first);
+    HighVariable *b = highAt(clash.second);
+    if (a->hasCover() && b->hasCover() && testCache.intersection(a,b)) return false;
+  }
+  vector<HighVariable *> tested;
+  int4 first = highAt(-1)->hasCover() ? -1 : 0;		// The output is left out if it has no cover
+  for(int4 slot=first;slot<max;++slot) {
+    HighVariable *high = highAt(slot);
+    if (!high->hasCover()) return false;
+    for(int4 i=0;i<tested.size();++i) {
+      if (testCache.intersection(tested[i],high)) {
+	clash = pair<int4,int4>(first+i,slot);
+	return false;
+      }
+    }
+    tested.push_back(high);
+  }
+  return true;
+}
+
 /// \brief Force the merge of all input and output Varnodes for the given PcodeOp
 ///
 /// Data-flow for specific input and output Varnodes are \e snipped until everything
@@ -719,7 +753,7 @@ void Merge::trimOpInput(PcodeOp *op,int4 slot)
 void Merge::mergeOp(PcodeOp *op)
 
 {
-  vector<HighVariable *> testlist;
+  pair<int4,int4> clash(0,0);
   HighVariable *high_out;
   int4 i,nexttrim,max;
 
@@ -740,20 +774,12 @@ void Merge::mergeOp(PcodeOp *op)
       }
   }
 				// Now test if a merge violates cover restrictions
-  mergeTest(high_out,testlist);
-  for(i=0;i<max;++i)
-    if (!mergeTest(op->getIn(i)->getHigh(),testlist)) break;
-
-  if (i != max) {		// If there are cover restrictions
+  if (!mergeTestOp(op,max,clash)) {	// recore: see mergeTestOp.  If there are cover restrictions
     nexttrim = 0;
     while(nexttrim < max) {
       trimOpInput(op,nexttrim); // Trim one of the branches
-      testlist.clear();
 				// Try the merge restriction test again
-      mergeTest(high_out,testlist);
-      for(i=0;i<max;++i)
-	if (!mergeTest(op->getIn(i)->getHigh(),testlist)) break;
-      if (i==max) break; // We successfully test merged everything
+      if (mergeTestOp(op,max,clash)) break; // recore: see mergeTestOp.  We successfully test merged everything
       nexttrim += 1;
     }
     if (nexttrim == max)	// One last trim we can try
