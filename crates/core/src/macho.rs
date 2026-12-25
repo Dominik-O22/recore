@@ -286,6 +286,8 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
         symbol_names,
         frames,
         relative_targets,
+        got: None,
+        position_independent: false,
         relocations_stripped: false,
         version_resource: None,
         data_in_code: false,

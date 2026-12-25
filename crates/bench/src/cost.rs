@@ -54,9 +54,17 @@ fn held(pid: u32) -> u64 {
     own.unwrap_or(0) * 1024 + children.into_iter().map(held).sum::<u64>()
 }
 
+/// What asks `tool` for the C of every function, however long the answer gets. A build from before
+/// answers had a size takes neither option and needs none.
+fn whole(tool: &Path) -> Result<&'static [&'static str]> {
+    let help = Command::new(tool).args(["decompile", "--help"]).output()?;
+    let known = String::from_utf8_lossy(&help.stdout).contains("--deadline");
+    Ok(if known { &["--limit", "1000000000", "--deadline", "1000000"] } else { &[] })
+}
+
 /// Measures a call of `tool` from a cold start: `summary` with no analysis kept, then `decompile`
 /// of `functions` with the one that left.
-fn call(tool: &Path, cache: &Path, binary: &Path, functions: &[u64], what: &str) -> Result<(f64, u64)> {
+fn call(tool: &Path, cache: &Path, binary: &Path, functions: &[u64], whole: &[&str], what: &str) -> Result<(f64, u64)> {
     if what == "summary" {
         let _ = std::fs::remove_dir_all(cache);
     }
@@ -67,7 +75,7 @@ fn call(tool: &Path, cache: &Path, binary: &Path, functions: &[u64], what: &str)
     let mut command = Command::new(tool);
     command.env(recore::cache::DIR_VAR, cache).arg(what).arg(binary);
     if what == "decompile" {
-        command.args(functions.iter().map(|function| format!("{function:#x}")));
+        command.args(functions.iter().map(|function| format!("{function:#x}"))).args(whole);
     }
     measured(&mut command, held)
 }
@@ -77,6 +85,7 @@ fn call(tool: &Path, cache: &Path, binary: &Path, functions: &[u64], what: &str)
 /// description says.
 pub fn run(binaries: &[PathBuf], base: &Path, accept: bool) -> Result<()> {
     let tools = [std::path::absolute(base)?, sibling("recore-mcp")?];
+    let wholes = [whole(&tools[0])?, whole(&tools[1])?];
     let scratch = std::path::absolute("target/bench/cost")?;
     let mut largest: Vec<&PathBuf> = binaries.iter().filter(|binary| binary.exists()).collect();
     largest.sort_by_key(|binary| std::cmp::Reverse(binary.metadata().map_or(0, |metadata| metadata.len())));
@@ -89,7 +98,7 @@ pub fn run(binaries: &[PathBuf], base: &Path, accept: bool) -> Result<()> {
         for round in 0..ROUNDS {
             for side in [round % 2, 1 - round % 2] {
                 for (index, what) in CALLS.into_iter().enumerate() {
-                    let (ms, bytes) = call(&tools[side], &scratch.join(side.to_string()), binary, &functions, what)?;
+                    let (ms, bytes) = call(&tools[side], &scratch.join(side.to_string()), binary, &functions, wholes[side], what)?;
                     runs[side][index].ms.push(ms);
                     runs[side][index].bytes.push(bytes);
                 }

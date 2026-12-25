@@ -23,5 +23,6 @@ int allocates(void *cache) {
 }
 int adds(void *idr, void *item, int start, int end) { return idr_alloc(idr, item, start, end, 0xcc0); }
 int passes(void *idr, void *item, int start, int end, unsigned flags) { return idr_alloc(idr, item, start, end, flags) + 1; }
-// 5.15 took the flags first here, and no block device.
-void *reserves(void *set) { return bio_alloc_bioset(0, 1, 0, 0xcc0, set); }
+struct queue { void *device, *set; unsigned short vecs; unsigned flags; };
+// 5.15 took the flags first here, and no block device. The call is long enough to wrap.
+void *reserves(struct queue *queue, int more, int each) { return bio_alloc_bioset(queue->device, (queue->vecs + more) * each, queue->flags | 0x800, 0xcc0, queue->set); }
