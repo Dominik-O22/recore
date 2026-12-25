@@ -196,7 +196,8 @@ enum Command {
     },
     /// Prints how much of the C of a `corpus` run with `--emit-c` is hard to read: flags kept as
     /// bits of a status register, values seen only as their bytes, registers no convention
-    /// accounts for, and lines that spell out what C leaves unsaid.
+    /// accounts for, lines that spell out what C leaves unsaid, and lines of the sequences a
+    /// kernel's compiler inlines everywhere.
     Noise {
         out_dir: PathBuf,
         /// Also list the functions or lines that carry this mark, by the name the report gives it.
@@ -212,7 +213,8 @@ enum Command {
         list: usize,
     },
     /// Prints how many functions of the arm64 kernels and modules in a directory have a kCFI hash
-    /// before them, how many take a prototype from it, and how many binaries hash in each spelling.
+    /// before them, how many take a prototype from it, how many take one from the hashes and the BTF
+    /// of the file together, and how many binaries hash in each spelling.
     Kcfi { bin_dir: PathBuf },
     /// Reads a binary's debug information and gives its types to a decompiler session, printing
     /// what was found and how long each step took, and how long a child takes to be ready with

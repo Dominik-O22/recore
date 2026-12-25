@@ -1954,6 +1954,12 @@ bool Funcdata::onlyOpUse(const Varnode *invn,const PcodeOp *opmatch,const ParamT
 	if (opmatch->code()==CPUI_RETURN) { // Are we in a different return
 	  if (op->getIn(trial.getSlot())==vn) // But at the same slot
 	    continue;
+	  // recore: or this is another piece of the register the trial is a piece of, as s1 is where
+	  // a double is returned in s0 and s1
+	  const Varnode *other = op->getIn(trial.getSlot());
+	  if (vn->isWritten() && vn->getDef()->code() == CPUI_SUBPIECE && other->isWritten() &&
+	      other->getDef()->code() == CPUI_SUBPIECE && other->getDef()->getIn(0) == vn->getDef()->getIn(0))
+	    continue;
 	}
 	else if (activeoutput != (ParamActive *)0) {	// Are we in the middle of analyzing returns
 	  if (op->getIn(0) != vn) {		// Unless we hold actual return value
@@ -2211,6 +2217,10 @@ int4 AncestorRealistic::enterNode(void)
     }
     return pop_solid;	// treat the COPY as a solid movement
   }
+  case CPUI_CALLOTHER:
+    // recore: what a folded idiom leaves in a register is passed to nothing.
+    if (op->getParent()->getFuncdata()->getArch()->isLeftOver(op)) return pop_failkill;
+    return pop_solid;
   case CPUI_MULTIEQUAL:
     multiDepth += 1;
     stateStack.push_back(State(op,0));

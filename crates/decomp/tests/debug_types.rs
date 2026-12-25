@@ -55,8 +55,8 @@ fn a_member_of_an_unnamed_struct_is_named_without_it() {
     assert!(c_text.contains("  packet->sent = 1;\n") && c_text.contains("packet->type"), "{c_text}");
 }
 
-/// Malformed debug information can hold an unnamed union in itself, or the same one twice at each
-/// of forty levels, which is more members than there is time to list.
+/// Malformed debug information can hold an unnamed union in itself, which is left out, or the same
+/// one twice at each of forty levels, which is more members than there is time to list.
 #[test]
 fn unnamed_members_without_end_are_followed_so_far() {
     let path = fixture("unnamed.elf");
@@ -66,16 +66,19 @@ fn unnamed_members_without_end_are_followed_so_far() {
     let mut debug = types::Types::new(8);
     let int = debug.add(Type::Base { base: Base::Int, size: 4 });
     let field = |name: &str, offset, kind| types::Field { name: name.to_string(), offset, kind, bits: None };
-    let (mut inner, _) = debug.named(types::Named::Union, "anon_union_self", 16);
-    debug.set_fields(inner, vec![field("anon_0", 0, inner), field("z", 12, int)]);
+    let (itself, _) = debug.named(types::Named::Union, "anon_union_self", 16);
+    debug.set_fields(itself, vec![field("anon_0", 0, itself), field("z", 12, int)]);
+    let (mut inner, _) = debug.named(types::Named::Union, "anon_union_inner", 16);
+    debug.set_fields(inner, vec![field("z", 12, int)]);
     let holds = |name: &str, kind| (name.to_string(), vec![field("id", 0, int), field("anon_8", 8, kind)]);
-    let endless = holds("endless", inner);
+    let endless = holds("endless", itself);
     for level in 0..40 {
         let (outer, _) = debug.named(types::Named::Union, &format!("anon_union_{level}"), 16);
         debug.set_fields(outer, vec![field("anon_0", 0, inner), field("anon_0", 0, inner)]);
         inner = outer;
     }
-    for (name, fields) in [endless, holds("doubled", inner)] {
+    let ends = ["  +0x0 int4 id (4 bytes)\n", "  ... the members of unnamed structs and unions go on\n"];
+    for ((name, fields), end) in [endless, holds("doubled", inner)].into_iter().zip(ends) {
         let (holder, _) = debug.named(types::Named::Struct, &name, 24);
         debug.set_fields(holder, fields);
         let pointer = debug.add(Type::Pointer(holder));
@@ -87,8 +90,8 @@ fn unnamed_members_without_end_are_followed_so_far() {
         importer.functions(&mut session, [sums.addr]);
         assert!(session.decompile(sums.addr).unwrap().c_text.contains("held->id"));
         let layout = session.type_layout(&name).unwrap();
-        assert!(layout.starts_with(&format!("struct {name}, 24 bytes")) && layout.lines().count() < 3000, "{}", &layout[..200]);
-        assert!(layout.ends_with("  ... the members of unnamed structs and unions go on\n"), "{layout}");
+        assert!(layout.starts_with(&format!("struct {name}, 24 bytes")) && layout.lines().count() < 3000, "{layout}");
+        assert!(layout.ends_with(end), "{layout}");
     }
 }
 

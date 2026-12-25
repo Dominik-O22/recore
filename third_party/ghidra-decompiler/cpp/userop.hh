@@ -329,11 +329,11 @@ class UserOpManage {
   map<uint4,UserPcodeOp *> builtinmap;	///< Map from builtin ids to description objects
   map<string,UserPcodeOp *> useropmap;	///< A map from the name of the user defined operation to a description object
   vector<SegmentOp *> segmentop;	///< Segment operations supported by this Architecture
-  void registerOp(UserPcodeOp *op);	///< Insert a new UserPcodeOp description object in the map(s)
 public:
   UserOpManage(void);			///< Construct an empty manager
   ~UserOpManage(void);			///< Destructor
   void initialize(Architecture *g);	///< Initialize description objects for all user defined ops
+  void registerOp(UserPcodeOp *op);	///< Insert a new UserPcodeOp description object in the map(s) (recore: public)
   int4 numSegmentOps(void) const { return segmentop.size(); }	///< Number of segment operations supported
 
   UserPcodeOp *getOp(uint4 i) const;		///< Retrieve a user-op description object by index

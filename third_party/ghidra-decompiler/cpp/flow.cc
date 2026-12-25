@@ -347,6 +347,10 @@ PcodeOp *FlowInfo::xrefControlFlow(list<PcodeOp *>::const_iterator oiter,bool &s
     {
       if (glb->userops.getOp(op->getIn(0)->getOffset())->getType() == UserPcodeOp::injected)
 	injectlist.push_back(op);
+      if (glb->neverReturns(op)) {	// recore
+	data.opDeadInsertAfter(artificialHalt(op->getAddr(),PcodeOp::noreturn),op);
+	--oiter;		// Backup one op, to pickup halt
+      }
       break;
     }
     default:

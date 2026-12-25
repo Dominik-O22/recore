@@ -6,7 +6,7 @@
 //! module.c.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use recore::report::CallTarget;
 
@@ -17,8 +17,12 @@ fn a_kernel_module_analyzes_as_the_kernel_loads_it() {
     }
 }
 
+fn path(fixture: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture)
+}
+
 fn load(fixture: &str) -> recore::Image {
-    recore::Image::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture)).unwrap()
+    recore::Image::load(&path(fixture)).unwrap()
 }
 
 fn analyzes_as_loaded(fixture: &str) {
@@ -53,7 +57,9 @@ fn analyzes_as_loaded(fixture: &str) {
         })
         .collect();
     assert_eq!(called, BTreeSet::from(["kfree", "kmalloc", "panic", "printk"]));
-    assert!(image.symbol_names.values().any(|name| name == "jiffies"));
+    // Nothing in the module says how large a variable of the kernel's is.
+    let (_, sizes) = recore::Image::load_with_sizes(&path(fixture)).unwrap();
+    assert!(!sizes.contains_key(&address("jiffies")));
 
     let pointed_to: BTreeSet<u64> = image.relative_targets.iter().map(|&(_, target)| target).collect();
     assert!(pointed_to.contains(&address("probe")) && pointed_to.contains(&address("remove")));

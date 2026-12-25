@@ -1,9 +1,12 @@
-//! Names from the symbol table an ELF file keeps when it is not stripped, `.symtab`.
+//! Names from the symbol table an ELF file keeps when it is not stripped, `.symtab`, and the sizes
+//! that it and `.dynsym` give variables.
 //!
-//! These names only label addresses: a symbol makes no function start and gives none its size, so
-//! a file that lies in them has wrong names and the same functions as without them. A name that
-//! `.dynsym` gives an address stays, so an exported function is called the same whether the file
-//! is stripped or not.
+//! The names only label addresses. A function that the table gives a size starts where the code
+//! bears that out, and takes no size from it, so a file that lies has wrong names and, wherever
+//! the code shows better, the same functions. In a Go program the sizes hold: its linker gives one
+//! to every function, and its functions have no frames that would say where they end. A name that
+//! `.dynsym` gives an address stays, so an exported function is called the same whether the file is
+//! stripped or not.
 
 use std::ops::Range;
 
@@ -23,7 +26,8 @@ const LONGEST: usize = 4096;
 /// (`write` before `__write`), and then the first in the table.
 type Rank = (bool, bool, bool, usize, usize);
 
-/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`.
+/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`, and
+/// takes what it says are functions.
 pub(crate) fn name(file: &object::File, image: &mut Image) {
     let _phase = phase::scope("load/symtab");
     // Of the sections that are loaded. Any other holds no address, whatever its symbols say.
@@ -51,6 +55,9 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         if image.machine == Machine::Arm && image.is_code(addr & !1) {
             addr &= !1;
         }
+        if symbol.kind() == SymbolKind::Text && symbol.size() > 0 {
+            image.claimed_functions.push((addr, addr.saturating_add(symbol.size())));
+        }
         if image.symbol_names.contains_key(&addr) {
             continue;
         }
@@ -59,6 +66,21 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         best.entry(addr).and_modify(|held| *held = (*held).min((rank, name))).or_insert((rank, name));
     }
     image.symbol_names.extend(best.into_iter().map(|(addr, (_, name))| (addr, String::from_utf8_lossy(name).into_owned())));
+    if image.is_go() {
+        image.symbol_extents.extend(&image.claimed_functions);
+    }
+}
+
+/// The bytes that each variable takes: by `.dynsym`, or by the symbol of `.symtab` that [`name`] took
+/// its name from.
+pub(crate) fn variable_sizes(file: &object::File, image: &Image) -> FxHashMap<u64, u64> {
+    let names_it = |symbol: &object::Symbol| {
+        let held = image.symbol_names.get(&symbol.address());
+        held.is_some_and(|held| symbol.name_bytes().ok().and_then(|name| plain(name, true)) == Some(held.as_bytes()))
+    };
+    let exported = file.dynamic_symbols().filter(ObjectSymbol::is_definition);
+    let sized = exported.chain(file.symbols().filter(names_it)).filter(|symbol| symbol.kind() == SymbolKind::Data && symbol.size() > 0);
+    sized.map(|symbol| (symbol.address(), symbol.size())).collect()
 }
 
 /// The name a symbol gives what it stands at, or `None` where that is no name for it: a mapping
@@ -185,5 +207,41 @@ mod tests {
         image.symbol_names.insert(TEXT, "exported".into());
         name(&object::File::parse(&*data).unwrap(), &mut image);
         assert_eq!(image.symbol_names[&TEXT], "exported");
+    }
+
+    /// Go's linker puts this into the data of each program.
+    const GO_RECORD: &[u8] = b"\xff Go buildinf:\x08\x02";
+
+    /// Code that no path reaches after a return opens a function, but in a Go program not inside one
+    /// whose symbol has a size.
+    #[test]
+    fn a_go_function_ends_where_its_symbol_says() {
+        let data = linked(Architecture::X86_64, vec![symbol("main.main", TEXT, 32, SymbolKind::Text)]);
+        let starts = |data_section: &[u8]| {
+            let mut image = Image::parse("linked".into(), data.clone()).unwrap();
+            image.sections[0].data = [[0xc3; 1].as_slice(), &[0xcc; 15], &[0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3], &[0xcc; 8]].concat();
+            image.sections[1].data = data_section.to_vec();
+            name(&object::File::parse(&*data).unwrap(), &mut image);
+            crate::analyze(&image).functions.iter().map(|function| function.addr).collect::<Vec<_>>()
+        };
+        assert_eq!(starts(b""), [TEXT, TEXT + 16]);
+        assert_eq!(starts(GO_RECORD), [TEXT]);
+    }
+
+    /// Code that one function jumps to and that never returns is a cold part of it, but in a Go
+    /// program a function of its own.
+    #[test]
+    fn a_go_function_is_no_part_of_the_one_that_jumps_to_it() {
+        let data = linked(Architecture::X86_64, vec![symbol("runtime.sigpanic", TEXT, 4, SymbolKind::Text), symbol("runtime.sigpanic0", TEXT + 16, 7, SymbolKind::Text)]);
+        let part_of = |data_section: &[u8]| {
+            let mut image = Image::parse("linked".into(), data.clone()).unwrap();
+            image.sections[0].data = [[0x31, 0xc0, 0x0f, 0x0b].as_slice(), &[0xcc; 12], &[0x31, 0xc0, 0xe9, 0xe9, 0xff, 0xff, 0xff], &[0xcc; 9]].concat();
+            image.sections[1].data = data_section.to_vec();
+            image.entry = 0;
+            name(&object::File::parse(&*data).unwrap(), &mut image);
+            crate::analyze(&image).functions.iter().map(|function| (function.addr, function.fragment_of)).collect::<Vec<_>>()
+        };
+        assert_eq!(part_of(b""), [(TEXT, Some(TEXT + 16)), (TEXT + 16, None)]);
+        assert_eq!(part_of(GO_RECORD), [(TEXT, None), (TEXT + 16, None)]);
     }
 }

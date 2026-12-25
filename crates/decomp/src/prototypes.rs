@@ -152,6 +152,14 @@ fn numbers(prototype: &str) -> impl Iterator<Item = Option<&str>> {
     parameters.split(", ").map(move |parameter| parameter.rsplit(' ').next().filter(|_| !pointer(parameter)))
 }
 
+/// Whether the import `name` takes 64 bits in each of its parameters, if its prototype is known.
+pub(crate) fn takes_whole(platform: Platform, name: &str) -> Option<impl Iterator<Item = bool>> {
+    const NARROW: [&str; 10] = ["bool", "char", "int1", "uint1", "int2", "uint2", "int4", "uint4", "void", "..."];
+    let (_, parameters) = archived(platform, name)?.1.split_once('(')?;
+    let kind = |parameter: &'static str| parameter.split([' ', ')']).next().unwrap_or(parameter);
+    Some(parameters.split(", ").map(move |parameter| parameter.contains('*') || !NARROW.contains(&kind(parameter))))
+}
+
 /// The lines of `archive` for a function. Found by bisecting the text, so that a session pays
 /// for the imports it has and not for an index of all twenty thousand.
 fn entries(archive: &'static str, name: &str) -> impl Iterator<Item = (&'static str, &'static str)> {

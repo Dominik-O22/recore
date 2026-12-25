@@ -30,6 +30,10 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `undefined1` to `undefined8`, as Ghidra's interface names them, where upstream's standalone
   default is `xunknown1` to `xunknown8`. Marked with a `recore:` comment.
 
+- `cpp/xml.y` and `cpp/xml.cc`, `XmlScan::getxmlchar`: takes each character from the stream's
+  buffer. Upstream calls `istream::get`, which was a third of the time it took to read the types
+  of a kernel module. Marked with a `recore:` comment.
+
 - `cpp/unionresolve.cc`: two guards for unions, which programs with debug information for C++
   library types reach. `ResolvedUnion::ResolvedUnion` takes a field number that the data-type it
   comes with does not have to mean the data-type as a whole, where upstream reads past the end
@@ -92,6 +96,47 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   that register's trial active, so the function returns a value in the same decompilation.
   Upstream has no way to take what the callers show. Marked with `recore:` comments.
 
+- `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/printc.cc`,
+  `Architecture::isAtomicLoad`, `Architecture::isAtomicStore` and `Heritage::guardAtomicLoads`:
+  the load and the store of an atomic operation that `crates/decomp` folded out of its retry
+  loop (`crates/core/src/idioms.rs`). The two virtual methods say no in the engine. A global
+  that such a load reads gets a value of its own there, by an `INDIRECT` on a `CALLOTHER` the
+  shim puts before the load, as a store through a pointer gives it one. Without the loop the
+  engine would take the value it read last for the one the operation loads, find that the two
+  agree, and remove the comparison that notices another processor's write. `PrintC` prints
+  `/* atomic with its load */` after the store. `ActionMarkExplicit::baseExplicit` in
+  `cpp/coreaction.cc` gives the loaded value a variable unless it goes into the store alone:
+  printed in place, a comparison of it with an earlier read of the same location would have the
+  same text on both sides. Marked with `recore:` comments.
+
+- `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
+  `AncestorRealistic::enterNode`: a register that an idiom used, such as the status of an
+  exclusive store, holds nothing that a call takes or the function returns, once
+  `crates/decomp` has folded the idiom away. The virtual method says no in the engine. Marked
+  with `recore:` comments.
+
+- `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/flow.cc`,
+  `Architecture::runsOtherCode`, `Heritage::guardOtherCode` and `Architecture::neverReturns`:
+  `crates/decomp` folds the check of a stack canary, with its call to `__stack_chk_fail`, into one
+  `CALLOTHER`, and a trap, such as that of a kernel's `BUG()` or `WARN()`, into another. As a call
+  does, each may read the globals and the variables on the stack whose address is taken, by an
+  `INDIRECT` there. Without it the engine removes the stores that only that code can read. After
+  an operation that never returns, `FlowInfo::xrefControlFlow` ends the path, as it does after
+  such a call. The two virtual methods say no in the engine. `UserOpManage::registerOp` in
+  `cpp/userop.hh` is public, so that `crates/decomp` can give the canary a type. Marked with
+  `recore:` comments.
+
+- `cpp/architecture.hh` and `cpp/coreaction.cc`, `Architecture::judgedReturns` and
+  `Architecture::foundReturn`: virtual methods that `ActionReturnRecovery` calls before and after
+  it picks the output from the registers at a function's returns, and that do nothing in the
+  engine. `crates/decomp` rules out a register the function gives back as it was, or clears before it
+  returns, in the first, and in the second types what is in a float register as a float. Marked with `recore:` comments.
+
+- `cpp/heritage.cc`, `Heritage::guardReturnsOverlapping`: takes every output register that a
+  wider one holds, where upstream takes one. 32-bit ARM returns a double in `d0`, and upstream
+  kept only its lower half, `s0`. `Funcdata::onlyOpUse` in `cpp/funcdata_varnode.cc` counts the
+  other half at the same return as no other use of the value. Marked with `recore:` comments.
+
 - `cpp/architecture.hh`, `cpp/printc.hh` and `cpp/printc.cc`, `Architecture::isLeftOut`: a
   virtual method, which says no in the engine, that `PrintC::skipUnnamed` and
   `PrintC::pushPartialSymbol` ask of each struct or union on the way to a member. The three
@@ -117,6 +162,12 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   kept. It is wrong where a function that never returns and has no locked prototype does take
   the value, as an undeclared `exit(status)` whose status was computed before the branch: that
   function now returns the status. Marked with a `recore:` comment.
+
+- `cpp/coreaction.cc`, `ActionLateDoNothing::apply`: asks again before it removes each empty
+  block whether the removal leaves a branch with both sides going to the same place. Upstream asks
+  of every block first, so two blocks that each lie on one side of a branch were both removed, and
+  the function failed with "Could not finish collapsing block structure". Marked with a `recore:`
+  comment.
 
 - `cpp/coreaction.cc`, `ActionDeadCode::markConsumedParameters`: of a call to a variadic
   function, only the fixed parameters are taken as consumed whole. An argument past them is
@@ -157,6 +208,13 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   too, as Duktape's `duk_tval` is, or where no type shows an array of it. And memory allocated
   behind one element of a static array still prints as the next element, as in sqlite's
   `vfstrace_register`. Marked with `recore:` comments.
+
+- `cpp/ruleaction.hh` and `cpp/ruleaction.cc`, `AddTreeState::checkTerm`: a value read from a
+  volatile register and added to a pointer is a distance in bytes, and no hint that the sum
+  indexes an array. Upstream looks for the nearest array to index. An arm64 kernel keeps in
+  `tpidr_el1` how far a processor's own data is from where the program has it, so
+  `data->ignore_pid` came out as an element past the end of the `comm` before it. Marked with
+  `recore:` comments.
 
 - `cpp/type.hh` and `cpp/type.cc`, `TypeCode::isOffsetValid`: removed, so a PTRSUB off a pointer
   to a function is undone, as one off a number is. A variable can be typed as a pointer to a
