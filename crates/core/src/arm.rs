@@ -1097,14 +1097,14 @@ pub(crate) fn load(file: &object::File, image: &mut Image) {
             .filter(|&&(_, target)| is_code(target & !1) && (target & 1 != 0 || reads(target)))
             .map(|&(_, target)| marked(target)),
     );
-    seeds.extend(dynamic(file, |tag| matches!(tag, elf::DT_INIT | elf::DT_FINI)).map(marked));
+    seeds.extend(image.init_and_fini.iter().copied().map(marked));
     seeds.extend(image.sections.iter().filter(|section| section.is_stubs()).map(|section| (section.addr, InstructionSet::A32)));
     // Last, and so only where nothing above reaches: the functions .ARM.exidx lists whose code
     // reads as A32, as the Rust code of an armhf program, which calls among itself, does.
     let frames = exception_index(file);
     seeds.extend(frames.iter().filter(|&&(start, _)| reads(start)).map(|&(start, _)| (start, InstructionSet::A32)));
 
-    image.got = dynamic(file, |tag| tag == elf::DT_PLTGOT).next();
+    image.got = crate::image::dynamic(file, |tag| tag == elf::DT_PLTGOT).next();
     image.entry &= !1;
     for export in &mut image.exports {
         *export &= !1;
@@ -1173,17 +1173,6 @@ fn reads_as_a32(bytes: &[u8]) -> bool {
     let conditions: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word) >> 28).filter(|condition| (1..15).contains(condition)).collect();
     let always = conditions.iter().filter(|&&condition| condition == 14).count();
     conditions.len() >= 2 && always * 4 >= conditions.len() * 3
-}
-
-/// What the dynamic table of a 32-bit file gives for the tags `wanted`: for `DT_INIT` and `DT_FINI`, the functions
-/// the loader calls before and after the program, with the Thumb bit as the file has it.
-pub(crate) fn dynamic(file: &object::File, wanted: impl Fn(object::elf::DynamicTag) -> bool) -> impl Iterator<Item = u64> {
-    use object::{Object, ObjectSection};
-    let data = file.section_by_name(".dynamic").and_then(|section| section.data().ok()).unwrap_or_default();
-    data.as_chunks::<8>().0.iter().filter_map(move |entry| {
-        let (tag, value) = (u32::from_le_bytes(entry[..4].try_into().unwrap()), u32::from_le_bytes(entry[4..].try_into().unwrap()));
-        wanted(object::elf::DynamicTag(tag.into())).then_some(u64::from(value))
-    })
 }
 
 /// Where the code of `image` changes instruction set, as [`Image::instruction_sets`] has it.

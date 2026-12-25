@@ -87,7 +87,7 @@ pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, 
         // splits the body. The numbers and the shape are all the body holds, so two that share a
         // shape and not a body differ in a number that [`numbers`] gives.
         Machine::Arm | Machine::Thumb => {
-            let mut hash = 0;
+            let mut hash = SEED;
             let shape = arm(image, pointer_slots, body, &mut |number| feed(&mut hash, number.map_or(1 << 63, |number| number as u64)))?;
             feed(&mut hash, shape);
             return Some((hash, shape));
@@ -127,6 +127,12 @@ pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64,
     }
     found
 }
+
+/// What a hash starts as. Not zero, which [`feed`] leaves as it is when it takes in a zero, so that
+/// code would hash as the same without the `add [rax], al` it starts with, two zero bytes.
+/// AArch64 starts at zero all the same: the tables of library functions were built so, and its zero
+/// word is no instruction a function starts with.
+const SEED: u64 = 1;
 
 /// Takes one more value into a hash: one multiplication, and a rotation that carries high bits
 /// back into the low ones.
@@ -252,7 +258,7 @@ fn x86(image: &Image, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: 
     let mut decoder = Decoder::with_ip(bits, bytes, start, DecoderOptions::NONE);
     let mut table = Hash::new();
     let mut instructions = 0;
-    let (mut body, mut shape) = (0, 0);
+    let (mut body, mut shape) = (SEED, SEED);
     // A branch inside the function is told by which instruction it goes to, counted without the
     // padding, since padding moves everything after it. Hashed last, once all are counted.
     let (mut unpadded, mut targets) = (Vec::new(), Vec::new());
@@ -677,7 +683,7 @@ fn arm(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)], 
         Some(loaded.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte)))
     };
 
-    let mut shape = 0u64;
+    let mut shape = SEED;
     for (index, (one, held)) in decoded.iter().zip(&held).enumerate() {
         let bits = match one.insn {
             Some(arm::Insn::A32(insn)) => insn.word,
@@ -1020,6 +1026,16 @@ mod tests {
         );
         // cbz x0 to the next instruction against the one after: a branch inside the function.
         assert_ne!(fingerprint_of(&[0xB400_0020], 0x1000), fingerprint_of(&[0xB400_0040], 0x1000));
+    }
+
+    #[test]
+    fn x86_hashes_keep_leading_zeros_and_where_branches_go() {
+        let hashes = |code: &[u8]| arm_hashes(Machine::X86_64, code.to_vec(), 0x1000, 0x2000, None);
+        // ret, and the same after add [rax], al, which is two zero bytes.
+        assert_ne!(hashes(&[0xC3]).1, hashes(&[0, 0, 0xC3]).1);
+        // je past one of the two inc eax or past both, inside the function.
+        let (one, both) = (hashes(&[0x74, 2, 0xFF, 0xC0, 0xFF, 0xC0, 0xC3]), hashes(&[0x74, 4, 0xFF, 0xC0, 0xFF, 0xC0, 0xC3]));
+        assert!(one.0 != both.0 && one.1 != both.1);
     }
 
     /// The body and shape hashes of `code` placed at `at`, beside 256 bytes of data at `data`,
