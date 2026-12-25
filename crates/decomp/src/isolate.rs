@@ -269,6 +269,9 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         let analysis = recore::cache::analyze(binary, &image);
         (session.join().expect("loading does not panic"), analysis, debug.join().ok().flatten())
     });
+    if let Some(types) = &mut debug {
+        crate::compiled::size_parameters(types, &image, &analysis);
+    }
     // The limit is on what the engine takes from here on. Loading a large binary, with its
     // analysis and an IL2CPP build's metadata, takes gigabytes of its own, and is bounded by
     // the binary. Where the system does not say how much that was, there is no limit: one
