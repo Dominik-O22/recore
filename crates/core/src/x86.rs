@@ -113,7 +113,7 @@ impl<const BITS: u32, const WINDOWS: bool> Arch for X86<BITS, WINDOWS> {
                 }
                 // `[base + index*4 + disp]` and `[base + index + disp]`, with the image's base in
                 // `base`: how MSVC reads its tables. Not `[rsp + disp]`, which has no index.
-                if WINDOWS && matches!(first, 0x8B | 0xB6 | 0xB7) && second & 0xC7 == 0x84 && third & 0x38 != 0x20 && matches!(third >> 6, 0 | 2) {
+                if WINDOWS && matches!(first, 0x8B | 0xB6 | 0xB7) && second & 0xC7 == 0x84 && third != 0x24 && matches!(third >> 6, 0 | 2) {
                     formed.push(image.base.wrapping_add(u32::from_le_bytes(*rest).into()));
                 }
             };
@@ -124,7 +124,7 @@ impl<const BITS: u32, const WINDOWS: bool> Arch for X86<BITS, WINDOWS> {
             while let Some(bytes) = section.data[at..].first_chunk::<{ BLOCK + 2 }>() {
                 let maybe: [bool; BLOCK] = std::array::from_fn(|i| {
                     let (first, second, third) = (bytes[i], bytes[i + 1], bytes[i + 2]);
-                    (second == 0x8D) & (third & 0xC7 == 0x05) | WINDOWS & (second & 0xC7 == 0x84) & (third & 0x38 != 0x20) & ((first == 0x8B) | (first & 0xFE == 0xB6))
+                    (second == 0x8D) & (third & 0xC7 == 0x05) | WINDOWS & (second & 0xC7 == 0x84) & (third != 0x24) & ((first == 0x8B) | (first & 0xFE == 0xB6))
                 });
                 if maybe != [false; BLOCK] {
                     (0..BLOCK).filter(|&i| maybe[i]).for_each(|i| look(at + i));
