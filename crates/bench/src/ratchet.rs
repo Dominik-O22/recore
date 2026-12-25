@@ -20,6 +20,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use recore::program::Program;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,6 +38,10 @@ const FUNCTIONS: usize = 24;
 /// follow: it takes the longest of the tools on some of them, and few small ones have both. Which
 /// these are is not kept, so a change to what the decompiler recovers can swap them.
 const TRACED: usize = 3;
+
+/// Binaries counted at once. Load does not move a count. The largest alone takes as long as this
+/// many take for all the others, so more would only take memory.
+const AT_ONCE: usize = 6;
 
 /// What a function may take. One that takes longer is a failed call: `choose` leaves it out, and
 /// in a count it fails the run. A decompiler process replaced on the way to a call that then
@@ -150,6 +155,15 @@ fn read_map<T: serde::de::DeserializeOwned>(path: &Path) -> Result<BTreeMap<Stri
     }
 }
 
+/// Counts `binary` in a process of its own, over the functions `chosen`.
+fn counted(binary: &Path, chosen: &[u64]) -> Result<Counted> {
+    let counted = Command::new(std::env::current_exe()?).arg("count").arg(binary).args(chosen.iter().map(u64::to_string)).output()?;
+    if !counted.status.success() {
+        bail!("counting {}: {}", binary.display(), String::from_utf8_lossy(&counted.stderr).trim());
+    }
+    serde_json::from_slice(&counted.stdout).with_context(|| format!("counting {}", binary.display()))
+}
+
 /// Measures the binaries against the budget at `path`, and writes the budget back with what
 /// shrank lowered and what is new added. With `accept`, what grew is raised to what it is now
 /// and nothing fails: for a change that is worth what it costs, which its description says.
@@ -165,14 +179,11 @@ pub fn run(binaries: &[PathBuf], path: &Path, accept: bool) -> Result<()> {
     }
     let header: Vec<String> = Work { analysis: 0, again: 0, setup: 0, decompile: 0, lookups: 0, dataflow: 0, diff: 0 }.counts().map(|(what, _)| format!("{:>18}", format!("{what} M"))).into();
     println!("{:<46} {}", "binary", header.join(" "));
-    for binary in present {
-        let name = crate::suites::name(binary);
-        let chosen = functions.get(&name).into_iter().flatten().map(u64::to_string);
-        let counted = Command::new(std::env::current_exe()?).arg("count").arg(binary).args(chosen).output()?;
-        if !counted.status.success() {
-            bail!("counting {}: {}", binary.display(), String::from_utf8_lossy(&counted.stderr).trim());
-        }
-        let counted: Counted = serde_json::from_slice(&counted.stdout).with_context(|| format!("counting {}", binary.display()))?;
+    let counted: Vec<Result<Counted>> = rayon::ThreadPoolBuilder::new().num_threads(AT_ONCE).build()?.install(|| {
+        present.par_iter().map(|binary| counted(binary, functions.get(&crate::suites::name(binary)).map_or(&[], Vec::as_slice))).collect()
+    });
+    for (binary, counted) in present.into_iter().zip(counted) {
+        let (name, counted) = (crate::suites::name(binary), counted?);
         println!("{}", ratchet.hold(&name, counted.work));
         functions.insert(name, counted.functions);
     }
@@ -286,7 +297,8 @@ fn measured(program: &Path, kept: &Path) -> Command {
 pub fn count(binary: &Path, functions: Vec<u64>) -> Result<()> {
     let program = Program::load(binary)?;
     let tool = crate::suites::sibling("recore-mcp")?;
-    let kept = std::path::absolute("target/bench/count")?;
+    // Its own, since others are counted at the same time, at a path of one length, which the count moves with.
+    let kept = std::path::absolute(format!("target/bench/count/{:010}", std::process::id()))?;
     let recore_mcp = || measured(&tool, &kept);
     let functions = if functions.is_empty() { choose(&program, Server::start(recore_mcp(), binary)?) } else { functions };
     let (first, rest) = functions.split_first().with_context(|| format!("no function of {} to decompile", binary.display()))?;

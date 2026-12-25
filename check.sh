@@ -33,10 +33,17 @@
 # time or 10% more memory with this build than with the base's. RECORE_COST_ACCEPTED=1 lets a
 # change past that which its description says is worth it.
 #
-# `--quick` is for while a change is made: it builds the ci profile, without whole-program
-# optimization, which rebuilds in seconds rather than minutes and scores the same unless a number
-# overflows, which panics there. It skips the ratchet, the cost and the status, which measure the
-# build that ships. The run that leaves the status is a full one.
+# The counts come from the ci profile, without whole-program optimization, which rebuilds in seconds
+# rather than minutes. It scores the same as the build that ships unless a number overflows, which
+# panics there. The ratchet and the cost measure the build that ships, which is linked meanwhile.
+#
+# `--quick` is for while a change is made: it skips the ratchet, the cost and the status. The run
+# that leaves the status is a full one.
+#
+# The corpora are analyzed, decompiled and scored side by side, and their reports printed in order,
+# each once it is whole. One decompiler runs per core across all of them. A change that leaves the
+# analysis and the decompiler alone, as one to crates/mcp does, builds the base's to the byte, and
+# then nothing is made again.
 set -euo pipefail
 cd "$(dirname "$0")"
 # What the run below is of, for the status it leaves on that commit.
@@ -49,20 +56,43 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
-profile=release
-[ -n "$quick" ] && profile=ci
-build="target/$profile"
-# Only the crates the loop needs; other crates may be mid-change.
-if [ -n "$quick" ]; then
-  cargo build --profile ci -q -p recore -p recore-corpus -p recore-decomp
-else
-  cargo build --release -q -p recore -p recore-corpus -p recore-bench -p recore-mcp -p recore-decomp
-fi
-# Only crates/*/tests may name the program a test needs. CI runs this scan with the other
-# tests; the loop runs it first, so a leaked name fails before the corpora are scored. It reads
-# only the sources, so it takes the profile the tests already build rather than linking a release.
-cargo test --profile ci -q -p recore --test general_naming
+# What still runs in the background ends with this script, however that ends. It would else hold
+# the machine's lock, and write beside the next run's output.
+# Each is stopped before it is killed, and they are listed until no new one shows, since one that
+# still ran could start another after the listing.
+stop_descendants() {
+  local seen= found
+  while found="$(descendants)" && [ "$found" != "$seen" ]; do
+    seen="$found"
+    kill -STOP $found 2>/dev/null || true
+  done
+  [ -z "$seen" ] || kill -KILL $seen 2>/dev/null || true
+}
+# Those of this script, without the ones that make the list.
+descendants() {
+  local self="$BASHPID"
+  ps -eo pid=,ppid= | awk -v root="$$" -v self="$self" '
+    { children[$2] = children[$2] " " $1 }
+    function walk(pid, of, count, i) {
+      count = split(children[pid], of, " ")
+      for (i = 1; i <= count; i++) if (of[i] != self) { print of[i]; walk(of[i]) }
+    }
+    END { walk(root) }'
+}
+trap stop_descendants EXIT
+trap 'exit 130' INT TERM
+# Only the crates the loop needs; other crates may be mid-change. The base is built with the same
+# ones, since cargo picks the features of what they share by them, and the programs would differ.
+crates=(-p recore -p recore-corpus -p recore-decomp)
+# What they build. A commit's own run and one that has it as its base keep the same ones.
+programs="recore recore-corpus recore-decompile"
+cargo build --profile ci -q "${crates[@]}"
 corpora="${RECORE_CORPORA:-$HOME/recore-corpora}"
+# store <dir> <files>...: copies them into a new directory, sharing their blocks where it can.
+store() {
+  mkdir -p "$1"
+  cp -r --reflink=auto "${@:2}" "$1"
+}
 # once <dir> <stamp> <command>...: runs the command, which writes <dir>, unless a run from any
 # checkout already did with the same stamp. The lock keeps two checkouts from writing it at once.
 once() {
@@ -79,47 +109,132 @@ once() {
     fi
   ) 9>"$dir.lock"
 }
-# The base is a build of <ref> with this run's profile, which every worktree of this repository
-# shares: its binaries and its outputs, kept under the main checkout's target/bases. Its
-# decompiler stops at a time limit, so a base made with the other profile is a different base.
+# What a run makes, the programs and their output, is kept under the main checkout's target/bases for
+# every worktree of this repository, by what it was made from: the hash of the sources check.sh
+# reads. So the base of a landed change is there already, from the run that landed it, and a full run
+# after a quick one on the same commit scores nothing twice.
+shared="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target/bases"
+# The crates count too, since what is built with others differs.
+sources() {
+  { echo "${crates[*]}"; git ls-tree -r "$1" | grep -Ev $'\t''(bench/|player/|\.github/|.*\.(md|sh|py)$)'; } | git hash-object --stdin
+}
+# keep <commit>: names the directory for the sources of that commit, held to the end of the run, so
+# that no other run prunes it meanwhile.
+keep() {
+  kept="$shared/$(sources "$1")"
+  mkdir -p "$shared"
+  exec {held}>"$kept.lock"
+  flock -s "$held"
+  mkdir -p "$kept"
+  touch "$kept"
+}
+# unchanged: whether the checkout still is the commit it was when the run began, with nothing left to
+# commit. What is made from any other state belongs to no commit, and stays in this checkout.
+unchanged() { [ -z "$uncommitted" ] && [ -z "$(git status --porcelain)" ] && [ "$head" = "$(git rev-parse HEAD)" ]; }
+# The run takes its programs from a copy, since a build in this checkout meanwhile replaces those
+# in target/ci, and their output would be kept as this commit's.
+mine= build=target/corpus/bin
+if unchanged; then
+  keep "$head"
+  mine="$kept" build="$kept/bin"
+  once "$build" "$programs" store "$build" $(printf 'target/ci/%s ' $programs)
+else
+  rm -rf target/corpus/bin
+  store "$build" $(printf 'target/ci/%s ' $programs)
+fi
+# Only crates/*/tests may name the program a test needs. CI runs this scan with the other
+# tests; the loop runs it first, so a leaked name fails before the corpora are scored. It reads
+# only the sources, so it takes the profile the tests already build rather than linking a release.
+cargo test --profile ci -q -p recore --test general_naming
 if [ -n "$against" ]; then
-  shared="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target/bases"
-  base="$shared/$against-$profile"
-  # Held to the end of the run, so that no other run prunes the base while this one reads it.
-  mkdir -p "$base"
-  exec 7>"$base.lock"
-  flock -s 7
+  keep "$against"
+  base="$kept"
+  # build_base <dir> <profile> <programs> <cargo flags>...: builds these programs of the base into <dir>.
   build_base() {
+    local dir="$1" profile="$2" made="$3" program
+    shift 3
     (
       flock 8
       git worktree remove --force "$shared/src" 2>/dev/null || true
       git worktree add -q --detach "$shared/src" "$against"
-      CARGO_TARGET_DIR="$shared/build" cargo build --profile "$profile" -q -p recore -p recore-mcp -p recore-decomp --manifest-path "$shared/src/Cargo.toml"
-      mkdir -p "$base/bin"
-      cp "$shared/build/$profile"/{recore,recore-mcp,recore-decompile} "$base/bin"
+      # From its own directory, where cargo finds the settings of .cargo/config.toml.
+      (cd "$shared/src" && CARGO_TARGET_DIR="$shared/build" cargo build --profile "$profile" -q "$@")
+      mkdir -p "$dir"
+      for program in $made; do cp "$shared/build/$profile/$program" "$dir"; done
       git worktree remove --force "$shared/src"
     ) 8>"$shared/build.lock"
   }
-  once "$base/bin" built build_base
-  # The four newest bases stay, and one that a run still holds.
-  touch "$base"
-  { ls -dt "$shared"/*-release/ "$shared"/*-ci/ 2>/dev/null || true; } | tail -n +5 | while read -r old; do
-    flock -n "${old%/}.lock" rm -rf "$old" || true
-  done
+  once "$base/bin" "$programs" build_base "$base/bin" ci "$programs" "${crates[@]}"
 fi
-# analyze <variant> <binaries> [flags]: this checkout's recore, and the base's when there is one.
-analyze() {
-  local variant="$1" bin="$2"
-  shift 2
-  "$build/recore" corpus "$bin" "$out/$variant" "$@" 2>/dev/null
-  dirs+=("$out/$variant")
+# The eight newest stay, and one that a run still holds.
+{ ls -dt "$shared"/????????????????????????????????????????*/ 2>/dev/null || true; } | tail -n +9 | while read -r old; do
+  flock -n "${old%/}.lock" rm -rf "$old" || true
+done
+# shipped: links the build that ships and counts its instructions, which load does not move, while
+# the corpora are scored. Only the cost needs the machine to itself, so it runs last. Exits with 3
+# when a count grew, and with another status when there is nothing to measure.
+shipped() {
+  local grew=0
+  cargo build --release -q -p recore-bench -p recore-mcp
+  if [ -n "$mine" ] && unchanged; then once "$mine/shipped" built store "$mine/shipped" target/release/recore-mcp; fi
+  target/release/recore-bench ratchet || grew=3
   if [ -n "$against" ]; then
-    once "$base_out/$variant" done base_analysis "$bin" "$base_out/$variant" "$@"
+    # Not under `||` or `if`, where a build that fails would go on and keep an older base's program.
+    once "$base/shipped" built build_base "$base/shipped" release recore-mcp -p recore-mcp
   fi
+  exit "$grew"
 }
-# The log names the binaries the base cannot read, whose analyses the comparison then does not miss.
-base_analysis() {
-  "$base/bin/recore" corpus "$@" 2>"$2.log"
+mkdir -p target/corpus
+if [ -z "$quick" ]; then
+  (renice -n 19 "$BASHPID" >/dev/null && shipped) >target/corpus/shipped.log 2>&1 &
+  shipped=$!
+fi
+# run_corpus <run> <program> <binaries> [flags]: this checkout's output of `<program> corpus` on the
+# binaries, in $out/<run>, and the base's when there is one. A program that is the base's to the byte
+# gives what the base's gave.
+run_corpus() {
+  local run="$1" program="$2" bin="$3" kept_run="$mine/corpus/$corpus/$1" stamp inputs=("$3")
+  shift 3
+  # The files' sizes and times too, so that output of a corpus fetched again since is not taken. The
+  # debug files say which functions are decompiled.
+  [ ! -d "$in/debug" ] || inputs+=("$in/debug")
+  stamp="$* $(ls -lL --time-style=+%s "${inputs[@]}" | cksum)"
+  if [ -n "$against" ]; then
+    once "$base_out/$run" "$stamp" made "$base/bin" "$base_out/$run" "$@"
+  fi
+  # Output left from an earlier run would pass for this one's.
+  rm -rf "${out:?}/$run"
+  if [ -n "$mine" ] && [ "$(cat "$kept_run.done" 2>/dev/null)" = "$stamp" ]; then
+    taken "$kept_run" "$out/$run"
+    return
+  fi
+  if [ -n "$against" ] && cmp -s "$build/$program" "$base/bin/$program"; then
+    taken "$base_out/$run" "$out/$run"
+  else
+    made "$build" "$out/$run" "$@"
+  fi
+  [ -z "$mine" ] || once "$kept_run" "$stamp" taken "$out/$run" "$kept_run"
+}
+# made <programs> <dir> [flags]: runs $program of those programs on $bin.
+made() {
+  local from="$1" dir="$2" alone=()
+  shift 2
+  # A base from before the slots would run a decompiler per core for every corpus at once.
+  if [ "$program" = recore-decompile ] && ! grep -q RECORE_DECOMPILE_SLOTS "$from/$program"; then
+    alone=(flock "$slots/alone")
+  fi
+  "${alone[@]}" "$from/$program" corpus "$bin" "$dir" "$@" >"$dir.log" 2>&1
+}
+# taken <run> <dir>: copies a run's output, with the log, which names the binaries it could not read
+# and whose analyses a comparison then does not miss.
+taken() {
+  store "$2" "$1"/.
+  cp "$1.log" "$2.log"
+}
+# analyze <run> <binaries> [flags]
+analyze() {
+  dirs+=("$out/$1")
+  run_corpus "$1" recore "${@:2}"
 }
 # signatures <corpus>: decompiles the sample of each binary with this checkout's decompiler and
 # the base's, scores it, and compares the two over the functions both decompiled in time. Shards
@@ -129,7 +244,7 @@ base_analysis() {
 # large, and one function at the limit leaves thousands out of the comparison. The slowest takes 8 s,
 # and other load was measured to make one take 5 times as long.
 signatures() {
-  local in="$1" sample=(--debug-dir "$1/debug" --jobs "$CORES") scores=(params) which=--sample score
+  local in="$1" sample=(--debug-dir "$1/debug" --jobs "$CORES") scores=("params --jobs 4") which=--sample score
   if [[ "$corpus" == corpus-kernel-*-raw ]]; then
     which=--whole
     sample+=(--whole --timeout 60 --shard 9000 --members)
@@ -137,9 +252,12 @@ signatures() {
   else
     sample+=(--sample "$SIGNATURE_SAMPLE" --timeout 5 --shard 25)
   fi
-  # A report left from an earlier run would pass for this one's.
-  rm -rf "$out/signatures"
-  "$build/recore-decompile" corpus "$in/bin" "$out/signatures" "${sample[@]}" >"$out/signatures.log" 2>&1
+  local comparable="$against"
+  if [ -n "$against" ] && [[ "$("$base/bin/recore-decompile" corpus --help)" != *"$which"* ]]; then
+    echo "$out/signatures: the base's decompiler takes no $which, so nothing to compare with"
+    comparable=
+  fi
+  against="$comparable" run_corpus signatures recore-decompile "$in/bin" "${sample[@]}"
   # A debug file without DWARF, as the unstripped original of a Mach-O binary is, lists no
   # function to decompile. Only summary.json is written then, and 0 of 0 would read as a score.
   # The comparison still runs, and fails if the base has a report.
@@ -148,36 +266,30 @@ signatures() {
     echo "$out/signatures: no debug file lists a function, so no signature is scored"
     [ -n "$against" ] || return 0
   else
-    "$build/recore-decompile" params "$out/signatures" "$in/debug" | sed -n '1p;3,7p'
+    scored params --jobs 4 "$out/signatures" "$in/debug" | sed -n '1p;3,7p'
   fi
-  if [ -n "$against" ] && [[ "$("$base/bin/recore-decompile" corpus --help)" != *"$which"* ]]; then
-    echo "$out/signatures: the base's decompiler takes no $which, so nothing to compare with"
-  elif [ -n "$against" ]; then
-    # Made again if this checkout decompiles others, or with other limits.
-    once "$base_out/signatures" "${sample[*]}" base_signatures "$in" "${sample[@]}"
+  if [ -n "$comparable" ]; then
     for score in "${scores[@]}"; do
       echo "$out/signatures against $base_out/signatures"
-      compared "$out/signatures" "$build/recore-decompile" "$score" "$out/signatures" "$in/debug" --against "$base_out/signatures"
+      compared "$out/signatures" scored $score "$out/signatures" "$in/debug" --against "$base_out/signatures"
     done
   fi
 }
+# scored <score> <arguments>...: scores decompiled functions, for one corpus at a time. The debug
+# files of the largest take 5 GB, and next to another one's it was killed for want of memory.
+scored() { flock "$slots/scores" "$build/recore-decompile" "$@"; }
 # compared <dir> <command>...: prints what the comparison of <dir> with the base's says. Exit
 # status 3 says that all it found wrong is totals that got worse, each on a `Worse:` line, which go
-# to $losses for a line of bench/accepted-losses.txt to name, with the `Left out:` line of a comparison of signatures.
-# Any other failure is worse whatever that file says.
+# to $report.losses for a line of bench/accepted-losses.txt to name, with the `Left out:` line of a comparison of signatures.
+# Any other failure is worse whatever that file says, and $report.worse names it.
 compared() {
   local dir="$1" output status=0
   shift
   output="$("$@")" || status=$?
   echo "$output"
-  if [ "$status" -ne 0 ] && { [ "$status" -ne 3 ] || ! grep -E '^(Worse|Left out): ' <<<"$output" >>"$losses"; }; then
-    worse+=("$dir")
+  if [ "$status" -ne 0 ] && { [ "$status" -ne 3 ] || ! grep -E '^(Worse|Left out): ' <<<"$output" >>"$report.losses"; }; then
+    echo "$dir" >>"$report.worse"
   fi
-}
-base_signatures() {
-  local in="$1"
-  shift
-  "$base/bin/recore-decompile" corpus "$in/bin" "$base_out/signatures" "$@" >"$base_out/signatures.log" 2>&1
 }
 # Functions of each binary whose signatures are scored, of any but a raw kernel: enough to see a
 # change that reaches many functions, few enough to keep the run short.
@@ -186,19 +298,10 @@ SIGNATURE_SAMPLE=100
 # sooner, and twice as many reach the time limit.
 CORES="$(lscpu -p=core 2>/dev/null | awk '!/^#/' | sort -u | wc -l || true)"
 [ "$CORES" -gt 1 ] || CORES="$(nproc)"
-worse=()
-losses=target/corpus/losses
-mkdir -p target/corpus
-: >"$losses"
-# Every corpus in the store that has truth, so a new corpus is scored without a change here.
-for in in "$corpora"/*/; do
-  in="${in%/}" corpus="$(basename "$in")"
-  [ -d "$in/truth" ] || continue
-  # The held-out corpora score a change once it is done, and are never part of the loop.
-  [[ "$corpus" == *-holdout ]] && continue
-  out="target/corpus/$corpus"
-  base_out="${base:-}/corpus/$corpus"
-  dirs=()
+# analyses <corpus>: every analysis of a corpus, scored, and compared with the base's.
+analyses() {
+  local in="$1" dirs=() dir
+  shift
   analyze recore "$in/bin"
   # A raw image, which a layout file describes, has no unwind info to leave out.
   if ! compgen -G "$in/bin/*.toml" >/dev/null; then
@@ -219,13 +322,72 @@ for in in "$corpora"/*/; do
       compared "$dir" "$build/recore-corpus" --corpus "$in" compare "$base_out/${dir##*/}" "$dir"
     done
   fi
+}
+# side_by_side <how many> <analyses|signatures> <arguments>...: runs that work on each corpus of
+# ${todo[@]}, so many at once. What it prints goes to a file beside the corpus's output, and once it
+# ends, its exit status.
+side_by_side() {
+  local most="$1" work="$2" in corpus out base_out report
+  shift 2
+  for in in "${todo[@]}"; do
+    while [ "$(jobs -rp | wc -l)" -ge "$most" ]; do wait -n || true; done
+    corpus="$(basename "$in")"
+    out="target/corpus/$corpus" base_out="${base:-}/corpus/$corpus"
+    report="$out/$work.report"
+    (
+      trap 'echo $? >"$report.status"' EXIT
+      "$work" "$in" "$@"
+    ) >"$report" 2>&1 &
+  done
+  wait
+}
+# Every corpus in the store that has truth, so a new corpus is scored without a change here.
+all=() raw=() sampled=()
+for in in "$corpora"/*/; do
+  in="${in%/}" corpus="$(basename "$in")"
+  [ -d "$in/truth" ] || continue
+  # The held-out corpora score a change once it is done, and are never part of the loop.
+  [[ "$corpus" == *-holdout ]] && continue
+  mkdir -p "target/corpus/$corpus"
+  rm -f "target/corpus/$corpus"/*.report*
+  all+=("$in")
   # The decompiler's signatures against the debug files: the parameter count of every so many
   # functions of each binary, whether it returns a value, and what each parameter and the
   # return are. corpus-large holds the largest
   # programs for timing, whose setup alone takes longer than every other corpus's sample.
   if compgen -G "$in/debug/*.debug" >/dev/null && [ "$corpus" != corpus-large ]; then
-    signatures "$in"
+    if [[ "$corpus" == corpus-kernel-*-raw ]]; then raw+=("$in"); else sampled+=("$in"); fi
   fi
+done
+# One decompiler per core over all the runs at once, which take their right to start one from here.
+slots="$PWD/target/corpus/slots"
+mkdir -p "$slots"
+export RECORE_DECOMPILE_SLOTS="$CORES:$slots"
+# Each analysis takes every core for most of its time, and a kernel's a gigabyte.
+# They give way to the decompilers, whose time limits are by the clock.
+(renice -n 10 "$BASHPID" >/dev/null; todo=("${all[@]}"); side_by_side 3 analyses "$@") &
+# The raw kernels first: each of their shards takes a minute, and would else finish last alone.
+(todo=("${raw[@]}" "${sampled[@]}"); side_by_side 6 signatures) &
+worse=()
+losses=target/corpus/losses
+: >"$losses"
+for in in "${all[@]}"; do
+  corpus="$(basename "$in")"
+  for work in analyses signatures; do
+    [ "$work" = analyses ] || [[ " ${raw[*]} ${sampled[*]} " == *" $in "* ]] || continue
+    report="target/corpus/$corpus/$work.report"
+    while [ ! -s "$report.status" ] && [ -n "$(jobs -rp)" ]; do sleep 0.2; done
+    cat "$report"
+    status="$(cat "$report.status" 2>/dev/null || echo none)"
+    [ "$status" = 0 ] || worse+=("$work of $corpus, which ended with status $status")
+    [ ! -e "$report.losses" ] || cat "$report.losses" >>"$losses"
+    # Load can make a function hang, so a run that lost something decompiles that corpus again.
+    if [ "$work" = signatures ] && [ -n "$mine" ] && [ "$mine" != "${base:-}" ] &&
+      { [ "$status" != 0 ] || [ -s "$report.losses" ] || [ -e "$report.worse" ]; }; then
+      rm -f "$mine/corpus/$corpus/signatures.done"
+    fi
+    [ ! -e "$report.worse" ] || mapfile -t -O "${#worse[@]}" worse <"$report.worse"
+  done
 done
 # Every loss, and whether a line the change added to the record names it. The record is read from
 # the working tree, so that a line can be tried before it is committed, and held to the one at the
@@ -254,10 +416,17 @@ if [ -n "$against" ]; then
   accepted="$(grep -c '^accepted ' <<<"$judged" || true)"
 fi
 # The ratchet and the cost measure the build that ships, which a --quick run does not build.
-if [ -z "$quick" ] && ! "$build/recore-bench" ratchet; then
-  worse+=("bench/budget.json")
+if [ -z "$quick" ]; then
+  status=0
+  wait "$shipped" || status=$?
+  cat target/corpus/shipped.log
+  if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+    echo "the build that ships could not be measured" >&2
+    exit 1
+  fi
+  [ "$status" -eq 0 ] || worse+=("bench/budget.json")
 fi
-if [ -z "$quick" ] && [ -n "$against" ] && ! "$build/recore-bench" cost --base "$base/bin/recore-mcp" ${RECORE_COST_ACCEPTED:+--accept}; then
+if [ -z "$quick" ] && [ -n "$against" ] && ! target/release/recore-bench cost --base "$base/shipped/recore-mcp" ${RECORE_COST_ACCEPTED:+--accept}; then
   worse+=("time or memory")
 fi
 if [ ${#worse[@]} -gt 0 ]; then
