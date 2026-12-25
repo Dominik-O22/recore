@@ -259,8 +259,16 @@ impl<'a> Elf<'a> {
         let (start, size) = match self.machine {
             // `push {lr}; ldr lr, [pc, #4]`, 20 bytes in all; the stubs are walked below.
             EM_ARM => (found(4, &|o| word(o) == Some(0xE52D_E004) && word(o + 4) == Some(0xE59F_E004))?, 0),
-            // `stp x16, x30, [sp, #-16]!`, then 32 bytes in all, and 16 for each stub.
-            EM_AARCH64 => (found(4, &|o| word(o) == Some(0xA9BF_7BF0))?, count.saturating_mul(16).saturating_add(32)),
+            // `stp x16, x30, [sp, #-16]!`, then 32 bytes in all, and 16 for each stub. Where
+            // branch targets are marked, `bti c` opens the first entry, and in a program each
+            // stub too, which makes it 24.
+            EM_AARCH64 => {
+                let marked = |offset: usize| word(offset) == Some(0xD503_245F);
+                let push = found(4, &|o| word(o) == Some(0xA9BF_7BF0))?;
+                let start = push.checked_sub(4).filter(|&before| marked(before)).unwrap_or(push);
+                let stub = if marked(start + 32) { 24 } else { 16 };
+                (start, count.saturating_mul(stub).saturating_add(32))
+            }
             // `push [rip+a]; jmp [rip+b]`, or `push [ebx+4]; jmp [ebx+8]` in 32-bit PIC: 16 bytes each.
             EM_X86_64 | EM_386 => {
                 // The jump may carry a `bnd` prefix, 0xF2.
@@ -471,4 +479,29 @@ fn u32_at(data: &[u8], at: u64) -> Option<u32> {
 
 fn u64_at(data: &[u8], at: u64) -> Option<u64> {
     Some(u64::from_le_bytes(*data.get(usize::try_from(at).ok()?..)?.first_chunk()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After a `.init` of one `ret`: the PLT's first entry of 32 bytes and two stubs, without
+    /// branch targets marked, as a library marks them, and as a program does.
+    #[test]
+    fn a_plt_on_aarch64_reaches_from_its_marker_to_its_last_stub() {
+        const RET: u32 = 0xD65F_03C0;
+        const BTI_C: u32 = 0xD503_245F;
+        const PUSH: u32 = 0xA9BF_7BF0;
+        const ADRP: u32 = 0x9000_0010;
+        let plt = |entry: &[u32], stub: u32| {
+            let words = [&[RET][..], entry, &vec![ADRP; 8 - entry.len()], &[stub], &[ADRP; 32]].concat();
+            let data: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let size = data.len() as u64;
+            let text = Segment { kind: PT_LOAD, flags: PF_X, offset: 0, addr: 0x1000, filesz: size, memsz: size };
+            Elf { data: &data, wide: true, machine: EM_AARCH64, shnum: 0, segments: vec![text] }.plt(0x1000, 2)
+        };
+        assert_eq!(plt(&[PUSH], ADRP), Some((0x1004, 32 + 2 * 16)));
+        assert_eq!(plt(&[BTI_C, PUSH], ADRP), Some((0x1004, 32 + 2 * 16)));
+        assert_eq!(plt(&[BTI_C, PUSH], BTI_C), Some((0x1004, 32 + 2 * 24)));
+    }
 }
