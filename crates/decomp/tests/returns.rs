@@ -570,6 +570,9 @@ fn the_callers_of_a_function_are_all_found_or_said_not_to_be() {
     }
     many.push(0xc3);
     assert_eq!(found_callers("many-callers", &many).others, Others::Seen);
+    // A call that is said never to come back may, where a breakpoint follows it.
+    let stops = found_callers_in("stops-after", &one, |program| program.analysis.calls[0].noreturn = true);
+    assert_eq!(stops, Callers { calls: vec![], others: Others::Seen });
 }
 
 #[test]

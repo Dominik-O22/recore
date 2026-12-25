@@ -1124,11 +1124,12 @@ struct RdSession {
   vector<uint64_t> jump_addrs, jump_targets;
   vector<size_t> jump_counts;
 
+  // The operations that p-code names for a `lock` prefix, which touch no register.
+  set<uintb> lock_prefixes;
+
   // Imported functions have no code in the image, so each gets a made-up address outside it.
   uint64_t next_external = 0;  // set once the address space is known
   map<string, uint64_t> externals;  // import name to its made-up address
-  // The operations that p-code names for a `lock` prefix, which touch no register.
-  set<uintb> lock_prefixes;
   map<uint64_t, uint64_t> slots;    // GOT slot to the made-up address of its import
 
   ~RdSession() {
@@ -2934,8 +2935,8 @@ struct ReadOn {
 // How many of the low bytes of `result` the code at `from` reads of what a call left there, 0 where
 // it reads none, or UNDECIDED. It follows the code over jumps, into the functions it calls and out
 // again, and stops at the first read of the register and once all of it was written. An import and a
-// function called through a pointer overwrite it, as the convention says, but one called directly need
-// not: a compiler that sees both keeps a value in a register that the callee leaves alone, or passes an
+// function called through a pointer are taken to overwrite it, as the convention says, but for the
+// kernel's `__put_user_4` and kin, which read it. One called directly need not: a compiler that sees both keeps a value in a register that the callee leaves alone, or passes an
 // argument in one the convention does not name. Where the convention passes an argument in the
 // register, the next call or jump to another function may read it and leaves the call undecided. So do
 // a return, which may pass the result on, an operation the p-code only names, as a system call is, a
@@ -2964,8 +2965,6 @@ static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &
     uint64_t next;
     try {
       next = from.at + translate->oneInstruction(emit, session->address(from.at));
-    } catch (const DataUnavailError &) {
-      return entered && !argument ? 0 : UNDECIDED;  // the made-up address of an import holds no code
     } catch (const LowlevelError &) {
       return UNDECIDED;
     }
@@ -3043,7 +3042,11 @@ static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &
         case CPUI_BRANCHIND: {
           // The stub of an import jumps through its slot.
           bool stub = any_of(emit.inputs.begin(), emit.inputs.end(), [&](const VarnodeData &input) {
-            return input.space == session->arch->getDefaultDataSpace() && session->slots.count(session->offset(input.getAddr())) != 0;
+            if (input.space != session->arch->getDefaultDataSpace()) return false;
+            auto slot = session->slots.find(session->offset(input.getAddr()));
+            if (slot == session->slots.end()) return false;
+            const string &name = session->function(slot->second)->getName();
+            return name.compare(0, 11, "__put_user_") != 0 && name.compare(0, 11, "__get_user_") != 0;
           });
           return gone || (stub && !argument) ? 0 : UNDECIDED;
         }

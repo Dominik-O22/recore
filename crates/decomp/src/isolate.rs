@@ -243,7 +243,8 @@ pub fn returning_callers(program: &Program, entry: u64) -> Callers {
         }
         let body = program.body(function);
         for call in sites.iter().step_by(sites.len().div_ceil(room.max(1)).max(1)).map(|&index| &program.analysis.calls[index]) {
-            if body.iter().any(|&(start, end)| (start..end).contains(&call.at)) {
+            // One said never to come back is left out, though it may: before a breakpoint, say.
+            if call.noreturn || body.iter().any(|&(start, end)| (start..end).contains(&call.at)) {
                 callers.others = Others::Seen;
             } else if call.tail {
                 for owner in program.owners(call.at) {
@@ -251,7 +252,7 @@ pub fn returning_callers(program: &Program, entry: u64) -> Callers {
                         reached.push(owner);
                     }
                 }
-            } else if !call.noreturn {
+            } else {
                 callers.calls.push(call.at);
             }
         }

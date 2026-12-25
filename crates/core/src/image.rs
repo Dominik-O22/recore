@@ -157,8 +157,8 @@ pub struct Image {
     pub zero_filled: Vec<(u64, u64)>,
     /// Slot address (GOT entry) to the imported symbol its relocation binds.
     pub import_slots: FxHashMap<u64, String>,
-    /// Those slots of an ELF image that bind a function it defines itself, as a shared library's do
-    /// so that another's of that name can take its place: `(function, slot)`, sorted.
+    /// Those slots of an ELF or Mach-O image that bind a function it defines itself, as a shared
+    /// library's do so that another's of that name can take its place: `(function, slot)`, sorted.
     pub own_slots: Vec<(u64, u64)>,
     /// Exported function addresses from the dynamic symbol table. In a Mach-O image, also the
     /// methods its Objective-C metadata lists, which the runtime calls by name. In a raw image,

@@ -272,6 +272,11 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
         }
     }
 
+    // The loader binds a weak function by name, even to the image that defines it.
+    let own: FxHashMap<&str, u64> = exports.iter().filter_map(|addr| Some((symbol_names.get(addr)?.as_str(), *addr))).collect();
+    let mut own_slots: Vec<(u64, u64)> = import_slots.iter().filter_map(|(&slot, name)| Some((*own.get(name.as_str())?, slot))).collect();
+    own_slots.sort_unstable();
+
     zero_filled.sort_unstable();
     let mut image = Image {
         name,
@@ -284,7 +289,7 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
         sections,
         zero_filled,
         import_slots,
-        own_slots: Vec::new(),
+        own_slots,
         exports,
         symbol_names,
         claimed_functions: Vec::new(),
