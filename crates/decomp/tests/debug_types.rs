@@ -155,6 +155,20 @@ fn a_typedef_called_as_a_type_of_the_engine_is_what_it_stands_for() {
     assert_eq!(debug.get(prototype.params[0].1), &Type::Base { base: Base::Bool, size: 1 });
 }
 
+/// Go describes each interface as a typedef of a typedef of the same name. Taken for one type, that
+/// stood for itself, and reading it never ended.
+#[test]
+fn a_typedef_of_one_with_its_name_is_what_that_stands_for() {
+    let path = fixture("again.elf");
+    let debug = types::load(&path, &recore::Image::load(&path).unwrap()).expect("the fixture has debug information");
+    let state = debug.globals.iter().find(|global| global.name == "state").expect("the variable is described");
+    let Type::Composite { fields, .. } = debug.get(state.kind) else { panic!("state is no struct") };
+    let last = fields[1].kind;
+    assert!(matches!(debug.get(last), Type::Typedef { name, .. } if name == "error"));
+    let Type::Composite { fields, .. } = debug.get(debug.untypedef(last)) else { panic!("error is no struct") };
+    assert_eq!(fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["table", "data"]);
+}
+
 #[test]
 fn a_register_holds_every_variable_that_points_to_a_struct_from_it() {
     let holding = recore_decomp::dwarf::held(&fixture("held.o"), recore::image::Machine::Aarch64).unwrap();

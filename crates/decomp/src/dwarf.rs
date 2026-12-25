@@ -201,6 +201,8 @@ struct Reader<'a> {
     /// Structs and unions whose members are still to be read. Reading them later, not where
     /// the struct is first met, keeps the recursion as shallow as a chain of pointers.
     pending: Vec<(TypeId, Die)>,
+    /// The typedefs whose targets are being read, the outermost first.
+    filling: Vec<TypeId>,
     /// Classes that C++ passes and returns through a pointer even where the source says by
     /// value, because copying one runs code: the ones the compiler marks, and the ones with a
     /// destructor.
@@ -398,7 +400,7 @@ fn with_reader<S: Send, R>(
     surveyed.sort_by_key(|unit| (unit.0, unit.1));
 
     let sup_from = surveyed.iter().position(|unit| unit.0).unwrap_or(surveyed.len());
-    let mut reader = Reader { dwarf, sup, sup_from, variants: locations, virtual_bases: HashSet::new(), units: Vec::new(), starts: Vec::new(), scopes: Vec::new(), seen: HashMap::new(), pending: Vec::new(), by_reference: HashSet::new(), types: Types::new(pointer) };
+    let mut reader = Reader { dwarf, sup, sup_from, variants: locations, virtual_bases: HashSet::new(), units: Vec::new(), starts: Vec::new(), scopes: Vec::new(), seen: HashMap::new(), pending: Vec::new(), filling: Vec::new(), by_reference: HashSet::new(), types: Types::new(pointer) };
     let mut found = Vec::new();
     for (from_sup, start, unit, (mut survey, more)) in surveyed {
         reader.starts.push(start);
@@ -702,13 +704,21 @@ impl<'a> Reader<'a> {
             return self.type_of(die);
         }
         let (id, fill) = self.types.named(Named::Typedef, &name, 0);
+        self.seen.insert(die, id);
         if fill {
-            self.seen.insert(die, id);
-            match self.type_of(die) {
+            self.filling.push(id);
+            let target = self.type_of(die);
+            self.filling.pop();
+            match target {
                 // A name for `void` is no type the engine can hold.
                 VOID => self.types.types[id as usize] = Type::Alias(VOID),
                 target => self.types.set_target(id, target),
             }
+        } else if self.filling.contains(&id) {
+            // What a typedef of the same name is made of, as Go describes an interface: `error` is
+            // a typedef of a typedef `error` of `runtime.iface`. The name is the outer one's, which
+            // would else stand for itself.
+            return self.type_of(die);
         }
         id
     }
@@ -817,15 +827,10 @@ impl<'a> Reader<'a> {
     /// even where the source passes or returns it by value, and on x86-64 a class with no data
     /// in it is not passed at all.
     fn as_passed(&mut self, machine: Machine) {
+        // The struct or union a value of type `id` is, if it is one.
+        let class = |types: &Types, id: TypeId| Some(types.untypedef(id)).filter(|&id| matches!(types.get(id), Type::Composite { .. }));
         // A class that holds one passed by pointer is passed by pointer too.
-        let held_by_value = |types: &Types, mut id: TypeId| loop {
-            match types.get(id) {
-                Type::Typedef { target, .. } => id = *target,
-                Type::Array { element, .. } => id = *element,
-                Type::Composite { .. } => return Some(types.resolve(id)),
-                _ => return None,
-            }
-        };
+        let held_by_value = |types: &Types, id: TypeId| class(types, types.innermost(id));
         loop {
             let before = self.by_reference.len();
             for id in 0..self.types.types.len() as TypeId {
@@ -842,14 +847,6 @@ impl<'a> Reader<'a> {
         for id in 0..self.types.types.len() {
             let Type::Function(prototype) = &self.types.types[id] else { continue };
             let mut prototype = prototype.clone();
-            // The struct or union a value of type `id` is, if it is one.
-            let class = |types: &Types, mut id: TypeId| loop {
-                match types.get(id) {
-                    Type::Typedef { target, .. } => id = *target,
-                    Type::Composite { .. } => return Some(types.resolve(id)),
-                    _ => return None,
-                }
-            };
             let mut params = Vec::with_capacity(prototype.params.len() + 1);
             if machine != Machine::Aarch64 && class(&self.types, prototype.returns).is_some_and(|class| self.by_reference.contains(&class)) {
                 // The caller passes where the result goes, before everything else, and gets
