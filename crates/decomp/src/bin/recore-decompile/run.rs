@@ -1,6 +1,7 @@
 //! The parent side of a corpus run: plans shards, supervises child processes, writes reports.
 
 use std::collections::HashMap;
+use std::fs::{File, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,6 +54,30 @@ struct Binary {
     c_text: Vec<(u64, String)>,
 }
 
+/// The directory whose locks runs that go on at once share, and how many there are, as `<count>:<dir>`.
+const SLOTS_VAR: &str = "RECORE_DECOMPILE_SLOTS";
+
+/// The right to run one more child, given back when dropped. Without [`SLOTS_VAR`] `--jobs` alone
+/// says how many run. With it, check.sh starts one run per corpus, and they fill each other's gaps
+/// without more children than cores, which would take some functions past their time limit.
+fn slot() -> Result<Option<File>> {
+    let Ok(slots) = std::env::var(SLOTS_VAR) else { return Ok(None) };
+    let (count, dir) = slots.split_once(':').context("RECORE_DECOMPILE_SLOTS is not <count>:<dir>")?;
+    let count: usize = count.parse().context("the count of RECORE_DECOMPILE_SLOTS")?;
+    anyhow::ensure!(count > 0, "RECORE_DECOMPILE_SLOTS has no slot");
+    loop {
+        for index in 0..count {
+            let file = File::create(Path::new(dir).join(index.to_string())).with_context(|| format!("a slot in {dir}"))?;
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error).context("locking a slot"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Runs `work` on every item, on up to `jobs` threads.
 fn for_each<T: Sync>(items: &[T], jobs: usize, work: impl Fn(&T) + Sync) {
     let next = AtomicUsize::new(0);
@@ -68,6 +93,8 @@ fn for_each<T: Sync>(items: &[T], jobs: usize, work: impl Fn(&T) + Sync) {
 }
 
 pub fn corpus(config: &Config) -> Result<()> {
+    // Before any thread takes one, so that a wrong setting ends the run.
+    drop(slot()?);
     std::fs::create_dir_all(&config.out_dir)?;
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&config.bin_dir)?.map(|e| Ok(e?.path())).collect::<Result<_>>()?;
     paths.sort();
@@ -109,7 +136,9 @@ pub fn corpus(config: &Config) -> Result<()> {
             let binary = binaries[*index].lock().unwrap();
             (binary.path.clone(), binary.callers.clone())
         };
+        let held = slot().expect("a slot was free to take before");
         let (records, c_text) = run_shard(worker(&config.worker, &path), config.timeout, addrs, &callers);
+        drop(held);
         let mut binary = binaries[*index].lock().unwrap();
         binary.records.extend(records);
         binary.c_text.extend(c_text);

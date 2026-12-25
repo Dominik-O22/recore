@@ -240,6 +240,10 @@ class SectionImage : public LoadImage {
   // Instructions that read as one of OPERATIONS, and the index the engine knows the first by.
   unordered_map<uint64_t, pair<uint4, uint32_t>> operations;
   uint4 first_operation = 0;
+  // The engine's operations for arm64's `hvc` and `smc`, and the registers `x0` to `x7`. They hold
+  // the arguments, and the first four then the results. Empty for other processors.
+  vector<uintb> monitor_calls;
+  VarnodeData monitor_registers[8];
   // The loads and the stores that atomic operations are made of.
   unordered_set<uint64_t> atomic_loads, atomic_stores;
   // The registers that instructions of an idiom leave without a value of the program's.
@@ -342,6 +346,18 @@ class SectionImage : public LoadImage {
       if (sec.readonly && !sec.data.empty()) list.insertRange(space, sec.addr, sec.end() - 1);
   }
 
+  bool is_monitor_call(uintb operation) const {
+    return std::find(monitor_calls.begin(), monitor_calls.end(), operation) != monitor_calls.end();
+  }
+
+  // The instruction at `at`, or 0 where the file has none.
+  uint32_t word(uint64_t at) const {
+    const Section *section = find(at);
+    if (section == nullptr) return 0;
+    const uint1 *bytes = section->data.data() + (at - section->addr);
+    return bytes[0] | bytes[1] << 8 | bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+  }
+
   string getArchType() const override { return language; }
   void adjustVma(long) override {}
 };
@@ -396,12 +412,56 @@ class Placed : public PcodeEmit {
   }
 };
 
-// The operations an idiom can read as, which come after the processor's own. The last two are
-// not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
+// The operations an idiom can read as, which come after the processor's own. The next to last two
+// are not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
 // The other sets a register that an idiom leaves without a value of the program's: see
-// AncestorRealistic::enterNode.
-static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "BUG", "WARN", "cfi_failure", "__builtin_trap", "__builtin_ubsantrap", "atomic_load", "left_over"};
-enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, BUG, WARN, CFI_FAILURE, TRAP, UBSAN_TRAP, ATOMIC_LOAD, LEFT_OVER };
+// AncestorRealistic::enterNode. The last gives a result of an `hvc` or `smc` but the first.
+static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "BUG", "WARN", "cfi_failure", "__builtin_trap", "__builtin_ubsantrap", "atomic_load", "left_over", "smccc_result"};
+enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, BUG, WARN, CFI_FAILURE, TRAP, UBSAN_TRAP, ATOMIC_LOAD, LEFT_OVER, SMCCC_RESULT };
+
+// Hands on the p-code of an instruction, with what `hvc` and `smc` take and return: the
+// processor's description has them read and write nothing. A caller finds `x4` to `x17` as they were since
+// version 1.1 of Arm's convention, which is what the kernel's inlined calls count on.
+class Returning : public PcodeEmit {
+  PcodeEmit &out;
+  const SectionImage &image;
+  const int4 arguments;
+
+ public:
+  Returning(PcodeEmit &o, const SectionImage &i, int4 count) : out(o), image(i), arguments(count) {}
+  void dump(const Address &addr, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+    if (opc != CPUI_CALLOTHER || !image.is_monitor_call(vars[0].offset)) {
+      out.dump(addr, opc, outvar, vars, isize);
+      return;
+    }
+    vector<VarnodeData> in(vars, vars + isize);
+    in.insert(in.end(), image.monitor_registers, image.monitor_registers + arguments);
+    VarnodeData result = image.monitor_registers[0];
+    out.dump(addr, opc, &result, in.data(), in.size());
+    for (uintb i = 1; i < 4; ++i) {
+      result = image.monitor_registers[i];
+      VarnodeData in[] = {{image.constant, image.first_operation + SMCCC_RESULT, 4}, {image.constant, i, 4}};
+      out.dump(addr, CPUI_CALLOTHER, &result, in, 2);
+    }
+  }
+};
+
+// Which of the registers `x0` to `x7` an instruction reads and which it sets, a bit for each.
+class Touched : public PcodeEmit {
+  const VarnodeData &first;
+
+  uint4 bit(const VarnodeData &place) const {
+    return place.space == first.space && place.offset >= first.offset && place.offset < first.offset + 64 ? 1 << (place.offset - first.offset) / 8 : 0;
+  }
+
+ public:
+  uint4 reads = 0, sets = 0;
+  Touched(const VarnodeData &x0) : first(x0) {}
+  void dump(const Address &, OpCode, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+    for (int4 i = 0; i < isize; ++i) reads |= bit(vars[i]) & ~sets;
+    if (outvar != nullptr) sets |= bit(*outvar);
+  }
+};
 
 // The translator, which decodes what the image lets the function being decompiled see.
 class SectionSleigh : public Sleigh {
@@ -416,6 +476,41 @@ class SectionSleigh : public Sleigh {
   }
 
   int4 oneInstruction(PcodeEmit &emit, const Address &addr) const override {
+    if (image.monitor_calls.empty()) return instruction(emit, addr);
+    bool calls = (image.word(addr.getOffset()) & 0xffe0001e) == 0xd4000002;  // hvc, smc
+    Returning returning(emit, image, calls ? monitor_arguments(addr) : 0);
+    return instruction(returning, addr);
+  }
+
+ private:
+  // How many registers from `x0` on the code before the `hvc` or `smc` at `call` sets for it, which
+  // are its arguments. The search goes back to where control comes from elsewhere for sure, such as
+  // a call, and not past the function's start. The arguments end before the first register that the
+  // code reads itself after it sets it, other than to branch on it: it only computes with that one.
+  int4 monitor_arguments(const Address &call) const {
+    const int4 FARTHEST = 32;
+    uint4 sets = 0, reads = 0;
+    for (int4 back = 1; back <= FARTHEST && image.current != ~(uint64_t)0 && call.getOffset() >= image.current + 4 * back; ++back) {
+      Address at = call - 4 * back;
+      uint32_t word = image.word(at.getOffset());
+      if ((word & 0x7c000000) == 0x14000000 || (word & 0xfe000000) == 0xd6000000 || (word & 0xff000000) == 0xd4000000) break;  // b, bl, br, ret, traps
+      if ((word & 0x7c000000) == 0x34000000) continue;  // cbz, cbnz, tbz, tbnz
+      Touched touched(image.monitor_registers[0]);
+      try {
+        Sleigh::oneInstruction(touched, at);
+      } catch (const LowlevelError &) {
+        break;
+      }
+      sets |= touched.sets;
+      reads |= touched.reads & ~sets;
+    }
+    uint4 scratch = sets & reads, arguments = sets & ((scratch & -scratch) - 1);
+    int4 count = 0;
+    while (arguments >> count != 0) ++count;
+    return count;
+  }
+
+  int4 instruction(PcodeEmit &emit, const Address &addr) const {
     uintb at = addr.getOffset();
     if (image.hidden(at)) throw BadDataError("The instruction is the entry of another function");
     if (image.folds && image.current != ~(uint64_t)0) {
@@ -821,6 +916,11 @@ class SectionArchitecture : public SleighArchitecture {
     image->space = getDefaultCodeSpace();
     image->constant = translate->getConstantSpace();
     image->first_operation = userops.getOp(OPERATIONS[0])->getIndex();
+    for (const char *name : {"CallHyperVisor", "CallSecureMonitor"}) {
+      const UserPcodeOp *call = userops.getOp(name);
+      if (call != nullptr) image->monitor_calls.push_back(call->getIndex());
+    }
+    for (int4 i = 0; i < 8 && !image->monitor_calls.empty(); ++i) image->monitor_registers[i] = translate->getRegister("x" + to_string(i));
     // A number, as what the function loaded was: without a type, more arrays take the slot in.
     Datatype *canary = types->getBase(8, TYPE_UINT);
     userops.registerOp(new DatatypeUserOp(OPERATIONS[STACK_CANARY], this, image->first_operation + STACK_CANARY, canary));
@@ -857,6 +957,7 @@ class SectionArchitecture : public SleighArchitecture {
     return image->folds && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
   }
   bool runsOtherCode(const PcodeOp *op) const override {
+    if (image->is_monitor_call(op->getIn(0)->getOffset())) return true;
     uintb operation = op->getIn(0)->getOffset() - image->first_operation;
     return image->folds && operation >= STACK_CANARY_CHECK && operation <= UBSAN_TRAP;
   }
@@ -865,7 +966,9 @@ class SectionArchitecture : public SleighArchitecture {
     return image->folds && (operation == BUG || operation == TRAP || operation == UBSAN_TRAP);
   }
   bool isLeftOver(const PcodeOp *op) const override {
-    return image->folds && op->getIn(0)->getOffset() == image->first_operation + LEFT_OVER;
+    // Nor is a second result of a `hvc` meant for the next call when nothing here reads it.
+    uintb operation = op->getIn(0)->getOffset() - image->first_operation;
+    return operation == LEFT_OVER || operation == SMCCC_RESULT;
   }
   bool isAtomicStore(const PcodeOp *op) const override {
     if (!image->folds || image->atomic_stores.count(op->getAddr().getOffset()) == 0) return false;
@@ -1667,13 +1770,12 @@ static Symbol *local_at(Funcdata *fd, const string &place) {
 
 // Keeps what stands in for an idiom without being part of the program out of the C: the marks
 // before atomic loads, and what an idiom leaves in a register, whose variable gets no name, so that
-// the printer declares none.
+// the printer declares none. And the results of a `hvc` or `smc` that nothing reads.
 static void hide_folded(const SectionImage &image, Funcdata *fd) {
-  if (!image.folds) return;
   for (auto it = fd->beginOp(CPUI_CALLOTHER); it != fd->endOp(CPUI_CALLOTHER); ++it) {
     PcodeOp *op = *it;
-    uintb operation = op->getIn(0)->getOffset();
-    if (operation != image.first_operation + ATOMIC_LOAD && operation != image.first_operation + LEFT_OVER) continue;
+    uintb operation = op->getIn(0)->getOffset() - image.first_operation;
+    if (operation != ATOMIC_LOAD && operation != LEFT_OVER && (operation != SMCCC_RESULT || op->getOut() != nullptr)) continue;
     fd->opMarkNonPrinting(op);
     HighVariable *left = op->getOut() == nullptr ? nullptr : op->getOut()->getHigh();
     if (left != nullptr && left->numInstances() == 1 && left->getSymbol() != nullptr) fd->getScopeLocal()->renameSymbol(left->getSymbol(), "");
@@ -2733,15 +2835,19 @@ static void dump_members(const RdSession *session, const Funcdata *fd, ostream &
   sort(ops.begin(), ops.end(), [](const PcodeOp *a, const PcodeOp *b) { return a->getTime() < b->getTime(); });
   CollectPcode lifted;
   for (const PcodeOp *op : ops) {
-    // A load keeps the place its instruction leaves the value in.
+    // A load keeps the place its instruction leaves the value in, or hands it to the cast of what
+    // it loads.
     int4 part = -1;
     if (op->code() == CPUI_LOAD) {
+      const Varnode *loaded = op->getOut();
+      const PcodeOp *use = loaded->loneDescend();
+      if (use != nullptr && use->code() == CPUI_CAST) loaded = use->getOut();
       lifted.clear();
       session->arch->translate->oneInstruction(lifted, op->getAddr());
       int4 loads = 0;
       for (const CollectPcode::Op &raw : lifted.ops) {
         if (raw.code != CPUI_LOAD) continue;
-        if (raw.output.getAddr() == op->getOut()->getAddr()) part = loads;
+        if (raw.output.getAddr() == op->getOut()->getAddr() || raw.output.getAddr() == loaded->getAddr()) part = loads;
         loads += 1;
       }
     }
@@ -4112,8 +4218,41 @@ static const Varnode *accessed(const PcodeOp *op, AddrSpace *data, const Varnode
   return op->getIn(1);
 }
 
-// The evidence for one function, with the tables it points into and the parameters of each
-// object, which a plan's lock goes on.
+// The member of `type`, or of a struct in it, that starts at `offset` and is `size` bytes: one for
+// each alternative of a union, and none where nothing starts there.
+static vector<Datatype *> members_at(Datatype *type, int8 offset, int4 size) {
+  while (type != nullptr && type->getSize() >= size) {
+    if (type->getMetatype() == TYPE_UNION) {
+      vector<Datatype *> all;
+      for (int4 i = 0; i < type->numDepend(); ++i)
+        for (Datatype *member : members_at(type->getDepend(i), offset, size)) all.push_back(member);
+      return all;
+    }
+    if (type->getMetatype() != TYPE_STRUCT && type->getMetatype() != TYPE_ARRAY) {
+      if (offset == 0 && type->getSize() == size) return {type};
+      break;
+    }
+    type = type->getSubType(offset, &offset);
+  }
+  return {};
+}
+
+// The struct or union `type` points to, or null.
+static Datatype *struct_behind(const Datatype *type) {
+  if (type->getMetatype() != TYPE_PTR) return nullptr;
+  Datatype *to = static_cast<const TypePointer *>(type)->getPtrTo();
+  return to->getMetatype() == TYPE_STRUCT || to->getMetatype() == TYPE_UNION ? to : nullptr;
+}
+
+// Whether `type` says nothing of what a pointer of it points to.
+static bool points_to_anything(const Datatype *type) {
+  if (type->getMetatype() != TYPE_PTR) return type->getMetatype() == TYPE_UNKNOWN;
+  type_metatype to = static_cast<const TypePointer *>(type)->getPtrTo()->getMetatype();
+  return to == TYPE_VOID || to == TYPE_UNKNOWN;
+}
+
+// The evidence for one function, with the tables it points into and the values of each object
+// that a plan's lock goes on: its parameters, and what comes from a `void *` member.
 struct Gathered {
   RdEvidence evidence;
   vector<RdObject> objects;
@@ -4148,6 +4287,7 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
   if (roots.empty()) return;
   // Values the code uses as numbers, not pointers: an object they belong to is no struct.
   vector<const Varnode *> numeric;
+  vector<pair<const Varnode *, const Varnode *>> compared;
   const int64_t far = 0x10000;
   for (auto it = fd.beginOpAlive(); it != fd.endOpAlive(); ++it) {
     const PcodeOp *op = *it;
@@ -4163,6 +4303,7 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
         for (int4 slot = 0; slot < 2; ++slot)
           if (input(slot)->isConstant() && input(slot)->getOffset() != 0 && pointer_value(input(1 - slot), word))
             numeric.push_back(input(1 - slot));
+        if ((op->code() == CPUI_INT_EQUAL || op->code() == CPUI_INT_NOTEQUAL) && pointer_value(input(0), word) && pointer_value(input(1), word)) compared.push_back({input(0), input(1)});
         continue;
       default:
         break;
@@ -4269,6 +4410,125 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
   }
   out.objects.assign(classes.size(), RdObject{INT64_MAX, INT64_MIN, 0, 0, 0, nullptr});
   out.root_nodes.assign(classes.size(), {});
+  // A `void *` member says nothing of its object, such as the struct a driver keeps in its device's
+  // `driver_data`. So the object gets one as that of a parameter without a type does, unless a
+  // declared type says elsewhere what it is, or the code calculates with it as with a number.
+  struct Known {
+    int cls;
+    Datatype *type;
+    int64_t start;  // where in the class the struct starts
+  };
+  vector<Known> known;
+  set<int> typed;
+  auto declare = [&](const Varnode *vn, const Datatype *type) {
+    if (vn == nullptr || points_to_anything(type) || !objects.has(vn)) return;
+    pair<int, int64_t> at = objects.find(vn);
+    auto found = numbers.find(at.first);
+    if (found == numbers.end() || at.second == bases[found->second]) typed.insert(at.first);
+    Datatype *to = struct_behind(type);
+    if (to == nullptr || to->isIncomplete()) return;
+    if (none_of(known.begin(), known.end(), [&](const Known &other) { return other.cls == at.first && other.type == to && other.start == at.second; }))
+      known.push_back({at.first, to, at.second});
+  };
+  auto takes = [&](const PcodeOp *call, const FuncProto &callee) {
+    for (int4 i = 0; i < callee.numParams() && i + 1 < call->numInput(); ++i) {
+      const Varnode *vn = call->getIn(i + 1);
+      const Datatype *type = callee.getParam(i)->getType();
+      declare(vn, type);
+      // The address of a struct on the stack says what its members hold.
+      const PcodeOp *def = vn->isWritten() ? vn->getDef() : nullptr;
+      Datatype *to = struct_behind(type);
+      if (to == nullptr || def == nullptr || (def->code() != CPUI_INT_ADD && def->code() != CPUI_PTRSUB) || !def->getIn(0)->isSpacebase() || !def->getIn(1)->isConstant()) continue;
+      for (const Varnode *held : objects.nodes) {
+        if (held->getSpace() != stack) continue;
+        uintb offset = stack->wrapOffset(held->getOffset() - def->getIn(1)->getOffset());
+        if (offset >= (uintb)to->getSize()) continue;
+        for (Datatype *member : members_at(to, (int8)offset, word)) declare(held, member);
+      }
+    }
+  };
+  for (const Varnode *vn : objects.nodes)
+    if (vn->isTypeLock()) declare(vn, vn->getType());
+  for (int4 i = 0; i < fd.numCalls(); ++i) {
+    const FuncCallSpecs *fc = fd.getCallSpecs(i);
+    if (fc->isOutputLocked()) declare(fc->getOp()->getOut(), fc->getOutputType());
+    if (fc->isInputLocked()) takes(fc->getOp(), *fc);
+  }
+  if (proto.isOutputLocked())
+    for (auto it = fd.beginOp(CPUI_RETURN); it != fd.endOp(CPUI_RETURN); ++it)
+      if (!(*it)->isDead() && (*it)->numInput() > 1) declare((*it)->getIn(1), proto.getOutputType());
+  for (size_t i = 0; i < known.size(); ++i) {
+    const Known at = known[i];
+    for (const auto &field : pointed[at.cls]) {
+      if (field.first < at.start) continue;
+      for (const Datatype *type : members_at(at.type, field.first - at.start, word)) {
+        declare(field.second, type);
+        // A member that points to a function says what a call through it takes.
+        const Datatype *to = type->getMetatype() == TYPE_PTR ? static_cast<const TypePointer *>(type)->getPtrTo() : type;
+        const FuncProto *callee = to->getMetatype() == TYPE_CODE ? static_cast<const TypeCode *>(to)->getPrototype() : nullptr;
+        for (int4 call = 0; callee != nullptr && call < fd.numCalls(); ++call) {
+          const PcodeOp *op = fd.getCallSpecs(call)->getOp();
+          if (op->code() == CPUI_CALLIND && objects.has(op->getIn(0)) && objects.find(op->getIn(0)) == objects.find(field.second)) takes(op, *callee);
+        }
+      }
+    }
+    // A pointer compared with one to a struct points to that struct too.
+    for (const pair<const Varnode *, const Varnode *> &two : compared)
+      for (const auto &sides : {two, make_pair(two.second, two.first)})
+        if (objects.find(sides.first) == make_pair(at.cls, at.start)) declare(sides.second, arch->types->getTypePointer(word, at.type, data->getWordSize()));
+  }
+  for (const Varnode *vn : objects.nodes) {
+    if (!vn->isWritten()) continue;
+    switch (vn->getDef()->code()) {
+      case CPUI_INT_LEFT:
+      case CPUI_INT_RIGHT:
+      case CPUI_INT_SRIGHT:
+      case CPUI_INT_MULT:
+      case CPUI_INT_DIV:
+      case CPUI_INT_REM:
+      case CPUI_INT_ZEXT:
+      case CPUI_INT_SEXT:
+        typed.insert(objects.find(vn).first);
+      default:
+        break;
+    }
+  }
+  // The name of such an object's slot is the parameter's with the offsets of the members that lead
+  // to the object, each from the first struct declared in the class it is a member of.
+  map<int, int64_t> first;
+  for (const Known &at : known) {
+    auto found = first.emplace(at.cls, at.start).first;
+    found->second = min(found->second, at.start);
+  }
+  map<int, string> slots;
+  vector<int> reached;
+  for (const Varnode *root : roots) {
+    ostringstream slot;
+    if (root->getSpace() == stack)
+      slot << "stack" << hex << root->getOffset();
+    else
+      slot << arch->translate->getRegisterName(root->getSpace(), root->getOffset(), root->getSize());
+    if (root->isTypeLock() && slots.emplace(objects.find(root).first, slot.str()).second) reached.push_back(objects.find(root).first);
+  }
+  map<int, string> starts;
+  for (size_t i = 0; i < reached.size(); ++i) {
+    for (const Known &at : known) {
+      if (at.cls != reached[i]) continue;
+      for (const auto &field : pointed[at.cls]) {
+        if (field.first < at.start) continue;
+        vector<Datatype *> types = members_at(at.type, field.first - at.start, word);
+        if (types.empty()) continue;
+        pair<int, int64_t> child = objects.find(field.second);
+        ostringstream slot;
+        slot << slots[at.cls] << '_' << hex << field.first - first[at.cls];
+        if (!all_of(types.begin(), types.end(), points_to_anything)) {
+          if (slots.emplace(child.first, slot.str()).second) reached.push_back(child.first);
+        } else if (typed.count(child.first) == 0 && first.count(child.first) == 0 && child.second == bases[numbers[child.first]]) {
+          starts.emplace(child.first, slot.str());
+        }
+      }
+    }
+  }
   vector<const Datatype *> declared(classes.size(), nullptr);
   for (const Varnode *vn : objects.nodes) {
     pair<int, int64_t> at = objects.find(vn);
@@ -4332,6 +4592,37 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
       out.registers.push_back(reg);
       out.passed.push_back({found->second, session->offset(fc->getEntryAddress()), on_stack ? nullptr : out.registers.back().c_str(),
                             on_stack ? where.getOffset() : 0, at.second - bases[found->second]});
+    }
+  }
+  // No type reaches these objects from the member, so each value that is one is locked.
+  set<int> below;
+  vector<int> next;
+  for (const auto &start : starts) {
+    uint32_t object = numbers[start.first];
+    out.registers.push_back(start.second);
+    out.roots.push_back({object, out.registers.back().c_str(), 0, 0});
+    for (const Varnode *vn : objects.nodes) {
+      OpCode code = vn->isWritten() ? vn->getDef()->code() : CPUI_COPY;
+      if ((code == CPUI_LOAD || code == CPUI_CALL || code == CPUI_CALLIND) && objects.find(vn) == make_pair(start.first, bases[object]))
+        out.root_nodes[object].push_back(const_cast<Varnode *>(vn));
+    }
+    below.insert(start.first);
+    next.push_back(start.first);
+  }
+  // Nor does a struct below one of them replace a declared type. One without a layout is no type to
+  // replace: a recovered struct prints under its name.
+  while (!next.empty()) {
+    int cls = next.back();
+    next.pop_back();
+    for (const auto &field : pointed[cls]) {
+      int child = objects.find(field.second).first;
+      if (!below.insert(child).second) continue;
+      RdObject &object = out.objects[numbers[child]];
+      if (object.label != nullptr) continue;
+      if (typed.count(child) != 0 || first.count(child) != 0)
+        object.locked = 1;
+      else
+        next.push_back(child);
     }
   }
   for (const auto &steps : objects.strides) {

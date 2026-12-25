@@ -3915,6 +3915,7 @@ int4 RulePropagateCopy::applyOp(PcodeOp *op,Funcdata &data)
   if (invn == vn)
     throw LowlevelError("Self-defined varnode");
   if (!invn->isHeritageKnown()) return 0; // Don't propagate free's away from their first use
+  if (data.getArch()->isAtomicLoadOfGlobal(op)) return 0;	// recore
   list<PcodeOp *>::const_iterator iter = vn->beginDescend();
   int4 count = 0;
   while(iter != vn->endDescend()) {

@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  # Four runners at once. Core's tests get their own, so the rest don't wait for core's test build,
+  # Six runners at once. Core's tests get their own, so the rest don't wait for core's test build,
   # and the player builds in its own workspace.
   check:
     name: ${{ matrix.name }}
@@ -20,9 +20,14 @@ jobs:
         include:
           - name: clippy
             run: cargo clippy --profile ci --workspace --all-targets -- -D warnings
-          # With the ignored tests: the decoders' agreement with yaxpeax-arm on every word.
           - name: core tests
-            run: cargo test --profile ci -p recore -- --include-ignored
+            run: cargo test --profile ci -p recore -- --include-ignored --skip decoders_agree
+          # The decoders' agreement with yaxpeax-arm on every word, which takes longer than every
+          # other test together.
+          - name: decoders a32 a64
+            run: cargo test --profile ci -p recore --lib -- --ignored decoders_agree::a
+          - name: decoders thumb
+            run: cargo test --profile ci -p recore --lib -- --ignored decoders_agree::thumb
           - name: other tests
             run: cargo test --profile ci --workspace --exclude recore
           # The player is a workspace of its own; cpal plays through ALSA on Linux.
