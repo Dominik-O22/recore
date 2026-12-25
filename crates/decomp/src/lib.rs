@@ -366,10 +366,6 @@ pub struct Decompiled {
     /// What the C names at each load and store, if [`Session::keep_members`] asked for it.
     pub members: Vec<members::Access>,
     pub locals: Vec<Local>,
-    /// The functions it calls with a constant that could be one of several parameters, each with
-    /// its prototype, whose parameter names say which. Empty unless the session's style is
-    /// [`Style::Decompile`].
-    pub prototypes: Vec<(String, String)>,
 }
 
 /// One disassembled instruction.
@@ -600,6 +596,14 @@ impl Session {
         check(|err, len| unsafe { ffi::rd_open_return(self.raw.as_ptr(), name.as_ptr(), err, len) != 0 })
     }
 
+    /// Prints calls to the function `name` without the names of its arguments, which the C has at
+    /// a call that passes a constant and could mean one of several numbers by it.
+    pub fn leave_unexplained(&mut self, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        unsafe { ffi::rd_leave_unexplained(self.raw.as_ptr(), name.as_ptr()) };
+        Ok(())
+    }
+
     /// Declares that the GOT entry at `slot` points to the imported function `name`. Indirect
     /// calls through the slot then show up as calls to `name`, and end control flow if `noreturn`.
     pub fn add_import(&mut self, slot: u64, name: &str, noreturn: bool) -> Result<()> {
@@ -809,6 +813,12 @@ impl Session {
     /// the instruction the line came from, in a column, where it came from one.
     pub fn keep_addresses(&mut self, keep: bool) {
         unsafe { ffi::rd_set_addresses(self.raw.as_ptr(), keep.into()) }
+    }
+
+    /// Whether every later [`Session::decompile`] prints the name of a parameter in front of its
+    /// argument, as in `/*size*/0x168`, which it does until told otherwise.
+    pub fn name_arguments(&mut self, name: bool) {
+        unsafe { ffi::rd_name_arguments(self.raw.as_ptr(), name.into()) }
     }
 
     /// With `keep`, every later [`Session::decompile`] also returns the function's data flow.
@@ -1119,7 +1129,6 @@ impl Session {
                 locals,
                 flow: if flow.is_empty() { None } else { Some(Flow::parse(&flow)?) },
                 members: members::parse(&text(out.members))?,
-                prototypes: text(out.prototypes).lines().filter_map(|line| line.split_once('\t')).map(|(name, prototype)| (name.into(), prototype.into())).collect(),
                 c_text: text(out.c_text),
                 params,
                 return_type: text(out.return_type),

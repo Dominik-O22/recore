@@ -276,6 +276,11 @@ pub fn read(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64,
     Ok(types)
 }
 
+/// What a struct or union without a name inside another is called, by its offset there.
+pub(crate) fn unnamed_member(offset: u64) -> String {
+    format!("anon_{offset:x}")
+}
+
 /// The `index`th member of the struct or union `entry`, its type mapped by `id`.
 fn member(blob: &Blob, entry: &Entry, index: usize, id: &impl Fn(u32) -> TypeId) -> Field {
     let (name, kind, offset) = (blob.trailer(entry, 3 * index), blob.trailer(entry, 3 * index + 1), blob.trailer(entry, 3 * index + 2));
@@ -293,8 +298,7 @@ fn member(blob: &Blob, entry: &Entry, index: usize, id: &impl Fn(u32) -> TypeId)
         }
     }
     let name = match blob.string(name) {
-        // An unnamed struct or union inside this one, named as DWARF's reader names it.
-        "" => format!("anon_{:x}", first / 8),
+        "" => unnamed_member(first / 8),
         name => name.to_string(),
     };
     let bitfield = width != 0 || first % 8 != 0;
@@ -387,9 +391,15 @@ fn pointers(types: &Types, id: TypeId, base: u64, path: &str, depth: u32, visits
             return;
         }
         *visits -= 1;
-        let path = if path.is_empty() { field.name.clone() } else { format!("{path}.{}", field.name) };
-        let offset = base.saturating_add(field.offset);
         let kind = underlying(types, field.kind);
+        // C names what an unnamed struct holds as members of the struct around it.
+        let unnamed = matches!(types.get(kind), Type::Composite { name, .. } if name.starts_with("anon_")) && field.name == unnamed_member(field.offset);
+        let path = match (path, field.name.as_str()) {
+            (path, _) if unnamed => path.to_string(),
+            ("", name) => name.to_string(),
+            (path, name) => format!("{path}.{name}"),
+        };
+        let offset = base.saturating_add(field.offset);
         match types.get(kind) {
             Type::Pointer(target) => out.push((offset, path, signature(types, underlying(types, *target)))),
             Type::Composite { union: false, .. } if depth > 0 => pointers(types, kind, offset, &path, depth - 1, visits, out),

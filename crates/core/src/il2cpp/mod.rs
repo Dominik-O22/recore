@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use rustc_hash::FxHashMap;
 
-use crate::image::Image;
+use crate::image::{Image, SectionFinder};
 pub use metadata::Metadata;
 use tables::{Tables, code};
 
@@ -222,16 +222,26 @@ pub fn load(image: &Image, path: &Path) -> Result<Il2Cpp> {
 /// The 64-bit words of the binary, with the targets its relocations put in them.
 struct Words<'a> {
     image: &'a Image,
+    sections: SectionFinder<'a>,
     relocated: FxHashMap<u64, u64>,
 }
 
-impl Words<'_> {
+impl<'a> Words<'a> {
+    fn new(image: &'a Image) -> Self {
+        Words { image, sections: SectionFinder::new(&image.sections), relocated: image.relative_targets.iter().copied().collect() }
+    }
+
+    fn bytes_from(&self, addr: u64) -> Option<&'a [u8]> {
+        let section = self.sections.find(addr)?;
+        section.data.get((addr - section.addr) as usize..)
+    }
+
     fn u32(&self, addr: u64) -> Option<u32> {
-        Some(u32::from_le_bytes(self.image.bytes_from(addr)?.get(..4)?.try_into().ok()?))
+        Some(u32::from_le_bytes(self.bytes_from(addr)?.get(..4)?.try_into().ok()?))
     }
 
     fn u64(&self, addr: u64) -> Option<u64> {
-        Some(u64::from_le_bytes(self.image.bytes_from(addr)?.get(..8)?.try_into().ok()?))
+        Some(u64::from_le_bytes(self.bytes_from(addr)?.get(..8)?.try_into().ok()?))
     }
 
     /// The pointer stored at `addr`: what a relocation puts there, or else the word itself.
@@ -246,7 +256,7 @@ impl Words<'_> {
     }
 
     fn text(&self, addr: u64) -> Option<&str> {
-        let bytes = self.image.bytes_from(addr)?;
+        let bytes = self.bytes_from(addr)?;
         std::str::from_utf8(&bytes[..bytes.iter().take(512).position(|&byte| byte == 0)?]).ok()
     }
 }
@@ -284,7 +294,7 @@ struct Builder<'a> {
 impl<'a> Builder<'a> {
     fn new(image: &'a Image, metadata: &'a Metadata) -> Result<Builder<'a>> {
         ensure!(image.machine.pointer_size() == 8, "IL2CPP builds are read for 64-bit code only");
-        let words = Words { image, relocated: image.relative_targets.iter().copied().collect() };
+        let words = Words::new(image);
         let modules = tables::find_modules(&words, metadata);
         let tables = if metadata.version >= 100 { Tables::discovered(&words, metadata) } else { Tables::registered(&words, metadata, &modules) };
         let tables = tables.context("the binary's type table is not where it was looked for")?;
@@ -904,7 +914,7 @@ mod tests {
         let metadata = metadata();
         let (image, root) = nested_generics(32);
         let tables = Tables { types: (0, 0), field_offsets: None, sizes: None, generic_insts: None, method_specs: None, generic_method_table: None, generic_method_pointers: None };
-        let builder = Builder { words: Words { image: &image, relocated: Default::default() }, metadata: &metadata, tables, modules: Vec::new(), read: Default::default() };
+        let builder = Builder { words: Words::new(&image), metadata: &metadata, tables, modules: Vec::new(), read: Default::default() };
         // The innermost generic level is read whole; the next, of 32 * 33 types, is cut off.
         assert_eq!(builder.ty_at(root + 31 * LEVEL, 0), Ty::Generic(0, vec![Ty::Def(0); 32]));
         assert_eq!(builder.ty_at(root + 30 * LEVEL, 0), Ty::Unknown);
