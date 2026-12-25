@@ -2,7 +2,7 @@
   "corpus-arm64/bin/deb__cmake__ctest": {
     "analysis": 2416917740,
     "again": 68496939,
-    "setup": 830085595,
+    "setup": 843274712,
     "decompile": 2449617002,
     "lookups": 309781684,
     "dataflow": 2052034969,
@@ -39,9 +39,9 @@
     "analysis": 43123208,
     "again": 5975615,
     "setup": 404939062,
-    "decompile": 675163441,
+    "decompile": 727003083,
     "lookups": 63344118,
-    "dataflow": 635792756,
+    "dataflow": 648636099,
     "diff": 22796705
   },
   "corpus-arm64/bin/deb__re2c__re2rust": {
@@ -171,7 +171,7 @@
     "diff": 57908897245
   },
   "corpus-pe/bin/git__git-remote-https.exe": {
-    "analysis": 745278734,
+    "analysis": 753018546,
     "again": 23764595,
     "setup": 597761770,
     "decompile": 864642194,
@@ -324,7 +324,7 @@
     "diff": 10537677
   },
   "corpus/bin/fd__fd": {
-    "analysis": 904849723,
+    "analysis": 914901266,
     "again": 16527084,
     "setup": 497902504,
     "decompile": 1808575815,
