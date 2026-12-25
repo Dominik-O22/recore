@@ -1128,7 +1128,7 @@ struct RdSession {
   set<pair<uint64_t, uint64_t>> format_calls;
   // Names given to variables, per function: the variable's place and its name.
   map<uint64_t, vector<pair<string, string>>> local_names;
-  // Where and as what each function decompiled so far returns its value, if it returns one.
+  // Where and as what each function learned so far returns its value, if it returns one.
   map<RdLearned, ParameterPieces> outputs;
   // Functions the debug information says return a value and not of what size.
   set<uint64_t> returns_value;
@@ -4977,8 +4977,9 @@ class Worn {
       auto found = session->learned.find(seen);
       if (seen.function == decompiled || found == session->learned.end()) continue;
       worn.push_back({session->function(seen.function), &found->second});
-      worn.back().first->getFuncProto().swap(*worn.back().second);
     }
+    // Only once all are found, since the destructor does not run for a constructor that throws.
+    for (const auto &each : worn) each.first->getFuncProto().swap(*each.second);
   }
   ~Worn() {
     for (const auto &each : worn) each.first->getFuncProto().swap(*each.second);
@@ -4988,8 +4989,7 @@ class Worn {
 // Decompiles the function at `addr`, knowing of other functions what was declared and what was learned
 // of those that rd_see named. With `learn` not negative that is for its callers' sake: they are asked
 // nothing, and the session keeps what a call to the function passes and returns, as learned at the depth
-// `learn`. `storage`, if not null, is where it
-// takes its arguments, as for rd_set_storage, for this once.
+// `learn`. `storage`, if not null, is where it takes its arguments, as for rd_set_storage, for this once.
 int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *storage, RdDecompiled *out, char *err, size_t errlen) {
   Funcdata *fd = nullptr;
   SectionArchitecture *arch = session->arch;
@@ -5008,6 +5008,8 @@ int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *stora
   session->arch->result_at = Address();
   global->guess();
   arch->forget_context();
+  // It keeps what it read at an address, whichever type of character it read it as.
+  arch->stringManager->clear();
   bool ok = guarded(err, errlen, [&] {
     fd = session->function(addr);
     as_declared.reset(new AsDeclared(fd));

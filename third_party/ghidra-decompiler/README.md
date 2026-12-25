@@ -256,6 +256,8 @@ SLEIGH compiler. The `.sla` format version must match the engine.
     symbols of its scope, and `copy` has every call to it share them. What upstream then recovers at
     one call changes the function and its other calls. `restore` puts a prototype back as `copyApart`
     copied it, and `swap` exchanges two, for `crates/decomp/shim`.
+  - `cpp/funcdata.cc`, `Funcdata::clear`: forgets that types did not settle, which upstream keeps, so
+    that a function analysed twice gets other types the second time.
   - `cpp/override.hh` and `cpp/override.cc`, `Override::copyFound`: the analysis of a function may add
     overrides, which stay for its next analysis. The shim keeps those it was given and puts them back.
   - `cpp/heritage.cc`, `HeritageInfo::reset`: goes back to the space's own delay of dead code removal.

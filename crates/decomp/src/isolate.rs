@@ -134,8 +134,8 @@ enum Event {
     /// The binary is loaded and the session is set up.
     Ready,
     Done { record: Box<FunctionRecord>, c_text: Option<String> },
-    /// The functions a function calls whose parameters the session does not hold yet.
-    Callees(Vec<Learned>),
+    /// The functions still to learn before one is decompiled, and whether it knows any then.
+    Callees { wanted: Vec<Learned>, knows: bool },
     Listing(Result<Vec<Instruction>, String>),
     Register(Result<(String, u64, u32), String>),
     Flow(Result<Flow, String>),
@@ -569,6 +569,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     let texts: HashSet<u64> = analysis.strings.iter().filter(|string| raw && !string.wide).map(|string| string.addr).collect();
     let formats = if raw { &texts } else { &conversions };
     let mut formatted: HashSet<u64> = HashSet::new();
+    let mut through: HashMap<u64, Vec<u64>> = HashMap::new();
     // The pieces of each function apart from its entry, whose code is its own too.
     let mut fragments: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
     if lazy_globals {
@@ -594,16 +595,32 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         let imports = analysis.imports.iter().filter(|import| is_failure(&import.name)).map(|import| CallTarget::Import(import.slot));
         facts.names.iter().filter(|(_, name)| is_failure(name)).map(|&(addr, _)| CallTarget::Function(addr)).chain(imports).collect()
     };
+    // The function at `entry` and those whose code its own runs on into, past where they start: a
+    // `.cold` piece jumps back into the function it was split from. The engine decompiles that too.
+    let runs_through = |entry: u64| -> Vec<u64> {
+        let mut through = vec![entry];
+        let mut next = 0;
+        while let Some(&function) = through.get(next) {
+            next += 1;
+            for target in recore::cfg::jumps_out(&image, &body(function)) {
+                if let Some(owner) = calls.owner(target).filter(|&owner| owner != target && !through.contains(&owner)) {
+                    through.push(owner);
+                }
+            }
+        }
+        through
+    };
     // Readies the session to decompile the function at `entry`: what the debug information says
-    // of it, of its callees with `with_callees`, and of the globals its code refers to if those
+    // of it, of what the code it runs through calls, and of the globals that code refers to if those
     // go in lazily, with the edits' names and types over them as they would be had every global
     // gone in first; the arguments of the formats its calls pass; what was learned of the functions
     // `seen`; and what it returns if it ends by jumping to one of those or an import, which the
     // engine does not see.
     let mut prepare = |session: &mut Session, importer: &mut Option<crate::types::Importer>, edits: &Edits, entry: u64, seen: &[Learned]| {
+        let through = through.entry(entry).or_insert_with(|| runs_through(entry));
         if let Some(importer) = importer {
-            importer.functions(session, std::iter::once(entry).chain(callees(entry)));
-            let given = if lazy_globals { importer.globals_at(session, referred(entry)) } else { Vec::new() };
+            importer.functions(session, std::iter::once(entry).chain(through.iter().flat_map(|&function| callees(function))));
+            let given = if lazy_globals { importer.globals_at(session, through.iter().flat_map(|&function| referred(function))) } else { Vec::new() };
             if !given.is_empty() {
                 for (addr, name, kind) in edits.globals(&analysis).into_iter().filter(|global| given.iter().any(|extent| extent.contains(&global.0))) {
                     let _ = session.add_global(addr, &name, kind);
@@ -623,7 +640,9 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         let call = |at: u64| calls.binary_search_by_key(&at, |call| call.at).ok().map(|index| &calls[index]);
         let fails = |at: u64| call(at).is_some_and(|call| canary_failures.contains(&call.target));
         let ends = |at: u64| call(at).is_some_and(|call| call.noreturn);
-        session.fold(&recore::idioms::folds(&image, entry, || body(entry), &fails, &ends));
+        for &function in through.iter() {
+            session.fold(&recore::idioms::folds(&image, function, || body(function), &fails, &ends));
+        }
         for (at, target, position, format) in text_calls(entry, &|addr| formats.contains(&addr)) {
             // One the engine does not take leaves the call to be worked out as before.
             let _ = session.format_call(entry, at, target, position, format);
@@ -660,8 +679,10 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             Request::Callees(addr) => {
                 let mut wanted = Vec::new();
                 let mut listed = HashSet::new();
-                shown_with(addr).into_iter().for_each(|callee| known_first(callee, &knows, &mut |next| !learned.contains(&next) && listed.insert(next), &mut wanted));
-                send(&Event::Callees(wanted))?;
+                let known = shown_with(addr);
+                let knows_any = !known.is_empty();
+                known.into_iter().for_each(|callee| known_first(callee, &knows, &mut |next| !learned.contains(&next) && listed.insert(next), &mut wanted));
+                send(&Event::Callees { wanted, knows: knows_any })?;
                 continue;
             }
             Request::Listing { start, end, pcode } => {
@@ -762,7 +783,9 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         if !matches!(request, Request::DecompileUnnamed(_)) {
             let seen = knows(as_learned);
             let as_shown = seen == shown_with(addr);
-            if (for_callers || as_shown) && learned.insert(as_learned) {
+            // One asked for when the time was over may be here before what it is learned knowing.
+            let known = seen.iter().all(|seen| learned.contains(seen));
+            if (for_callers || (as_shown && known)) && learned.insert(as_learned) {
                 let event = run(&mut session, addr, &seen, Some((as_learned, as_shown)));
                 if as_shown {
                     ready.insert(as_learned, event);
@@ -771,7 +794,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             if for_callers {
                 // The parent only waits for this to finish. A failure leaves the callers as well off
                 // as they were.
-                send(&Event::Callees(Vec::new()))?;
+                send(&Event::Callees { wanted: Vec::new(), knows: false })?;
                 continue;
             }
             if let Some(event) = ready.remove(&as_learned)
@@ -1006,6 +1029,12 @@ impl<'a> Calls<'a> {
             .filter(move |call| call.target != CallTarget::Function(entry))
     }
 
+    /// The function whose code is at `addr`.
+    fn owner(&self, addr: u64) -> Option<u64> {
+        let (_, end, owner) = *self.ranges[..self.ranges.partition_point(|range| range.0 <= addr)].last()?;
+        (addr < end).then_some(owner)
+    }
+
     /// The jumps each function leaves by for good, by entry point.
     fn tail_callees(&self) -> CallGraph {
         let mut tail = CallGraph::new();
@@ -1177,8 +1206,8 @@ impl Worker {
     }
 
     /// Gives the callers of `function`, as [`returning_callers`] picks them, for every later
-    /// decompilation of it that is shown: one asked for, and one ahead of a caller that is kept for
-    /// when it is. `callers` runs the first time a function is given. A function whose own code
+    /// decompilation of it that is asked for. What is learned of it for its callers goes by its own
+    /// code. `callers` runs the first time a function is given. A function whose own code
     /// shows no value returned is then taken as returning one where the code after a call reads the
     /// result, and one that only passes on another's result as returning nothing where none does.
     /// Without them it stays as its own code has it.
@@ -1219,7 +1248,7 @@ impl Worker {
     }
 
     fn decompile_as(&mut self, request: fn(u64) -> Request, addr: u64, timeout: Duration) -> (FunctionRecord, Option<String>) {
-        let ahead = self.callees_first(addr, timeout);
+        let knows = self.callees_first(addr, timeout);
         let start = Instant::now();
         let mut result = self.ask(request(addr), timeout);
         if let Err(failure) = &result {
@@ -1228,7 +1257,7 @@ impl Worker {
             // without. The new child knows of none. One that ran out of time is not tried
             // again: none in the corpora that reaches 30 seconds is done in them without either,
             // and the caller would wait twice.
-            if ahead > 0 && failure.status != Status::Timeout && !self.out_of_time() {
+            if knows && failure.status != Status::Timeout && !self.out_of_time() {
                 result = self.ask(request(addr), timeout);
             }
         }
@@ -1250,27 +1279,27 @@ impl Worker {
     }
 
     /// With [`Options::callees_first`], has the child learn each function that the one at `addr` is
-    /// decompiled knowing, within `timeout` each. Returns how many the child learned. One that takes the child down is left out from then on, and the next child
-    /// learns the others again.
-    fn callees_first(&mut self, addr: u64, timeout: Duration) -> usize {
+    /// decompiled knowing, within `timeout` each. Returns whether there are any. One that takes the
+    /// child down is left out from then on, and the next child learns the others again.
+    fn callees_first(&mut self, addr: u64, timeout: Duration) -> bool {
         self.callees_left = 0;
         if !self.options.callees_first {
-            return 0;
+            return false;
         }
         'child: loop {
-            let Ok(Event::Callees(mut callees)) = self.ask(Request::Callees(addr), timeout) else { return 0 };
+            let Ok(Event::Callees { wanted: mut callees, knows }) = self.ask(Request::Callees(addr), timeout) else { return false };
             callees.retain(|callee| !self.avoid.contains(&callee.function));
             for (index, &callee) in callees.iter().enumerate() {
                 if self.out_of_time() {
                     self.callees_left = callees.len() - index;
-                    return index;
+                    return knows;
                 }
                 if self.ask(Request::Parameters(callee), timeout).is_err() {
                     self.avoid.insert(callee.function);
                     continue 'child;
                 }
             }
-            return callees.len();
+            return knows;
         }
     }
 
