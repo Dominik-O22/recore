@@ -280,6 +280,7 @@ impl Image {
         }
         // OpenWrt and other firmware strip the section headers; read them back from the segments.
         let data = if crate::sectionless::is_sectionless(&data) { crate::sectionless::restore(&data).unwrap_or(data) } else { data };
+        let data = crate::pe::with_section_sizes(data);
         // A kernel module has no addresses until it is linked.
         let data = crate::relocatable::link(data);
         let file = object::File::parse(&*data).map_err(|error| match wrapped(&data, &error) {
