@@ -1203,17 +1203,26 @@ impl<'a, A: Arch> Explorer<'a, A> {
         if claims.is_empty() {
             return;
         }
-        let is_claim = AddrSet::new(claims.iter().copied());
-        // The jumps forwards to each claim, by where they land.
-        let mut jumps: Vec<(u64, u64)> = self.jumps.iter().filter(|&&(from, to)| from < to && is_claim.contains(to)).map(|&(from, to)| (to, from)).collect();
-        jumps.sort_unstable();
+        let jumps = self.jumps_forward_to(&claims);
         for addr in claims {
-            let function = self.starts.range(..addr).next_back().map_or(0, |(&start, _)| start);
-            let within = &jumps[jumps.partition_point(|&jump| jump < (addr, function))..jumps.partition_point(|&(to, _)| to <= addr)];
-            if self.goes_on_into(addr) || within.iter().any(|&(_, from)| !self.only_padding_between(from, addr)) {
+            if self.goes_on_into(addr) || self.jumps_within(&jumps, addr).iter().any(|&(_, from)| !self.only_padding_between(from, addr)) {
                 self.starts.remove(&addr);
             }
         }
+    }
+
+    /// The jumps forwards to each of `targets`, as where they land and where they are, sorted.
+    fn jumps_forward_to(&self, targets: &[u64]) -> Vec<(u64, u64)> {
+        let is_target = AddrSet::new(targets.iter().copied());
+        let mut jumps: Vec<(u64, u64)> = self.jumps.iter().filter(|&&(from, to)| from < to && is_target.contains(to)).map(|&(from, to)| (to, from)).collect();
+        jumps.sort_unstable();
+        jumps
+    }
+
+    /// Those of `jumps` to `addr` that come from the function before it.
+    fn jumps_within<'j>(&self, jumps: &'j [(u64, u64)], addr: u64) -> &'j [(u64, u64)] {
+        let function = self.starts.range(..addr).next_back().map_or(0, |(&start, _)| start);
+        &jumps[jumps.partition_point(|&jump| jump < (addr, function))..jumps.partition_point(|&(to, _)| to <= addr)]
     }
 
     /// Whether only padding lies between the instruction at `from` and `to`.
@@ -1230,13 +1239,21 @@ impl<'a, A: Arch> Explorer<'a, A> {
         self.falls_into(addr) && !self.call_before(addr).is_some_and(|callee| self.noreturn_stubs.contains(&callee))
     }
 
-    /// Whether the instruction before `addr` was decoded and runs on into it. Not where it turned
-    /// out to be a constant that code reads, as after a call that never returns.
-    fn falls_into(&self, addr: u64) -> bool {
+    /// Whether what lies before `addr` was decoded and runs on into it.
+    fn runs_up_to(&self, addr: u64) -> bool {
         let Some(index) = self.region_index(addr) else { return false };
         let region = &self.regions[index];
         let offset = (addr - region.section.addr) as usize;
-        offset > 0 && !region.follows_break(offset) && region.flags[offset - 1] & IN_TABLE == 0 && region.covered[(offset - 1) / 64] >> ((offset - 1) % 64) & 1 != 0
+        offset > 0 && !region.follows_break(offset) && region.covered[(offset - 1) / 64] >> ((offset - 1) % 64) & 1 != 0
+    }
+
+    /// The same, but not where it turned out to be a constant that code reads, as after a call that
+    /// never returns.
+    fn falls_into(&self, addr: u64) -> bool {
+        self.runs_up_to(addr) && self.region_index(addr).is_some_and(|index| {
+            let region = &self.regions[index];
+            region.flags[(addr - region.section.addr) as usize - 1] & IN_TABLE == 0
+        })
     }
 
     /// The function called by the call that ends where `addr` begins, past any padding: the call
@@ -1290,15 +1307,18 @@ impl<'a, A: Arch> Explorer<'a, A> {
 
     /// Removes the entry points that only an address taken or a word in data speaks for, where
     /// that is weak evidence, when code runs on into them: a number that lands inside a
-    /// function. Not where padding runs on into one: compilers pad between functions, and the
-    /// code before the padding may be data decoded as code, or follow a call that never returns.
+    /// function. Neither a call that never returns nor constants before one make a function of it
+    /// where the code before jumps to it. Not where padding runs on into one: compilers pad between
+    /// functions, and the code before the padding may be data decoded as code, or follow a call
+    /// that never returns.
     /// Nor is a number that lands in the padding before another entry point a function.
     fn demote_taken_inside_code(&mut self) {
         let weak: Vec<u64> = self.starts.iter().filter(|&(&addr, &origin)| self.evidence(addr, origin) == Evidence::MaybeNumber).map(|(&addr, _)| addr).collect();
+        let jumps = self.jumps_forward_to(&weak);
         for addr in weak {
             if self.pads_to_start(addr) {
                 self.starts.remove(&addr);
-            } else if self.goes_on_into(addr) && !self.after_padding(addr) {
+            } else if (self.goes_on_into(addr) || self.runs_up_to(addr) && !self.jumps_within(&jumps, addr).is_empty()) && !self.after_padding(addr) {
                 self.demote_run_into(addr);
             }
         }

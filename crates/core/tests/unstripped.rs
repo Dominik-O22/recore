@@ -108,6 +108,9 @@ fn a_function_may_follow_a_call_of_an_import_that_never_returns() {
     let taken = [0xe59f_1010, CMP_R0_0, 0x112f_ff1e, 0xebff_fff7, MOV_R0_0, BX_LR, 0x0040_1010];
     assert_eq!(found_after("abort", &taken, &[]), [0, 16]);
     assert_eq!(found_after("puts", &taken, &[]), [0]);
+    // The same with beq to what follows the call instead of the return.
+    let taken_block = [0xe59f_1010, CMP_R0_0, 0x0a00_0000, 0xebff_fff7, MOV_R0_0, BX_LR, 0x0040_1010];
+    assert_eq!(found_after("abort", &taken_block, &[]), [0]);
 }
 
 /// The call is decoded before the load that shows the word after it to be a literal.
