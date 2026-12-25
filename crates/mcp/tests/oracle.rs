@@ -152,6 +152,8 @@ enum Needs {
     Floats,
     /// The MMX, SSE, SSSE3 and SSE4.1 integer instructions, which only x86 has.
     Vectors,
+    /// FMA, which the x86 specification decodes in 64-bit code only.
+    Fma,
 }
 
 struct Function {
@@ -161,7 +163,7 @@ struct Function {
     needs: Needs,
 }
 
-use Needs::{Everything, Floats, Vectors, Wide};
+use Needs::{Everything, Floats, Fma, Vectors, Wide};
 use Ty::{F32, F64, I16, I32, I64, U8, U32, U64};
 
 const FUNCTIONS: &[Function] = &[
@@ -200,7 +202,7 @@ const FUNCTIONS: &[Function] = &[
     Function { name: "avx2", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "floating", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "scalar_avx", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
-    Function { name: "fused", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "fused", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Fma },
     Function { name: "stored", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "floating41", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
 ];
@@ -395,22 +397,27 @@ VECTOR uint32_t floating41(uint32_t a, uint32_t b, uint32_t c) {
         ^ fold_pd(_mm_round_sd(z, w, 11)) * 31;
 }
 
+// The instruction by name, since a compiler may pick another for what an intrinsic does.
+#define OF2(name, x, y) ({ __typeof__(x) r; __asm__(name " %2, %1, %0" : "=x"(r) : "x"(x), "xm"(y)); r; })
+#define OF3(name, x, y, z) ({ __typeof__(x) r = x; __asm__(name " %2, %1, %0" : "+x"(r) : "x"(y), "xm"(z)); r; })
+#define PUT(lane, x, y) ({ __m128i r; __asm__("vpinsrd $" lane ", %2, %1, %0" : "=x"(r) : "x"(x), "rm"(y)); r; })
+
 // Each leaves the lanes above the lowest as the first operand has them.
-__attribute__((target("avx"))) uint32_t scalar_avx(uint32_t a, uint32_t b, uint32_t c) {
-    __m128 x = floats(spread(a, b, c)), y = floats(spread(c, a, b));
-    __m128d z = doubles(spread(a, b, c)), w = doubles(spread(c, a, b));
+VECTOR uint32_t scalar_avx(uint32_t a, uint32_t b, uint32_t c) {
+    __m128 x = floats(spread(a, b, c)), y = floats(spread(c, a, b)), r = _mm_mul_ps(y, y);
+    __m128d z = doubles(spread(a, b, c)), w = doubles(spread(c, a, b)), q = _mm_mul_pd(w, w);
     __m128i i = spread(b, c, a);
-    return fold_ps(_mm_add_ss(x, y)) ^ fold_ps(_mm_sub_ss(x, y)) * 3 ^ fold_ps(_mm_mul_ss(x, y)) * 5 ^ fold_ps(_mm_sqrt_ss(_mm_mul_ss(y, y))) * 7
-        ^ fold_pd(_mm_add_sd(z, w)) * 11 ^ fold_pd(_mm_sub_sd(z, w)) * 13 ^ fold_pd(_mm_mul_sd(z, w)) * 17 ^ fold_pd(_mm_sqrt_sd(z, _mm_mul_sd(w, w))) * 19
-        ^ fold(_mm_insert_epi32(i, (int)a, 1)) * 23 ^ fold(_mm_insert_epi32(i, (int)b, 3)) * 29;
+    return fold_ps(OF2("vaddss", x, y)) ^ fold_ps(OF2("vsubss", x, y)) * 3 ^ fold_ps(OF2("vmulss", x, y)) * 5 ^ fold_ps(OF2("vsqrtss", x, r)) * 7
+        ^ fold_pd(OF2("vaddsd", z, w)) * 11 ^ fold_pd(OF2("vsubsd", z, w)) * 13 ^ fold_pd(OF2("vmulsd", z, w)) * 17 ^ fold_pd(OF2("vsqrtsd", z, q)) * 19
+        ^ fold(PUT("1", i, a)) * 23 ^ fold(PUT("3", i, b)) * 29;
 }
 
 // Each rounds once, which shows in the lowest bits.
-__attribute__((target("avx,fma"))) uint32_t fused(uint32_t a, uint32_t b, uint32_t c) {
+VECTOR uint32_t fused(uint32_t a, uint32_t b, uint32_t c) {
     __m128 x = floats(spread(a, b, c)), y = floats(spread(c, a, b)), v = floats(spread(b, c, a));
     __m128d z = doubles(spread(a, b, c)), w = doubles(spread(c, a, b)), u = doubles(spread(b, c, a));
-    return fold_ps(_mm_fmadd_ps(x, y, v)) ^ fold_ps(_mm_fnmadd_ss(x, y, v)) * 3 ^ fold_ps(_mm_fmsubadd_ps(x, y, v)) * 5
-        ^ fold_pd(_mm_fmsub_sd(z, w, u)) * 7 ^ fold_pd(_mm_fnmsub_pd(z, w, u)) * 11 ^ fold_pd(_mm_fmaddsub_pd(z, w, u)) * 13;
+    return fold_ps(OF3("vfmadd213ps", x, y, v)) ^ fold_ps(OF3("vfnmadd132ss", x, y, v)) * 3 ^ fold_ps(OF3("vfmsubadd231ps", x, y, v)) * 5
+        ^ fold_pd(OF3("vfmsub213sd", z, w, u)) * 7 ^ fold_pd(OF3("vfnmsub231pd", z, w, u)) * 11 ^ fold_pd(OF3("vfmaddsub132pd", z, w, u)) * 13;
 }
 
 // EXTRACTPS stores four bytes, and leaves those after them.
@@ -603,6 +610,7 @@ impl Machine {
             Wide => self.wide,
             Floats => self.floats.is_some(),
             Vectors => self.vectors,
+            Fma => self.vectors && self.wide,
         }
     }
 }
