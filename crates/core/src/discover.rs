@@ -1081,10 +1081,11 @@ impl<'a, A: Arch> Explorer<'a, A> {
     /// a function is decoded before what lies inside it is asked about.
     fn seed_claimed(&mut self, decoders: &mut Decoders<'a, A>) {
         let mut claimed = self.image.claimed_functions.clone();
-        // The largest of those at one address comes first.
-        claimed.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+        claimed.sort_unstable();
         let mut reached = 0;
-        for (start, end) in claimed {
+        for same in claimed.chunk_by(|one, next| one.0 == next.0) {
+            // The largest of those at one address.
+            let (start, end) = same[same.len() - 1];
             if start < reached {
                 continue;
             }
@@ -1106,6 +1107,9 @@ impl<'a, A: Arch> Explorer<'a, A> {
     /// of address, as removing one may show the next to be such a block.
     fn demote_claimed_blocks(&mut self) {
         let claims: Vec<u64> = self.starts.iter().filter(|&(&addr, &origin)| origin == Origin::Symbol && self.asked_by_layout(addr)).map(|(&addr, _)| addr).collect();
+        if claims.is_empty() {
+            return;
+        }
         let is_claim = AddrSet::new(claims.iter().copied());
         // The jumps forwards to each claim, by where they land.
         let mut jumps: Vec<(u64, u64)> = self.jumps.iter().filter(|&&(from, to)| from < to && is_claim.contains(to)).map(|&(from, to)| (to, from)).collect();
