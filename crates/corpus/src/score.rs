@@ -1,7 +1,8 @@
 //! Scores an analyzer's output against ground truth.
 //!
 //! Every analyzer, Ghidra included, is reduced to the same JSON shape (`Analysis`), so the same
-//! scoring applies to all of them. Scoring is limited to `.text`.
+//! scoring applies to all of them. Scoring is limited to `.text`, but for calls that never return,
+//! which count in every executable section the truth has a function in.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::AddAssign;
@@ -158,13 +159,17 @@ pub fn score(truth: &Truth, jump_tables: Option<&JumpTables>, analysis: &Analysi
         }
     }
 
-    let truth_calls: HashSet<u64> = truth.noreturn_calls.iter().copied().filter(|&addr| in_text(addr)).collect();
+    // A kernel module calls `panic` and its like from `.text.unlikely` and `.init.text` too.
+    let sections: Vec<(u64, u64)> = truth.exec.iter().copied().filter(|&(start, end)| truth.functions.iter().any(|f| (start..end).contains(&f.addr))).collect();
+    let in_code = |addr: u64| sections.iter().any(|&(start, end)| (start..end).contains(&addr));
+    let functions = normalize(truth.functions.iter().map(|f| (f.addr, f.addr + f.size)).collect());
+    let truth_calls: HashSet<u64> = truth.noreturn_calls.iter().copied().filter(|&addr| in_code(addr)).collect();
     let terminal_calls: HashSet<u64> = truth.terminal_calls.iter().copied().collect();
     s.truth_noreturn_calls = truth_calls.len() as u64;
-    for call in analysis.noreturn_calls.iter().filter(|&&addr| in_text(addr)).collect::<HashSet<_>>() {
+    for call in analysis.noreturn_calls.iter().filter(|&&addr| in_code(addr)).collect::<HashSet<_>>() {
         if truth_calls.contains(call) {
             s.found_noreturn_calls += 1;
-        } else if inside_truth(*call) {
+        } else if inside(&functions, *call) {
             s.extra_noreturn_calls += 1;
             if terminal_calls.contains(call) {
                 s.extra_noreturn_at_end += 1;
@@ -202,12 +207,12 @@ mod tests {
     use crate::truth::Function;
 
     /// Truth with `.text` at `[0x1000, 0x2000)`: `f` at 0x1000, `g` at 0x1100, a cold fragment
-    /// at 0x1800, and `h` past `.text` at 0x3000.
+    /// at 0x1800, `h` past `.text` at 0x3000 in a section of its own, and a section without one.
     fn truth() -> Truth {
         let function = |addr, size, fragment| Function { addr, size, name: format!("{addr:#x}"), fragment, noreturn: false, thunk: false };
         Truth {
             name: "t".into(),
-            exec: vec![(0x1000, 0x4000)],
+            exec: vec![(0x1000, 0x2000), (0x3000, 0x4000), (0x5000, 0x6000)],
             text: (0x1000, 0x2000),
             functions: vec![function(0x1000, 0x100, false), function(0x1100, 0x80, false), function(0x1800, 0x40, true), function(0x3000, 0x10, false)],
             instructions: 0,
@@ -261,14 +266,14 @@ mod tests {
     }
 
     #[test]
-    fn a_noreturn_call_is_found_or_extra_and_ones_inside_no_function_or_past_text_are_not_counted() {
+    fn a_noreturn_call_is_found_or_extra_in_any_section_with_a_function_and_only_inside_one() {
         let mut truth = truth();
-        truth.noreturn_calls = vec![0x1010, 0x1020, 0x3004];
+        truth.noreturn_calls = vec![0x1010, 0x1020, 0x3004, 0x5004];
         truth.terminal_calls = vec![0x1030];
         let mut reported = starts(&[]);
-        reported.noreturn_calls = vec![0x1010, 0x1010, 0x1030, 0x1040, 0x1a00, 0x3000];
+        reported.noreturn_calls = vec![0x1010, 0x1010, 0x1030, 0x1040, 0x1a00, 0x3004, 0x3008, 0x3020, 0x5004];
         let s = score(&truth, None, &reported);
-        assert_eq!((s.truth_noreturn_calls, s.found_noreturn_calls, s.extra_noreturn_calls, s.extra_noreturn_at_end), (2, 1, 2, 1));
+        assert_eq!((s.truth_noreturn_calls, s.found_noreturn_calls, s.extra_noreturn_calls, s.extra_noreturn_at_end), (3, 2, 3, 1));
     }
 
     #[test]

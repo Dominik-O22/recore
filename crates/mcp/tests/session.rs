@@ -813,15 +813,16 @@ fn a_function_runs_on_the_arguments_it_is_given() {
     // are reported as the memory they landed in.
     let overrun = run(&mut client, "0x1400", json!(["buf:8", 40])).unwrap();
     assert!(overrun.contains("argument 1, a buffer at 0x7ee01000, now: 07 07 07 07 07 07 07 07\nwrote 32 bytes at 0x7ee01008: 07"), "{overrun}");
-    // The analysis takes this one for a part of the function before it, so `addr` starts it. A lock
-    // prefix and a float in an SSE register: 2.5 cuts to 2, and not a number to the lowest integer.
-    let bumped = client.tool("run", json!({ "path": ORACLE_ELF, "addr": "0x1416", "args": ["hex:0a000000"] })).unwrap();
-    assert_eq!(bumped, "0x1416 returned RAX = 0xa (10) after 3 instructions\nargument 1, a buffer at 0x7ee01000, now: 0d 00 00 00\n");
+    // A lock prefix and a float in an SSE register: 2.5 cuts to 2, and not a number to the lowest integer.
+    assert_eq!(run(&mut client, "0x1416", json!(["hex:0a000000"])).unwrap(), "0x1416(locked) returned RAX = 0xa (10) after 3 instructions\nargument 1, a buffer at 0x7ee01000, now: 0d 00 00 00\n");
+    // `addr` starts in the middle of a function, here past the load of RAX.
+    let added = client.tool("run", json!({ "path": ORACLE_ELF, "addr": "0x141b", "args": ["hex:0a000000"], "set": ["RAX=5"] })).unwrap();
+    assert_eq!(added, "0x141b returned RAX = 0xa (10) after 2 instructions\nargument 1, a buffer at 0x7ee01000, now: 0f 00 00 00\n");
     // An address to skip, or to run before, is that place and not the function around it.
-    let around = |option: &str, place: &str| json!({ "path": ORACLE_ELF, "function": "0x1400", "args": ["buf:8", 4], option: [place] });
-    let filled = "0x1400(fill) returned RAX = 0x7ee01000 (2128613376) after 6 instructions\nargument 1, a buffer at 0x7ee01000, now: 07 07 07 07 00 00 00 00\nran stand-ins for: memset x1\n";
-    assert_eq!(client.tool("run", around("skip", "0x1416:0")).unwrap(), filled);
-    assert_eq!(client.tool("run", around("skip", "fill:0")).unwrap().lines().last().unwrap(), "skipped: 0x1400(fill) x1");
+    let around = |function: &str, option: &str, place: &str| json!({ "path": ORACLE_ELF, "function": function, "args": ["buf:8", 4], option: [place] });
+    let skipped = client.tool("run", around("0x1416", "skip", "0x141f:9")).unwrap();
+    assert!(skipped.contains("now: 03 00 00 00"), "{skipped}");
+    assert_eq!(client.tool("run", around("0x1400", "skip", "fill:0")).unwrap().lines().last().unwrap(), "skipped: 0x1400(fill) x1");
     assert!(client.tool("run", json!({ "path": ORACLE_ELF, "coverage": true, "addr": "0x1400" })).unwrap_err().contains("not `addr`"));
     let truncate = |client: &mut Client, bits: &str| client.tool("run", json!({ "path": ORACLE_ELF, "function": "0x1420", "set": [format!("XMM0={bits}")], "bits": 32 })).unwrap();
     assert_eq!(truncate(&mut client, "0x4004000000000000"), "0x1420(truncate) returned RAX = 0x2 (2) after 2 instructions\n");
@@ -942,6 +943,21 @@ fn a_program_with_its_symbols_is_read_by_their_names() {
     // Text keeps its characters though a symbol names it, and a variable goes by its name.
     let c_text = client.tool("decompile", json!({ "path": path, "functions": ["0x401000"], "timeout": 60.0 })).unwrap();
     assert!(c_text.contains("said = \"helper\";") && c_text.contains("counter"), "{c_text}");
+
+    // In a build where another variable is called `counter` too, the C has its address after it,
+    // which changes no function.
+    let mut other = std::fs::read(path).unwrap();
+    // A symbol starts with the offset of its name, and has its address and size 8 bytes on. A
+    // program header has the same two, further to the front.
+    let symbol = |addr: u64| other.windows(16).rposition(|bytes| bytes == [addr, 4].map(u64::to_le_bytes).concat()).unwrap() - 8;
+    let (counter, calls) = (symbol(0x403038), symbol(0x40304c));
+    other.copy_within(counter..counter + 4, calls);
+    let shared = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("named-shared");
+    std::fs::write(&shared, other).unwrap();
+    let c_text = client.tool("decompile", json!({ "path": shared, "functions": ["0x401000"], "timeout": 60.0 })).unwrap();
+    assert!(c_text.contains("counter_00403038"), "{c_text}");
+    let diff = client.tool("diff", json!({ "path": path, "to": shared, "function": "0x401000" })).unwrap();
+    assert!(diff.contains("the C is the same"), "{diff}");
 
     // The engine finds a function to declare by name, so one of two must not be picked for it.
     let refused = client.tool("declare", json!({ "path": path, "code": "extern int helper(int);" })).unwrap_err();

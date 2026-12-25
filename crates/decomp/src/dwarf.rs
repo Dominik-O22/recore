@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use object::{Object, ObjectSection, ObjectSymbol};
 use recore::image::Machine;
 
-use crate::types::{Base, Field, Global, Named, Prototype, Type, TypeId, Types, VOID};
+use crate::types::{Base, Field, Global, Holds, Named, Prototype, Type, TypeId, Types, VOID};
 
 mod held;
 
@@ -957,7 +957,7 @@ impl<'a> Reader<'a> {
             for (name, kind) in prototype.params {
                 match class(&self.types, kind) {
                     Some(class) if self.by_reference.contains(&class) => params.push((name, self.types.add(Type::Pointer(kind)))),
-                    Some(class) if machine == Machine::X86_64 && self.types.size(class) <= 1 && self.types.hollow(class, 8) => {}
+                    Some(class) if machine == Machine::X86_64 && self.types.size(class) <= 1 && self.types.holds(class, &mut HashMap::new()) == Holds::Nothing => {}
                     _ => params.push((name, kind)),
                 }
             }

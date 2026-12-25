@@ -45,6 +45,9 @@ pub enum Origin {
     AddressTaken,
     /// A jump that crosses a function boundary.
     TailCall,
+    /// A function of the symbol table of an ELF file that is not stripped, where the code bears
+    /// the table out.
+    Symbol,
     /// Unreferenced code after padding at an aligned address.
     GapAligned,
     /// Unreferenced code opening with `endbr64`.

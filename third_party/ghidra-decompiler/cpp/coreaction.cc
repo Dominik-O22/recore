@@ -2022,10 +2022,12 @@ int4 ActionReturnRecovery::apply(Funcdata &data)
       active->markFullyChecked();
 
     if (active->isFullyChecked()) {
+      data.getArch()->judgedReturns(data,*active);	// recore: see Architecture::judgedReturns
       data.getFuncProto().deriveOutputMap(active);
       // recore: see Architecture::returnsNoValue
       if (active->getNumUsed() == 0 && data.getArch()->returnsNoValue(data,*active))
 	data.getFuncProto().deriveOutputMap(active);
+      data.getArch()->foundReturn(data,*active);	// recore: see Architecture::foundReturn
       iterend = data.endOp(CPUI_RETURN);
       for(iter=data.beginOp(CPUI_RETURN);iter!=iterend;++iter) {
 	op = *iter;
@@ -3147,6 +3149,26 @@ int4 ActionNameVars::apply(Funcdata &data)
   return 0;
 }
 
+/// \brief recore: Whether what a LOAD reads may be printed where it is used
+///
+/// The load of an atomic operation may not give what the same expression gives elsewhere in the
+/// function, since another processor may have written the location. So its value stays in an
+/// expression only where that is part of the atomic operation's own store, and gets a variable
+/// anywhere else, such as in a comparison with an earlier read.
+/// \param op is the LOAD
+/// \return \b false if the load is atomic and its value goes anywhere but into the store
+static bool staysWithAtomicStore(const PcodeOp *op)
+
+{
+  Architecture *glb = op->getParent()->getFuncdata()->getArch();
+  if (!glb->isAtomicLoad(op)) return true;
+  while((op = op->getOut()->loneDescend()) != (const PcodeOp *)0) {
+    if (glb->isAtomicStore(op)) return true;
+    if (op->getOut() == (const Varnode *)0 || op->isMarker()) return false;
+  }
+  return false;
+}
+
 /// If the given Varnode is defined by CPUI_NEW, return -2 indicating it should be explicit
 /// and that it needs special printing.
 /// \param vn is the given Varnode
@@ -3215,6 +3237,8 @@ int4 ActionMarkExplicit::baseExplicit(Varnode *vn,int4 maxref)
     if (storeOp == (PcodeOp *)0 || storeOp->code() != CPUI_STORE)
       return -1;		// INSERT output is explicit unless it is immediately used by STORE
   }
+
+  if (def->code() == CPUI_LOAD && !staysWithAtomicStore(def)) return -1;	// recore
 
   if (def->code() == CPUI_PTRSUB) { // A dereference
     Varnode *basevn = def->getIn(0);
@@ -3691,6 +3715,8 @@ int4 ActionLateDoNothing::apply(Funcdata &data)
     }
   }
   for(int4 i=0;i<removeList.size();++i) {
+    // recore: the removals before this one may have left only it between a branch and its other target
+    if (removingCreatesRedundancy(removeList[i])) continue;
     data.removeDoNothingBlock(removeList[i]);
     count += 1;
   }

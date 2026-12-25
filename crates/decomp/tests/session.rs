@@ -911,3 +911,99 @@ fn a_member_of_what_turns_out_to_be_a_function_pointer_is_bytes() {
     let c_text = stepping(&words, &[(0x1100, "get"), (0x1200, "use")], &["extern int8 f(void);", "extern void get(item **out);", "extern void use(ops *with);"]);
     assert!(c_text.contains("+ 8)"), "{c_text}");
 }
+
+/// Two unsigned numbers converted to `double`, each by its sign as gcc does it, with the second
+/// sign tested on both sides of the first. The engine makes one cast of each conversion, which
+/// leaves two empty blocks on the sides of the second test.
+#[test]
+fn two_unsigned_numbers_are_converted_to_doubles_and_divided() {
+    #[rustfmt::skip]
+    let code = [
+        0x48, 0x89, 0xf1, 0x48, 0x89, 0xfa,                   // mov rcx, rsi; mov rdx, rdi
+        0x48, 0x85, 0xc9, 0x74, 0x31,                         // test rcx, rcx; je 0x103c
+        0x48, 0x39, 0xd1, 0x72, 0x2c,                         // cmp rcx, rdx; jb 0x103c
+        0x48, 0x85, 0xd2, 0x78, 0x2c,                         // test rdx, rdx; js 0x1041
+        0x66, 0x0f, 0xef, 0xc0, 0xf2, 0x48, 0x0f, 0x2a, 0xc2, // pxor xmm0, xmm0; cvtsi2sd xmm0, rdx
+        0x48, 0x85, 0xc9, 0x78, 0x3c,                         // test rcx, rcx; js 0x105f
+        0x66, 0x0f, 0xef, 0xc9, 0xf2, 0x48, 0x0f, 0x2a, 0xc9, // pxor xmm1, xmm1; cvtsi2sd xmm1, rcx
+        0xf2, 0x0f, 0x5e, 0xc1, 0xf2, 0x41, 0x0f, 0x11, 0x00, // divsd xmm0, xmm1; movsd [r8], xmm0
+        0x4c, 0x89, 0xc0, 0x49, 0x89, 0x01, 0xc3,             // mov rax, r8; mov [r9], rax; ret
+        0x4c, 0x89, 0xc8, 0xeb, 0xf7,                         // mov rax, r9; jmp 0x1038
+        0x48, 0x89, 0xd0, 0x83, 0xe2, 0x01,                   // mov rax, rdx; and edx, 1
+        0x66, 0x0f, 0xef, 0xc0, 0x48, 0xd1, 0xe8,             // pxor xmm0, xmm0; shr rax, 1
+        0x48, 0x09, 0xd0, 0xf2, 0x48, 0x0f, 0x2a, 0xc0,       // or rax, rdx; cvtsi2sd xmm0, rax
+        0xf2, 0x0f, 0x58, 0xc0, 0x48, 0x85, 0xc9, 0x79, 0xc4, // addsd xmm0, xmm0; test rcx, rcx; jns 0x1023
+        0x48, 0x89, 0xc8, 0x83, 0xe1, 0x01,                   // mov rax, rcx; and ecx, 1
+        0x66, 0x0f, 0xef, 0xc9, 0x48, 0xd1, 0xe8,             // pxor xmm1, xmm1; shr rax, 1
+        0x48, 0x09, 0xc8, 0xf2, 0x48, 0x0f, 0x2a, 0xc8,       // or rax, rcx; cvtsi2sd xmm1, rax
+        0xf2, 0x0f, 0x58, 0xc9, 0xeb, 0xb2,                   // addsd xmm1, xmm1; jmp 0x102c
+    ];
+    let c_text = session(&code).decompile(0x1000).unwrap().c_text;
+    assert!(c_text.contains(" / (float8)param_2"), "{c_text}");
+}
+
+/// A damaged file can say that a struct holds itself, or that structs hold thousands of each other
+/// with nothing in any. The engine would follow the first until its stack ends, and the second
+/// takes 8000^3 looks to tell that it is empty.
+#[test]
+fn structs_only_a_damaged_file_has_are_given_without_what_is_wrong() {
+    use recore_decomp::types::{Base, Field, Named, Type, Types, Writer};
+    let mut types = Types::new(8);
+    let field = |name: &str, kind| Field { name: name.into(), offset: 0, kind, bits: None };
+    let int = types.add(Type::Base { base: Base::Int, size: 4 });
+    let node = types.named(Named::Struct, "node", 16).0;
+    types.set_fields(node, vec![field("itself", node), Field { offset: 8, ..field("number", int) }]);
+    let mut empty = types.named(Named::Struct, "empty_0", 8).0;
+    for level in 1..4 {
+        let holder = types.named(Named::Struct, &format!("empty_{level}"), 8).0;
+        types.set_fields(holder, (0..8000).map(|index| field(&format!("m{index}"), empty)).collect());
+        empty = holder;
+    }
+    let holder = types.named(Named::Struct, "holder", 8).0;
+    types.set_fields(holder, vec![field("number", int), field("empty", empty)]);
+    let mut writer = Writer::new(&types);
+    [node, holder].into_iter().for_each(|id| writer.named(id));
+    let mut session = session(&[0xc3]);
+    assert_eq!(session.add_types(&writer.take().unwrap()).unwrap(), Vec::<String>::new());
+    let mut layout = |name| session.type_layout(name).unwrap();
+    assert!(layout("node").contains("number") && !layout("node").contains("itself"), "{}", layout("node"));
+    assert!(layout("holder").contains("number") && !layout("holder").contains("empty"), "{}", layout("holder"));
+}
+
+/// The engine knows a type by its name alone, so each struct of a name that is taken gets a name of
+/// its own. A damaged file can have tens of thousands of one name, and to try every number for each
+/// would take minutes.
+#[test]
+fn types_of_one_name_are_told_apart_by_kind_and_size() {
+    use recore_decomp::types::{Named, Types};
+    let started = std::time::Instant::now();
+    let mut types = Types::new(8);
+    let first: Vec<_> = (1..=60_000).map(|size| types.named(Named::Struct, "same", size)).collect();
+    assert!(first.iter().all(|given| given.1));
+    let again: Vec<_> = (1..=60_000).map(|size| types.named(Named::Struct, "same", size)).collect();
+    assert!(first.iter().zip(&again).all(|(first, again)| *again == (first.0, false)));
+    assert_eq!(types.named(Named::Struct, "same", 0), (first[0].0, false));
+    // One only declared so far is the one defined next.
+    let (declared, _) = types.named(Named::Union, "same", 0);
+    assert_eq!(types.named(Named::Union, "same", 16), (declared, true));
+    assert_eq!(types.named(Named::Union, "same", 0), (declared, false));
+    assert_eq!(types.size(declared), 16);
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+/// Two structs without a name of which a hash says the same one: one has the members, and the other
+/// is only declared.
+#[test]
+fn a_declaration_leaves_the_struct_of_its_name_its_members() {
+    use recore_decomp::types::{Base, Field, Named, Type, Types};
+    let mut types = Types::new(8);
+    let number = types.add(Type::Base { base: Base::Int, size: 4 });
+    let [defined, declared] = [8, 0].map(|size| types.named(Named::Struct, "", size).0);
+    types.set_fields(defined, vec![Field { name: "number".into(), offset: 0, kind: number, bits: None }]);
+    types.nameless.extend([defined, declared]);
+    let device = types.named(Named::Struct, "device", 0).0;
+    for id in [defined, declared] {
+        types.learn(id, device, &|is| is);
+    }
+    assert!([defined, declared].iter().all(|&id| matches!(types.get(id), Type::Composite { name, fields, .. } if name == "device" && fields.len() == 1)));
+}

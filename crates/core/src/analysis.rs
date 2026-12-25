@@ -52,6 +52,11 @@ struct Function {
 }
 
 impl Function {
+    /// Whether a jump to `target` leaves the function's extent.
+    fn is_left_for(&self, target: u64) -> bool {
+        target < self.start || target >= self.end
+    }
+
     /// Each direct call, with the function it calls.
     fn calls(&self) -> impl Iterator<Item = (&Control, u64)> {
         self.controls.iter().filter_map(|control| if let Flow::Call(target) = control.flow { Some((control, target)) } else { None })
@@ -159,6 +164,9 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
             }
         }
     }
+    if !image.jump_labels.is_empty() || !image.patched_code.is_empty() {
+        branch_where_patched::<A>(image, &mut function.controls, start..end);
+    }
     if trim {
         function.controls.retain(|c| c.addr < body_end);
         // Padding after code that goes on into it runs too, up to a trap: Watcom aligns the
@@ -179,6 +187,30 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
         function.controls.shrink_to_fit();
     }
     function
+}
+
+/// Makes a branch, which goes either way, of each jump and jump label in `range` that a kernel
+/// overwrites. Few images have any, so [`decode`] asks once for a function and not at each step.
+fn branch_where_patched<A: Arch>(image: &Image, controls: &mut Vec<Control>, range: std::ops::Range<u64>) {
+    for control in controls.iter_mut() {
+        if let Flow::Jump(target) = control.flow
+            && let Some(target) = image.patched_jump(control.addr, target)
+        {
+            control.flow = Flow::Branch(target);
+        }
+    }
+    let first = image.jump_labels.partition_point(|&(label, _)| label < range.start);
+    let labels = image.jump_labels[first..].iter().take_while(|&&(label, _)| label < range.end);
+    let decoded = controls.len();
+    controls.extend(labels.filter_map(|&(addr, target)| {
+        let nop = image.bytes_from(addr).and_then(|bytes| A::decode(image, bytes, addr).next())?;
+        Some(Control { addr, next: nop.next_addr(), flow: Flow::Branch(target) })
+    }));
+    if controls.len() > decoded {
+        // A label is a `nop`, which is no control yet, or a jump, which is one.
+        controls.sort_by_key(|control| control.addr);
+        controls.dedup_by_key(|control| control.addr);
+    }
 }
 
 /// Resolves what a call or jump target is, when it is not a local function.
@@ -307,11 +339,18 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, only_
 
     let mut result = Walk { may_return: false, reach_end: function.start, complete: true, left_extent: false };
     let mut pending = vec![function.start];
+    // The last extent a jump out of this one led into, which the next is likely to as well.
+    let mut elsewhere = 0..0;
     while let Some(addr) = pending.pop() {
         // Everything up to the next control instruction falls through, unless another
         // function's entry comes first.
         let mut index = controls.first_from(addr);
         let boundary = program.next_start(addr);
+        // A jump can land outside known code, and the next control after it is not its own.
+        let covered = in_extent(addr) || elsewhere.contains(&addr) || {
+            elsewhere = program.extents.last_upto(addr).filter(|&&(_, end)| addr < end).map_or(0..0, |&(start, end)| start..end);
+            !elsewhere.is_empty()
+        };
         let mut run_start = addr;
         // The last control passed.
         let mut before: Option<Flow> = None;
@@ -319,7 +358,7 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, only_
             if only_whether_returns && result.may_return {
                 return result;
             }
-            let Some(control) = controls.get(index).filter(|c| c.addr < boundary) else {
+            let Some(control) = controls.get(index).filter(|c| covered && c.addr < boundary) else {
                 // Ran off the end of a function, which only code that never returns does, or
                 // into code that no function's extent covers, such as a linker veneer. The
                 // second kind carries on somewhere this walk cannot see, so it may return.
@@ -330,9 +369,7 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, only_
                     // A block a call goes on into, which runs on into a routine it shares.
                     reached(run_start, boundary);
                 }
-                // `run_start == addr` means nothing was decoded on the way: the jump itself
-                // landed outside known code.
-                if run_start == addr && !program.is_covered(addr) {
+                if !covered {
                     result.may_return = true;
                 }
                 // Running on into the next function is a tail call of it, when code leads
@@ -462,7 +499,7 @@ fn code_end<A: Arch>(image: &Image, start: u64, bound: u64, tables: &FxHashMap<u
 }
 
 /// Sorts ranges and joins the ones that touch or overlap.
-fn merge(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+pub(crate) fn merge(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
@@ -651,7 +688,15 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             let covered: Vec<(u64, u64)> = functions.iter().map(|f| (f.start, f.end)).collect();
             uncovered(&discovery.code, &covered).into_iter().map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls, &marks)).collect()
         } else {
-            Vec::new()
+            // Elsewhere an extent reaches as far as the next entry, which leaves the code of a
+            // section before its first: the cold parts at the top of a module's `.text.unlikely`.
+            // A section that holds nothing but `DT_INIT` or `DT_FINI` is left out: nothing jumps
+            // into it.
+            let before_first = image.sections.iter().filter(|section| is_function_section(section)).filter_map(|section| {
+                let first = starts.get(starts.partition_point(|&start| start < section.addr)).map_or(section.end(), |&start| start.min(section.end()));
+                (first > section.addr && !(first == section.end() && image.init_and_fini.contains(&section.addr))).then_some((section.addr, first))
+            });
+            intersect(&discovery.code, &before_first.collect::<Vec<_>>()).into_iter().map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls, &marks)).collect()
         };
         // The size of the code. A later round decodes only what changed.
         marks = Vec::new();
@@ -663,7 +708,9 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         if !chunks.is_empty() {
             for function in &functions {
                 for control in &function.controls {
+                    // No extent holds a chunk, and most jumps stay in their function's.
                     if let Flow::Jump(target) | Flow::Branch(target) = control.flow
+                        && function.is_left_for(target)
                         && let Some(sources) = jumped_to.get_mut(&target)
                     {
                         sources.insert(function.start);
@@ -745,7 +792,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
             };
             // The trap of a kernel's `BUG()` or `WARN()` is code of the source, there because the
             // call returns or because a jump leads to it, so it does not say the call never returns.
-            if A::flow(&insn, &A::State::default(), image) == Some(Flow::Halt) && !image.is_bug_trap(control.next) {
+            if A::flow(&insn, &A::State::default(), image) == Some(Flow::Halt) && image.bug_trap(control.next).is_none() {
                 After::Ends
             } else if control.next < f.end && !A::is_padding(&insn) {
                 After::Code
@@ -912,14 +959,13 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
 
     _phase = phase::scope("fragments");
     let is_start = |addr: u64| starts.at(addr).is_some();
-    let leaves = |function: &Function, target: u64| target < function.start || target >= function.end;
 
     // A frame nothing refers to as a function, entered only by jumps from one other function,
     // is a split-off piece of that function.
     let mut jumped_from: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
     for function in &functions {
         for control in &function.controls {
-            if let Flow::Jump(target) | Flow::Branch(target) = control.flow && leaves(function, target) && is_start(target) {
+            if let Flow::Jump(target) | Flow::Branch(target) = control.flow && function.is_left_for(target) && is_start(target) {
                 jumped_from.entry(target).or_default().push(function.start);
             }
         }
@@ -941,7 +987,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
                 // An entry point known only from layout or from the jump itself.
                 && matches!(
                     discovery.starts[target],
-                    Origin::Frame | Origin::TailCall | Origin::GapAligned | Origin::GapEndbr | Origin::Unreachable
+                    Origin::Frame | Origin::TailCall | Origin::GapAligned | Origin::GapEndbr | Origin::Unreachable | Origin::Symbol
                 )
                 && sources.iter().all(|&source| source == sources[0])
                 && behaves_like_fragment(by_start[target], by_start[&sources[0]])
@@ -976,7 +1022,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
                 let (target, noreturn, tail) = match control.flow {
                     Flow::Call(target) => imports.stub_slot(target).and_then(|slot| import(slot, false)).or_else(|| local(target, false)),
                     Flow::CallIndirect(Some(slot)) => through_slot(slot, false),
-                    Flow::Jump(target) | Flow::Branch(target) if leaves(function, target) => {
+                    Flow::Jump(target) | Flow::Branch(target) if function.is_left_for(target) => {
                         imports.stub_slot(target).and_then(|slot| import(slot, true)).or_else(|| local(target, true))
                     }
                     Flow::JumpIndirect(Some(slot)) => through_slot(slot, true),

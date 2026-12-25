@@ -147,6 +147,9 @@ pub struct Image {
     /// indirect branch may reach starts with a marker instruction.
     pub branch_targets_marked: bool,
     pub entry: u64,
+    /// `DT_INIT` and `DT_FINI`, the functions an ELF file has the loader call before and after the
+    /// program, with the Thumb bit as the file gives them.
+    pub init_and_fini: Vec<u64>,
     /// Loaded sections, sorted by address.
     pub sections: Vec<Section>,
     /// `[start, end)` of memory the loader fills with zeros and the file holds no bytes for:
@@ -164,6 +167,9 @@ pub struct Image {
     /// a raw image, what its layout says the trampoline tables and stubs are. In an IL2CPP
     /// build, also its methods and usage slots, as its metadata names them.
     pub symbol_names: FxHashMap<u64, String>,
+    /// `[start, end)` of every function that `.symtab` gives a size, in its order. Unlike those of
+    /// `.dynsym` they need not be true (see [`crate::symtab`]).
+    pub claimed_functions: Vec<(u64, u64)>,
     /// `[start, end)` of every function the image describes: a frame description entry in
     /// `.eh_frame`, a PE `RUNTIME_FUNCTION`, a Mach-O function start up to the next one, or an
     /// entry of ARM's `.ARM.exidx` up to the next one.
@@ -211,16 +217,31 @@ pub struct Image {
     /// mapping symbols, sorted: kCFI's type hash before each function, literal pools, tables.
     /// Without such marks, the kCFI hashes [`crate::kernel`] finds in the code.
     pub marked_data: Vec<(u64, u64)>,
+    /// `[start, end)` of the code a Linux kernel's alternatives overwrite, sorted: a `nop` there is
+    /// room for an instruction and not padding (see [`crate::kernel`]).
+    pub patched_code: Vec<(u64, u64)>,
+    /// Each jump label of a Linux kernel or module, sorted: an instruction the kernel turns from a
+    /// `nop` into a jump or back while it runs, and where it then jumps (see [`crate::kernel`]).
+    pub jump_labels: Vec<(u64, u64)>,
     /// `[start, end)` of the code a Linux kernel's alternatives keep among its code to write over
     /// other code, which never runs where it lies, sorted (see [`crate::kernel`]).
     pub replacement_code: Vec<(u64, u64)>,
-    /// The traps that the `BUG()`s and `WARN()`s of a Linux kernel or module wrote, sorted, which
-    /// its `__bug_table` lists. Such a trap after a call does not say that the call never returns,
-    /// as one the compiler adds does.
-    pub bug_traps: Vec<u64>,
+    /// The traps that the `BUG()`s and `WARN()`s of a Linux kernel or module wrote, which its
+    /// `__bug_table` lists, and which of the two wrote each, sorted. Such a trap after a call does
+    /// not say that the call never returns, as one the compiler adds does.
+    pub bug_traps: Vec<(u64, Bug)>,
     /// The managed program of a Unity IL2CPP build, read from the `global-metadata.dat` that
     /// ships with it.
     pub il2cpp: Option<std::sync::Arc<crate::il2cpp::Il2Cpp>>,
+}
+
+/// What of a Linux kernel's source wrote a trap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Bug {
+    /// `BUG()`, which never goes on.
+    Bug,
+    /// `WARN()`, after whose trap the kernel goes on.
+    Warn,
 }
 
 impl Image {
@@ -234,11 +255,13 @@ impl Image {
             base: 0,
             branch_targets_marked: false,
             entry,
+            init_and_fini: Vec::new(),
             sections,
             zero_filled: Vec::new(),
             import_slots: FxHashMap::default(),
             exports: Vec::new(),
             symbol_names: FxHashMap::default(),
+            claimed_functions: Vec::new(),
             frames: Vec::new(),
             relative_targets: Vec::new(),
             got: None,
@@ -254,6 +277,8 @@ impl Image {
             kernel_image: false,
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
+            patched_code: Vec::new(),
+            jump_labels: Vec::new(),
             replacement_code: Vec::new(),
             bug_traps: Vec::new(),
             il2cpp: None,
@@ -262,11 +287,22 @@ impl Image {
 
     /// Loads the executable at `path`, or the raw image the layout file at `path` describes.
     pub fn load(path: &Path) -> Result<Image> {
+        Self::load_file(path, None)
+    }
+
+    /// Loads the executable at `path` like [`Image::load`], with the bytes that each variable of an
+    /// ELF image takes, where the symbol that names it says.
+    pub fn load_with_sizes(path: &Path) -> Result<(Image, FxHashMap<u64, u64>)> {
+        let mut sizes = FxHashMap::default();
+        Ok((Self::load_file(path, Some(&mut sizes))?, sizes))
+    }
+
+    fn load_file(path: &Path, sizes: Option<&mut FxHashMap<u64, u64>>) -> Result<Image> {
         if crate::layout::is_layout(path) {
             return crate::layout::load(path);
         }
         let data = std::fs::read(path).with_context(|| format!("reading {path:?}"))?;
-        let mut image = Image::parse(path.file_name().unwrap().to_string_lossy().into_owned(), data)?;
+        let mut image = Image::parse_file(path.file_name().unwrap().to_string_lossy().into_owned(), data, sizes)?;
         // IL2CPP metadata sits in a file beside an ELF or PE build.
         if image.format != Format::MachO {
             crate::il2cpp::attach(&mut image, path);
@@ -277,6 +313,10 @@ impl Image {
     /// Parses the ELF, PE or Mach-O executable in `data`, which needs no file around it: `load`
     /// reads one with this, and the fuzzer (fuzz/) feeds it bytes.
     pub fn parse(name: String, data: Vec<u8>) -> Result<Image> {
+        Self::parse_file(name, data, None)
+    }
+
+    fn parse_file(name: String, data: Vec<u8>, sizes: Option<&mut FxHashMap<u64, u64>>) -> Result<Image> {
         if crate::kernel::is_raw_image(&data)
             && let Some(symbols) = crate::layout::kallsyms(&data)
         {
@@ -366,10 +406,12 @@ impl Image {
             format: if is_pe { Format::Pe } else { Format::Elf },
             base: if is_pe { file.relative_address_base() } else { 0 },
             symbol_names,
+            claimed_functions: Vec::new(),
             machine,
             branch_targets_marked,
             name,
             entry: file.entry(),
+            init_and_fini: dynamic(&file, |tag| matches!(tag, object::elf::DT_INIT | object::elf::DT_FINI)).collect(),
             kernel_module: file.section_by_name(".modinfo").is_some(),
             kernel_image: false,
             sections,
@@ -389,6 +431,8 @@ impl Image {
             compiler: None,
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
+            patched_code: Vec::new(),
+            jump_labels: Vec::new(),
             replacement_code: Vec::new(),
             bug_traps: Vec::new(),
             il2cpp: None,
@@ -400,6 +444,9 @@ impl Image {
         }
         if !is_pe {
             crate::symtab::name(&file, &mut image);
+            if let Some(sizes) = sizes {
+                *sizes = crate::symtab::variable_sizes(&file, &image);
+            }
             crate::kernel::read(&mut image);
         }
         Ok(image)
@@ -416,9 +463,34 @@ impl Image {
         index > 0 && addr < self.zero_filled[index - 1].1
     }
 
-    /// Whether the trap at `addr` is one a `BUG()` or `WARN()` wrote.
-    pub fn is_bug_trap(&self, addr: u64) -> bool {
-        self.bug_traps.binary_search(&addr).is_ok()
+    /// What wrote the trap at `addr`, if a `BUG()` or `WARN()` did.
+    pub fn bug_trap(&self, addr: u64) -> Option<Bug> {
+        let index = self.bug_traps.binary_search_by_key(&addr, |&(trap, _)| trap).ok()?;
+        Some(self.bug_traps[index].1)
+    }
+
+    /// Whether Go's linker made the image. It puts a record of the build into the data of each,
+    /// which stripping leaves there, and which Go's own reader looks for in the same way.
+    pub fn is_go(&self) -> bool {
+        let mut data = self.sections.iter().filter(|section| section.writable && !section.executable);
+        data.any(|section| memchr::memmem::find_iter(&section.data, b"\xff Go buildinf:").any(|at| (section.addr + at as u64).is_multiple_of(16)))
+    }
+
+    /// Where the jump label at `addr`, if there is one, jumps when it does.
+    pub fn jump_label(&self, addr: u64) -> Option<u64> {
+        self.jump_labels.binary_search_by_key(&addr, |&(label, _)| label).ok().map(|index| self.jump_labels[index].1)
+    }
+
+    /// Where the jump at `addr` to `target` goes when it goes there, if the kernel overwrites it, so
+    /// that it may go on instead: as a jump label, or with an alternative's `nop`.
+    pub fn patched_jump(&self, addr: u64, target: u64) -> Option<u64> {
+        self.jump_label(addr).or_else(|| self.is_patched(addr).then_some(target))
+    }
+
+    /// Whether an alternative of a Linux kernel overwrites `addr`.
+    pub fn is_patched(&self, addr: u64) -> bool {
+        let index = self.patched_code.partition_point(|&(start, _)| start <= addr);
+        index > 0 && addr < self.patched_code[index - 1].1
     }
 
     /// Whether Go's compiler built the program: its linker writes a table of the functions, which
@@ -459,6 +531,17 @@ impl Image {
     pub fn text(&self) -> Option<&Section> {
         self.sections.iter().find(|s| s.name == ".text" || s.name == "__TEXT,__text")
     }
+}
+
+/// What the dynamic table gives for the tags `wanted`.
+pub(crate) fn dynamic(file: &object::File, wanted: impl Fn(object::elf::DynamicTag) -> bool) -> impl Iterator<Item = u64> {
+    let data = file.section_by_name(".dynamic").and_then(|section| section.data().ok()).unwrap_or_default();
+    let word = if file.is_64() { 8 } else { 4 };
+    let read = |bytes: &[u8]| bytes.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte));
+    data.chunks_exact(2 * word).filter_map(move |entry| {
+        let (tag, value) = entry.split_at(word);
+        wanted(object::elf::DynamicTag(read(tag).cast_signed())).then_some(read(value))
+    })
 }
 
 /// Imports, relocated pointers, exports, the extents of sized exports and unwind frames of an ELF

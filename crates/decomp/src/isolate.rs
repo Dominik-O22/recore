@@ -5,6 +5,8 @@
 //! wall-clock limit. The child side is [`serve`], which the program reaches through a
 //! subcommand of its own executable.
 
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -258,15 +260,18 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // Setting up frees much of what it builds, and the process lives on.
     let give_back = crate::GiveBackFreed::after(0);
     let options: Options = serde_json::from_str(options)?;
-    let image = recore::Image::load(binary)?;
+    let (image, variable_sizes) = recore::Image::load_with_sizes(binary)?;
     // The engine reads its language files, and debug information is read if there is any,
     // while the analysis runs.
-    let (session, mut analysis, debug) = std::thread::scope(|scope| {
+    let (session, mut analysis, mut debug) = std::thread::scope(|scope| {
         let session = scope.spawn(|| Session::load(&image));
         let debug = scope.spawn(|| crate::types::load(binary, &image));
         let analysis = recore::cache::analyze(binary, &image);
         (session.join().expect("loading does not panic"), analysis, debug.join().ok().flatten())
     });
+    if let Some(types) = &mut debug {
+        crate::compiled::size_parameters(types, &image, &analysis);
+    }
     // The limit is on what the engine takes from here on. Loading a large binary, with its
     // analysis and an IL2CPP build's metadata, takes gigabytes of its own, and is bounded by
     // the binary. Where the system does not say how much that was, there is no limit: one
@@ -282,6 +287,16 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // changes its name and no more, as it does in a running session.
     let mut facts = Facts::derive(&image, &analysis);
     edits.apply(&mut analysis);
+    // Text that nothing writes keeps its characters in the C, which say more than a name such as
+    // `__func__.12`.
+    let is_text = |addr: u64| analysis.strings.binary_search_by_key(&addr, |string| string.addr).is_ok() && image.section_at(addr).is_some_and(|section| !section.writable);
+    let is_function = |addr: u64| analysis.functions.binary_search_by_key(&addr, |function| function.addr).is_ok();
+    let mut labels: Vec<(u64, Cow<str>)> = {
+        let typed = |addr: u64| debug.as_ref().is_some_and(|debug| debug.globals.binary_search_by_key(&addr, |global| global.addr).is_ok());
+        let untyped = image.symbol_names.iter().filter(|&(&addr, _)| !is_function(addr) && !image.is_code(addr) && !typed(addr) && !is_text(addr));
+        untyped.map(|(&addr, name)| (addr, name.into())).collect()
+    };
+    tell_apart(&analysis, debug.as_mut().map_or(&mut [], |debug| &mut debug.globals), &mut labels);
     facts.names = crate::facts::function_names(&analysis);
     let aliases: HashSet<u64> = facts.import_aliases.iter().map(|alias| alias.0).collect();
     let calls = Calls::new(&analysis);
@@ -350,16 +365,18 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     }
     // Data the image has a name for, such as a variable a library exports, goes by that name
     // in the C, unless the debug information gave it a type as well. An edit, which follows,
-    // has the last word. Text that nothing writes keeps its characters, which say more than a name
-    // such as `__func__.12`.
-    let is_text = |addr: u64| analysis.strings.binary_search_by_key(&addr, |string| string.addr).is_ok() && image.section_at(addr).is_some_and(|section| !section.writable);
-    let typed = |addr: u64| debug.as_ref().is_some_and(|debug| debug.globals.binary_search_by_key(&addr, |global| global.addr).is_ok());
-    let is_function = |addr: u64| analysis.functions.binary_search_by_key(&addr, |function| function.addr).is_ok();
-    // A Cortex-M's registers, the system's and a device's, are words.
-    let register = (image.machine == Machine::Thumb).then_some("uint");
-    for (&addr, name) in image.symbol_names.iter().filter(|(addr, _)| !is_function(**addr) && !image.is_code(**addr) && !typed(**addr) && !is_text(**addr)) {
+    // has the last word.
+    for (addr, name) in &labels {
+        let sized = match variable_sizes.get(addr) {
+            // A Cortex-M's registers, the system's and a device's, are words.
+            _ if image.machine == Machine::Thumb && image.is_zero_filled(*addr) => Some("uint"),
+            Some(2) => Some("undefined2"),
+            Some(4) => Some("undefined4"),
+            Some(8) => Some("undefined8"),
+            _ => None,
+        };
         // One the engine does not take is only left without its name.
-        let _ = session.add_global(addr, name, register.filter(|_| image.is_zero_filled(addr)));
+        let _ = session.add_global(*addr, name, sized);
     }
     // An import the code reads and does not call, such as `stderr` or `environ`, has a slot in the
     // GOT that holds its address: declared, the C reads `*__imp_stderr` and not a raw address. A
@@ -393,14 +410,17 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             fragments_of.entry(owner).or_default().push(index);
         }
     }
-    // The calls in the function at `entry` that pass text `is_text` accepts, as `(call, callee,
-    // position, text)`: the first argument of each that is such text.
-    let text_calls = |entry: u64, is_text: &dyn Fn(u64) -> bool| -> Vec<(u64, CallTarget, usize, u64)> {
-        // The ranges of the function and of its fragments, in the order of the functions.
+    // The ranges of the function at `entry` and of its fragments, in the order of the functions.
+    let body = |entry: u64| -> Vec<(u64, u64)> {
         let own = analysis.functions.binary_search_by_key(&entry, |function| function.addr).ok().filter(|&index| analysis.functions[index].fragment_of.is_none());
         let mut pieces: Vec<usize> = own.into_iter().chain(fragments_of.get(&entry).into_iter().flatten().copied()).collect();
         pieces.sort_unstable();
-        let body: Vec<(u64, u64)> = pieces.into_iter().flat_map(|index| analysis.functions[index].ranges.iter().copied()).collect();
+        pieces.into_iter().flat_map(|index| analysis.functions[index].ranges.iter().copied()).collect()
+    };
+    // The calls in the function at `entry` that pass text `is_text` accepts, as `(call, callee,
+    // position, text)`: the first argument of each that is such text.
+    let text_calls = |entry: u64, is_text: &dyn Fn(u64) -> bool| -> Vec<(u64, CallTarget, usize, u64)> {
+        let body = body(entry);
         // Each call in the body once, in address order.
         let all = &analysis.calls;
         let mut found: Vec<usize> = body.iter().flat_map(|&(start, end)| all.partition_point(|call| call.at < start)..all.partition_point(|call| call.at < end)).collect();
@@ -478,7 +498,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // Functions decompiled so far, whose parameters the session holds if it could recover them.
     let mut known: HashSet<u64> = HashSet::new();
     // Bytes of code per function, fragments included.
-    let mut sizes: HashMap<u64, u64> = HashMap::new();
+    let mut sizes: HashMap<u64, u64> = HashMap::with_capacity(analysis.functions.len());
     for function in &analysis.functions {
         *sizes.entry(function.fragment_of.unwrap_or(function.addr)).or_default() += function.ranges.iter().map(|range| range.1 - range.0).sum::<u64>();
     }
@@ -509,6 +529,12 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             .map(|r| r.to)
             .collect()
     };
+    // What a stack protector calls when the canary is gone.
+    let canary_failures: Vec<CallTarget> = {
+        let is_failure = |name: &str| name == "__stack_chk_fail";
+        let imports = analysis.imports.iter().filter(|import| is_failure(&import.name)).map(|import| CallTarget::Import(import.slot));
+        facts.names.iter().filter(|(_, name)| is_failure(name)).map(|&(addr, _)| CallTarget::Function(addr)).chain(imports).collect()
+    };
     // Readies the session to decompile the function at `entry`: what the debug information says
     // of it, of its callees with `with_callees`, and of the globals its code refers to if those
     // go in lazily, with the edits' names and types over them as they would be had every global
@@ -527,6 +553,11 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         if !formatted.insert(entry) {
             return;
         }
+        let calls = &analysis.calls;
+        let call = |at: u64| calls.binary_search_by_key(&at, |call| call.at).ok().map(|index| &calls[index]);
+        let fails = |at: u64| call(at).is_some_and(|call| canary_failures.contains(&call.target));
+        let ends = |at: u64| call(at).is_some_and(|call| call.noreturn);
+        session.fold(&recore::idioms::folds(&image, entry, || body(entry), &fails, &ends));
         for (at, target, position, format) in text_calls(entry, &|addr| formats.contains(&addr)) {
             // One the engine does not take leaves the call to be worked out as before.
             let _ = session.format_call(entry, at, target, position, format);
@@ -747,6 +778,36 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Puts its address after the name of each variable, of those debug information types and of
+/// `labels`, that shares its name with another or with a function: `count_00404018`. Static
+/// variables of several files do, and the C has nothing else to tell them apart by.
+fn tell_apart(analysis: &Analysis, typed: &mut [crate::types::Global], labels: &mut [(u64, Cow<str>)]) {
+    // Which variables those are, counted through `typed` and on through `labels`.
+    let shared: Vec<usize> = {
+        let variables = typed.iter().map(|global| global.name.as_str()).chain(labels.iter().map(|label| &*label.1)).enumerate();
+        // The first of each name, until it is among `shared`.
+        let mut seen: recore::FxHashMap<&str, Option<usize>> = Default::default();
+        seen.reserve(typed.len() + labels.len());
+        let mut shared = Vec::new();
+        for (index, name) in variables {
+            match seen.entry(name) {
+                Entry::Occupied(mut first) => shared.extend(first.insert(None).into_iter().chain([index])),
+                Entry::Vacant(place) => drop(place.insert(Some(index))),
+            }
+        }
+        for name in analysis.functions.iter().filter_map(|function| function.name.as_deref()) {
+            shared.extend(seen.get_mut(name).and_then(Option::take));
+        }
+        shared
+    };
+    for index in shared {
+        match index.checked_sub(typed.len()) {
+            None => typed[index].name = format!("{}_{:08x}", typed[index].name, typed[index].addr),
+            Some(index) => labels[index].1 = format!("{}_{:08x}", labels[index].1, labels[index].0).into(),
+        }
+    }
 }
 
 /// Reports on stderr that the engine did not take `what`, if `result` says so. Setup goes on.

@@ -25,11 +25,20 @@ const MARKS: [Mark; 8] = [
 ];
 
 /// What is looked for in each line of C, by the name it is reported under: spellings that are
-/// right and take a reader longer than C's own.
-const SPELLINGS: [Mark; 3] = [
+/// right and take a reader longer than C's own, and then the sequences that the compiler of a
+/// kernel inlines everywhere.
+const SPELLINGS: [Mark; 11] = [
     ("unnamed member", names_an_unnamed_member),
     ("part of a variable", |line| line.split("._").skip(1).any(|after| after.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix('_').is_some_and(|size| size.starts_with(|c: char| c.is_ascii_digit())))),
     ("CFI stub", |line| words(line).any(|word| word == "cfi_jt")),
+    ("atomic retry loop", |line| words(line).any(|word| matches!(word, "ExclusiveMonitorPass" | "ExclusiveMonitorsStatus"))),
+    ("prefetch", |line| words(line).any(|word| word == "Hint_Prefetch")),
+    ("shadow call stack", |line| words(line).any(|word| matches!(word, "in_x18" | "unaff_x30"))),
+    ("sp_el0", |line| words(line).any(|word| word == "sp_el0")),
+    ("canary failure", |line| words(line).any(|word| word == "__stack_chk_fail")),
+    ("interrupt mask", |line| words(line).any(|word| word == "daif")),
+    ("page table switch", |line| words(line).any(|word| matches!(word, "ttbr0_el1" | "ttbr1_el1"))),
+    ("barrier", |line| words(line).any(|word| matches!(word, "DataMemoryBarrier" | "DataSynchronizationBarrier" | "InstructionSynchronizationBarrier"))),
 ];
 
 /// Whether a line goes through an unnamed struct or union to a named member of it, as

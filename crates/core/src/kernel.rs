@@ -5,7 +5,8 @@
 //!   jump or back, and where it then jumps. Built for arm64 before 5.10, an entry holds absolute
 //!   pointers, which relocations make pointers into code, each inside a function.
 //! - `.altinstructions` lists each alternative: instructions the kernel overwrites with others
-//!   on a CPU that has some feature. arm64 since 5.10 assembles the others into the code
+//!   on a CPU that has some feature. Among the first are `nop`s that leave room for longer ones,
+//!   and jumps that a `nop` takes the place of. arm64 since 5.10 assembles the others into the code
 //!   section, after the function, where they never run.
 //! - `__bug_table` lists the trap of each `BUG()` and `WARN()`, which the source wrote and not the
 //!   compiler.
@@ -15,40 +16,47 @@
 //! A module's `$d` mapping symbols mark each as data. Where nothing marks them, as in a stripped
 //! `vmlinux` or a raw `Image`, [`kcfi_hashes`] finds them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rustc_hash::FxHashSet;
 
+use crate::analysis::merge;
 use crate::arch::{Arch, Flow};
 use crate::arm64::{Arm64, Insn, State};
-use crate::image::{Image, Machine, Section};
+use crate::image::{Bug, Image, Machine, Section};
 
 /// `struct jump_entry` with absolute pointers: the label's instruction, where it jumps, its key.
 const JUMP_ENTRY: u64 = 24;
+
+/// `struct jump_entry` with relative pointers, 32 bits each for the first two.
+const RELATIVE_JUMP_ENTRY: usize = 16;
 
 /// arm64's `struct alt_instr`: the offsets of the original and of the replacement from their
 /// fields, the CPU feature, then the length of each in bytes.
 const ALT_INSTR: usize = 12;
 
 /// The sizes of `struct bug_entry` with relative pointers, as arm64 and x86-64 build it. Each
-/// opens with the offset of the trap from the entry and ends with flags; built with
-/// `CONFIG_DEBUG_BUGVERBOSE`, the file name's offset and the line come between.
-const BUG_ENTRIES: [usize; 2] = [12, 8];
+/// opens with the offset of the trap from the entry, and has flags of 16 bits at the offset given
+/// here; built with `CONFIG_DEBUG_BUGVERBOSE`, the file name's offset and the line come between.
+const BUG_ENTRIES: [(usize, usize); 2] = [(12, 10), (8, 4)];
+/// `BUGFLAG_WARNING`, the flag of a `WARN()`, after whose trap the kernel goes on.
+const WARNING: u8 = 1;
 
 /// Reads the tables an ELF or raw `image` has into what the analysis reads: drops the pointers
-/// `__jump_table` relocates from `relative_targets`, and sets `replacement_code` and
-/// `bug_traps`. A table whose layout the reader cannot establish is left unread. It says
+/// `__jump_table` relocates from `relative_targets`, and sets `jump_labels`, `patched_code`,
+/// `replacement_code` and `bug_traps`. A table whose layout the reader cannot establish is left unread. It says
 /// whether an arm64 image is a kernel's, `kernel_image`, and where no mapping symbol marks data
 /// among such a kernel's code, the kCFI hashes become `marked_data`.
 pub(crate) fn read(image: &mut Image) {
     if !matches!(image.machine, Machine::Aarch64 | Machine::X86_64) {
         return;
     }
-    if let Some(labels) = jump_labels(image) {
-        image.relative_targets.retain(|(slot, _)| !labels.contains(slot));
+    if let Some((labels, slots)) = jump_labels(image) {
+        image.jump_labels = labels;
+        image.relative_targets.retain(|(slot, _)| !slots.contains(slot));
     }
     if image.machine == Machine::Aarch64 {
-        image.replacement_code = replacements(image);
+        (image.patched_code, image.replacement_code) = alternatives(image);
         image.kernel_image = is_kernel(image);
         if image.kernel_image && image.marked_data.is_empty() {
             image.marked_data = kcfi_hashes(image);
@@ -61,14 +69,33 @@ fn section<'a>(image: &'a Image, name: &str) -> Option<&'a Section> {
     image.sections.iter().find(|s| s.name == name)
 }
 
-/// The slots of `__jump_table` that hold a jump label's instruction or where it jumps. The
-/// layout holds when the table is whole entries and both of those are pointers into code in each.
-fn jump_labels(image: &Image) -> Option<HashSet<u64>> {
-    // Whole entries first: an entry's two slots then lie inside the table, whatever its address.
-    let table = section(image, "__jump_table").filter(|s| (s.data.len() as u64).is_multiple_of(JUMP_ENTRY)).map(|s| s.addr..s.end())?;
-    let into_code: HashSet<u64> = image.relative_targets.iter().filter(|&&(slot, target)| table.contains(&slot) && image.is_code(target)).map(|&(slot, _)| slot).collect();
-    let labels: HashSet<u64> = table.clone().step_by(JUMP_ENTRY as usize).flat_map(|entry| [entry, entry + 8]).collect();
-    labels.is_subset(&into_code).then_some(labels)
+/// Each jump label's instruction and where it jumps.
+type JumpLabels = Vec<(u64, u64)>;
+
+/// Each jump label `__jump_table` lists, as its instruction and where that jumps, sorted, and the
+/// slots of the table that hold either as an absolute pointer. A layout holds when the table is
+/// whole entries and both of those are in code in each.
+fn jump_labels(image: &Image) -> Option<(JumpLabels, HashSet<u64>)> {
+    let table = section(image, "__jump_table").filter(|s| !s.data.is_empty())?;
+    let sorted = |mut labels: JumpLabels| {
+        labels.sort_unstable();
+        labels
+    };
+    let into_code = |&(label, target): &(u64, u64)| image.is_code(label) && image.is_code(target);
+    let absolute = || {
+        // Whole entries first: an entry's two slots then lie inside the table, whatever its address.
+        let entries = (table.data.len() as u64).is_multiple_of(JUMP_ENTRY).then(|| (table.addr..table.end()).step_by(JUMP_ENTRY as usize))?;
+        let pointers: HashMap<u64, u64> = image.relative_targets.iter().copied().filter(|&(slot, _)| table.contains(slot)).collect();
+        let labels: JumpLabels = entries.clone().map(|entry| Some((*pointers.get(&entry)?, *pointers.get(&(entry + 8))?)).filter(into_code)).collect::<Option<_>>()?;
+        Some((sorted(labels), entries.flat_map(|entry| [entry, entry + 8]).collect()))
+    };
+    let relative = || {
+        let (entries, []) = table.data.as_chunks::<RELATIVE_JUMP_ENTRY>() else { return None };
+        let labels = (table.addr..).step_by(RELATIVE_JUMP_ENTRY).zip(entries);
+        let labels: JumpLabels = labels.map(|(at, entry)| Some((pointer(at, &entry[..4]), pointer(at + 4, &entry[4..8]))).filter(into_code)).collect::<Option<_>>()?;
+        Some((sorted(labels), HashSet::new()))
+    };
+    absolute().or_else(relative)
 }
 
 /// Where the offset the tables store at `place`, 32 bits from that place, points.
@@ -76,30 +103,36 @@ fn pointer(place: u64, offset: &[u8]) -> u64 {
     place.wrapping_add_signed(i64::from(i32::from_le_bytes(offset[..4].try_into().unwrap())))
 }
 
-/// `[start, end)` of each replacement arm64's `.altinstructions` places in code, sorted. The
-/// layout holds when every original is a word of code and every replacement as long as its
-/// original, as the build makes it, or empty, where a function of the kernel writes the code. A
-/// replacement elsewhere, as before 5.10 in a section of its own that is not code, is left alone.
-fn replacements(image: &Image) -> Vec<(u64, u64)> {
-    let Some(table) = section(image, ".altinstructions").filter(|s| s.data.len().is_multiple_of(ALT_INSTR)) else { return Vec::new() };
-    let mut ranges = Vec::new();
+/// Stretches of code, `[start, end)`.
+type Ranges = Vec<(u64, u64)>;
+
+/// `[start, end)` of each original arm64's `.altinstructions` lists, and of each replacement it
+/// places in code, both sorted. The layout holds when every original is a word of code and every
+/// replacement as long as its original, as the build makes it, or empty, where a function of the
+/// kernel writes the code. A replacement elsewhere, as before 5.10 in a section of its own that is
+/// not code, is left alone.
+fn alternatives(image: &Image) -> (Ranges, Ranges) {
+    let Some(table) = section(image, ".altinstructions").filter(|s| s.data.len().is_multiple_of(ALT_INSTR)) else { return Default::default() };
+    let (mut originals, mut replacements) = (Vec::new(), Vec::new());
     for (index, entry) in table.data.as_chunks::<ALT_INSTR>().0.iter().enumerate() {
         let at = table.addr + (index * ALT_INSTR) as u64;
         let (original, replacement, length) = (pointer(at, &entry[..4]), pointer(at + 4, &entry[4..8]), u64::from(entry[11]));
         if !original.is_multiple_of(4) || !image.is_code(original) || !length.is_multiple_of(4) || (length > 0 && entry[10] != entry[11]) {
-            return Vec::new();
+            return Default::default();
         }
+        originals.push((original, original.saturating_add(u64::from(entry[10]))));
         if length > 0 && image.section_at(replacement).is_some_and(|s| s.executable && s.contains(replacement.saturating_add(length - 1))) {
-            ranges.push((replacement, replacement + length));
+            replacements.push((replacement, replacement + length));
         }
     }
-    ranges.sort_unstable();
-    ranges
+    replacements.sort_unstable();
+    // One alternative can lie inside another.
+    (merge(originals), replacements)
 }
 
-/// The traps `__bug_table` lists, sorted. Of the layouts, the one where every entry finds a trap
-/// is the table's.
-fn bug_traps(image: &Image) -> Vec<u64> {
+/// The traps `__bug_table` lists and what wrote each, sorted. Of the layouts, the one where every
+/// entry finds a trap is the table's.
+fn bug_traps(image: &Image) -> Vec<(u64, Bug)> {
     let Some(table) = section(image, "__bug_table") else { return Vec::new() };
     let is_trap = |addr: u64| {
         let bytes = image.bytes_from(addr).unwrap_or_default();
@@ -111,12 +144,17 @@ fn bug_traps(image: &Image) -> Vec<u64> {
             _ => false,
         }
     };
-    let read = |size: usize| -> Option<Vec<u64>> {
+    let read = |(size, flags): (usize, usize)| -> Option<Vec<(u64, Bug)>> {
         if !table.data.len().is_multiple_of(size) {
             return None;
         }
         let entries = table.data.chunks_exact(size).enumerate();
-        entries.map(|(index, entry)| Some(pointer(table.addr + (index * size) as u64, entry)).filter(|&trap| is_trap(trap))).collect()
+        entries
+            .map(|(index, entry)| {
+                let trap = pointer(table.addr + (index * size) as u64, entry);
+                is_trap(trap).then_some((trap, if entry[flags] & WARNING != 0 { Bug::Warn } else { Bug::Bug }))
+            })
+            .collect()
     };
     let mut traps = BUG_ENTRIES.into_iter().find_map(read).unwrap_or_default();
     traps.sort_unstable();
@@ -245,6 +283,7 @@ mod tests {
     const MOV_X0_0: u32 = 0xd280_0000;
     const MOV_X0_1: u32 = 0xd280_0020;
     const BRK_0X800: u32 = 0xd421_0000;
+    const BR_X16: u32 = 0xd61f_0200;
     const PACIASP: u32 = 0xd503_233f;
     const AUTIASP: u32 = 0xd503_23bf;
 
@@ -268,6 +307,15 @@ mod tests {
         let mut image = Image { relative_targets, ..Image::bare("module".into(), Format::Elf, Machine::Aarch64, TEXT, sections) };
         read(&mut image);
         image
+    }
+
+    /// The entry at `at` of `.altinstructions` for `length` bytes at `original`.
+    fn alternative(at: u64, original: u64, replacement: u64, length: u8) -> [u8; ALT_INSTR] {
+        let mut entry = [0; ALT_INSTR];
+        entry[..4].copy_from_slice(&(original.wrapping_sub(at) as i32).to_le_bytes());
+        entry[4..8].copy_from_slice(&(replacement.wrapping_sub(at + 4) as i32).to_le_bytes());
+        entry[10..].fill(length);
+        entry
     }
 
     fn starts(image: &Image) -> Vec<u64> {
@@ -294,19 +342,71 @@ mod tests {
         assert!(image.relative_targets.is_empty());
     }
 
+    /// One function with a label's `nop` after a call that returns, which returns only from a cold
+    /// part past the other functions that only the label reaches, and one that opens with a label
+    /// that jumps to a trap.
+    #[test]
+    fn code_goes_on_past_a_jump_label_and_where_it_jumps() {
+        let [calls, jumps, returns, cold] = [12, 28, 44, 52].map(|offset| TEXT + offset);
+        let b = |from: u64, to: u64| 0x1400_0000 | bl(from, to) & 0x03ff_ffff;
+        let code = [
+            &[bl(TEXT, calls), bl(TEXT + 4, jumps), RET][..],
+            &[bl(calls, returns), NOP, MOV_X0_1, BRK_0X800],
+            &[b(jumps, jumps + 12), MOV_X0_1, RET, BRK_0X800],
+            &[MOV_X0_1, RET],
+            &[MOV_X0_0, RET],
+        ]
+        .concat();
+        let labels = [(calls + 4, cold), (jumps, jumps + 12)];
+        // The entries of 5.10 and later: two offsets from their own fields, and the key.
+        let entry = |(at, (label, target)): (u64, (u64, u64))| [(label.wrapping_sub(at) as i32).to_le_bytes(), (target.wrapping_sub(at + 4) as i32).to_le_bytes(), [0; 4], [0; 4]].concat();
+        let table = (TABLE..).step_by(RELATIVE_JUMP_ENTRY).zip(labels).flat_map(entry).collect();
+        let image = module(&code, "__jump_table", table, Vec::new());
+        let analysis = crate::analyze(&image);
+        let functions: Vec<(u64, bool)> = analysis.functions.iter().map(|f| (f.addr, f.noreturn)).collect();
+        assert_eq!(functions, [TEXT, calls, jumps, returns].map(|addr| (addr, false)));
+        assert_eq!(crate::cfg::cfg(&image, &analysis, &[(jumps, returns)]).blocks[0].successors, [jumps + 4, jumps + 12]);
+        assert_eq!(crate::cfg::cfg(&image, &analysis, &[(calls, jumps), (cold, cold + 8)]).blocks[0].successors, [calls + 8, cold]);
+        // Without the table the same words end the code before them.
+        assert_eq!(starts(&module(&code, "__jump_table", Vec::new(), Vec::new())), [TEXT, calls, calls + 8, jumps, jumps + 12, returns]);
+    }
+
     /// The replacement for the first function's two words sits after it, and the function after
     /// that is found only where the code before it ends.
     #[test]
     fn an_alternatives_replacement_is_not_code() {
         let (first, replacement, second) = (TEXT + 8, TEXT + 16, TEXT + 24);
         let code = [bl(TEXT, first), RET, MOV_X0_0, RET, MOV_X0_1, NOP, PACIASP, MOV_X0_1, AUTIASP, RET];
-        let mut entry = Vec::new();
-        entry.extend((first.wrapping_sub(TABLE) as i32).to_le_bytes());
-        entry.extend((replacement.wrapping_sub(TABLE + 4) as i32).to_le_bytes());
-        entry.extend([0, 0, 8, 8]);
-        let image = module(&code, ".altinstructions", entry, Vec::new());
+        let image = module(&code, ".altinstructions", alternative(TABLE, first, replacement, 8).to_vec(), Vec::new());
         assert_eq!(image.replacement_code, vec![(replacement, replacement + 8)]);
         assert_eq!(starts(&image), vec![TEXT, first, second]);
+    }
+
+    /// Three functions with a word an alternative overwrites: a `nop` after a call that returns, a
+    /// jump to a trap, as `alternative_has_cap_unlikely` compiles to, and a `nop` after a jump
+    /// nothing resolves. The code after each is its function's.
+    #[test]
+    fn code_goes_on_where_an_alternative_overwrites_it() {
+        let [calls, jumps, skips, returns] = [16, 32, 48, 64].map(|offset| TEXT + offset);
+        let b = |from: u64, to: u64| 0x1400_0000 | bl(from, to) & 0x03ff_ffff;
+        let code = [
+            &[bl(TEXT, calls), bl(TEXT + 4, jumps), bl(TEXT + 8, skips), RET][..],
+            &[bl(calls, returns), NOP, MOV_X0_1, RET],
+            &[b(jumps, jumps + 12), MOV_X0_1, RET, BRK_0X800],
+            &[MOV_X0_0, BR_X16, NOP, RET],
+            &[MOV_X0_1, RET],
+        ]
+        .concat();
+        // The third lies inside the second, before the jump.
+        let patched = [(calls + 4, 4), (jumps - 8, 12), (jumps - 4, 4), (skips + 8, 4)];
+        let table: Vec<u8> = (TABLE..).step_by(ALT_INSTR).zip(patched).flat_map(|(at, (original, length))| alternative(at, original, DATA, length)).collect();
+        let image = module(&code, ".altinstructions", table, Vec::new());
+        let analysis = crate::analyze(&image);
+        let functions: Vec<(u64, bool)> = analysis.functions.iter().map(|f| (f.addr, f.noreturn)).collect();
+        assert_eq!(functions, [TEXT, calls, jumps, skips, returns].map(|addr| (addr, false)));
+        assert_eq!(crate::cfg::cfg(&image, &analysis, &[(jumps, skips)]).blocks[0].successors, [jumps + 4, jumps + 12]);
+        // Without the table the same words end the code before them.
+        assert_eq!(starts(&module(&code, ".altinstructions", Vec::new(), Vec::new())), [TEXT, calls, calls + 8, jumps, jumps + 12, skips, skips + 12, returns]);
     }
 
     /// A function that calls through a pointer checks the hash before the target, then a function
@@ -337,10 +437,7 @@ mod tests {
         let replaced = [MOV_X0_0, after_replacement, PACIASP, MOV_X0_0, AUTIASP, RET];
         let code: Vec<u32> = [&check[..], &functions, &tests_argument, &unmarked, &replaced].concat();
         // The alternative: the original at the check's first word, the replacement one word long.
-        let mut alternative = Vec::new();
-        alternative.extend((TEXT.wrapping_sub(DATA) as i32).to_le_bytes());
-        alternative.extend((replacement.wrapping_sub(DATA + 4) as i32).to_le_bytes());
-        alternative.extend([0, 0, 4, 4]);
+        let alternative = alternative(DATA, TEXT, replacement, 4).to_vec();
         let kernel = |code: &[u32], header: bool| {
             let section = |name: &str, addr: u64, data: Vec<u8>, executable: bool| Section { name: name.into(), addr, data, file_offset: None, executable, writable: false };
             let mut head = vec![0; 0x40];
@@ -401,7 +498,7 @@ mod tests {
         let entry = |trap: u64, at: u64, flags: u16| [&(trap.wrapping_sub(at) as i32).to_le_bytes()[..], &[0; 6], &flags.to_le_bytes()].concat();
         let table = [entry(warns + 4, TABLE, 1), entry(bugs + 4, TABLE + 12, 0)].concat();
         let image = module(&code, "__bug_table", table, Vec::new());
-        assert_eq!(image.bug_traps, vec![warns + 4, bugs + 4]);
+        assert_eq!(image.bug_traps, vec![(warns + 4, Bug::Warn), (bugs + 4, Bug::Bug)]);
         let noreturn: Vec<u64> = crate::analyze(&image).functions.iter().filter(|f| f.noreturn && [warned, failed, fatal].contains(&f.addr)).map(|f| f.addr).collect();
         assert_eq!(noreturn, vec![fatal]);
     }

@@ -18,6 +18,7 @@ pub mod flow;
 pub mod il2cpp;
 pub mod isolate;
 pub mod kcfi;
+mod macros;
 mod mangled;
 pub mod members;
 pub mod pdb;
@@ -33,8 +34,9 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result, bail};
+use recore::idioms::Fold;
 use recore::Image;
-use recore::image::{Compiler, Format, Machine};
+use recore::image::{Bug, Compiler, Format, Machine};
 use recore::report::Analysis;
 use recore::structs::{Layout, Recovered, Slot};
 use std::collections::BTreeMap;
@@ -221,9 +223,10 @@ impl Target {
     /// Where prototypes are kept exact, whether one of a function that saves its argument
     /// registers where `va_arg` reads them is kept as the least a call passes instead, so that
     /// a call to it passes what the call site put in them. On six armhf programs this got
-    /// 0.4 points fewer parameter counts right, and on Cortex-M none fewer.
+    /// 0.4 points fewer parameter counts right, and on Cortex-M none fewer. On arm64 without it, a
+    /// call to a kernel's `snprintf`, which hands on what it is passed untouched, passes nothing.
     fn keeps_variadic_open(self) -> bool {
-        matches!(self, Target::Thumb)
+        matches!(self, Target::Thumb | Target::Aarch64)
     }
 
     fn callers_pass_what_is_read(self) -> bool {
@@ -516,6 +519,13 @@ impl Session {
             let conventions = conventions.as_ref().map_or(std::ptr::null(), |file| file.as_ptr());
             check(|err, len| unsafe { ffi::rd_set_go(session.raw.as_ptr(), conventions, err, len) != 0 })?;
         }
+        // Go passes its first argument in `rax`, where it also returns a result.
+        if image.machine == Machine::X86_64 && image.is_go() {
+            unsafe { ffi::rd_returns_as_entered(session.raw.as_ptr()) };
+        }
+        for &(start, end) in &image.zero_filled {
+            session.zero_filled(start, end);
+        }
         // Banked code: every bank shows the code all banks share, which the image holds once,
         // as bank 0, and a trampoline entry stands for the function it reaches.
         let banking = &image.banking;
@@ -549,6 +559,11 @@ impl Session {
     /// `end`, or to the end of the address space where `end` is 0.
     pub fn set_context(&mut self, name: &CStr, start: u64, end: u64, value: u32) -> Result<()> {
         check(|err, len| unsafe { ffi::rd_set_context(self.raw.as_ptr(), name.as_ptr(), start, end, value, err, len) != 0 })
+    }
+
+    /// Says that the loader fills `[start, end)` with zeros, for which the file holds no bytes.
+    pub fn zero_filled(&mut self, start: u64, end: u64) {
+        unsafe { ffi::rd_zero_filled(self.raw.as_ptr(), start, end) }
     }
 
     /// Says that the `len` bytes of code at `addr` are those at `target`: reading them reads
@@ -759,6 +774,29 @@ impl Session {
             self.add_global(slot, &name, Some("void *"))?;
         }
         Ok(())
+    }
+
+    /// Has the instructions of idioms read as what stands in for them: see
+    /// [`recore::idioms`].
+    pub fn fold(&mut self, folds: &[(u64, Fold)]) {
+        for &(addr, fold) in folds {
+            let (kind, word) = match fold {
+                Fold::Reads(word) => (ffi::RD_FOLD_READS, word),
+                Fold::AtomicLoad => (ffi::RD_FOLD_ATOMIC_LOAD, 0),
+                Fold::AtomicStore(word) => (ffi::RD_FOLD_ATOMIC_STORE, word),
+                Fold::LeftOver(register) => (ffi::RD_FOLD_LEFT_OVER, register),
+                Fold::StackCanary(register) => (ffi::RD_FOLD_STACK_CANARY, register),
+                Fold::StackCanaryCheck(register) => (ffi::RD_FOLD_STACK_CANARY_CHECK, register),
+                Fold::Bug(Bug::Bug) => (ffi::RD_FOLD_BUG, 0),
+                Fold::Bug(Bug::Warn) => (ffi::RD_FOLD_WARN, 0),
+                Fold::CfiFailure => (ffi::RD_FOLD_CFI_FAILURE, 0),
+                Fold::Trap => (ffi::RD_FOLD_TRAP, 0),
+                Fold::UbsanTrap(kind) => (ffi::RD_FOLD_UBSAN_TRAP, kind),
+                Fold::OpensUserAccess => (ffi::RD_FOLD_OPENS_USER_ACCESS, 0),
+                Fold::ClosesUserAccess => (ffi::RD_FOLD_CLOSES_USER_ACCESS, 0),
+            };
+            unsafe { ffi::rd_fold(self.raw.as_ptr(), addr, kind, word) };
+        }
     }
 
     /// States that the indirect call at `call` in `function` goes through the import slot
@@ -988,6 +1026,19 @@ impl Session {
     pub fn add_global(&mut self, addr: u64, name: &str, type_name: Option<&str>) -> Result<()> {
         let (name, type_name) = (CString::new(name)?, CString::new(type_name.unwrap_or_default())?);
         check(|err, len| unsafe { ffi::rd_add_global(self.raw.as_ptr(), addr, name.as_ptr(), type_name.as_ptr(), err, len) != 0 })
+    }
+
+    /// Says that the function at `addr` is one that a kernel's `TRACE_EVENT` writes, whose record
+    /// is the struct `name`: see [`macros`].
+    pub fn set_record(&mut self, addr: u64, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        check(|err, len| unsafe { ffi::rd_set_record(self.raw.as_ptr(), addr, name.as_ptr(), err, len) != 0 })
+    }
+
+    /// Says that the program is an arm64 kernel, whose `sp_el0` points to the struct `name`.
+    pub fn set_current(&mut self, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        check(|err, len| unsafe { ffi::rd_set_current(self.raw.as_ptr(), name.as_ptr(), err, len) != 0 })
     }
 
     /// Adds data types, function prototypes and typed globals written in the engine's own XML,
