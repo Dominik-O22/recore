@@ -278,6 +278,12 @@ fn a_go_function_takes_and_returns_what_its_source_says() {
     assert!(boxed.contains(" = \"some\";"), "{boxed}");
     // The bytes of the number beside a 3 would read `XWV`.
     assert!(!boxed.contains("XWV"), "{boxed}");
+    // A method of an interface is called through a table, as Go's own function with two results.
+    let reads = c_of("main.reads");
+    assert!(reads.contains("(r.data,n)") && !reads.contains("RBX"), "{reads}");
+    // X15 is always zero.
+    let clear = c_of("main.clear");
+    assert!(clear.contains("->len = 0;"), "{clear}");
     // Each copy of a generic function has a type called `.param0`, and each its own.
     let (int, string) = (c_of("main.both[int]"), c_of("main.both[string]"));
     assert!(int.starts_with("\n(int, int) ") && int.contains("(int8 x)"), "{int}");
@@ -311,6 +317,9 @@ fn a_go_program_shows_no_string_or_prototype_it_does_not_have() {
     // Its argument is on the stack.
     let wrapped = c_of("main.wrapped.abi0");
     assert!(!wrapped.contains("int8 n"), "{wrapped}");
+    // Assembly that calls C through a pointer, with its first two arguments the other way round.
+    let random = c_of("runtime.vgetrandom1");
+    assert!(random.contains(")(param_2,param_1,param_3)"), "{random}");
     // The number after a string of C is not its length.
     let reports = c_of("reports");
     assert!(reports.contains("\"the disk is nearly full\""), "{reports}");

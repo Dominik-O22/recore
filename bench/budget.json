@@ -67,7 +67,7 @@
     "again": 5501702,
     "setup": 209539334,
     "decompile": 520197865,
-    "lookups": 38753392,
+    "lookups": 38849999,
     "dataflow": 3931953512,
     "diff": 10841282
   },
@@ -76,7 +76,7 @@
     "again": 79249371,
     "setup": 451096558,
     "decompile": 1675224359,
-    "lookups": 77578485,
+    "lookups": 77649999,
     "dataflow": 1048634460,
     "diff": 724695769
   },
@@ -121,7 +121,7 @@
     "again": 5698577,
     "setup": 209781913,
     "decompile": 308875333,
-    "lookups": 37889814,
+    "lookups": 37949999,
     "dataflow": 4172569033,
     "diff": 11723477
   },
@@ -153,7 +153,7 @@
     "diff": 79715419
   },
   "corpus-armhf/bin/deb__re2c__re2rust": {
-    "analysis": 226177834,
+    "analysis": 226250000,
     "again": 44145796,
     "setup": 311217237,
     "decompile": 1034084891,
@@ -175,7 +175,7 @@
     "again": 21232917,
     "setup": 590075204,
     "decompile": 864642194,
-    "lookups": 93964305,
+    "lookups": 94050000,
     "dataflow": 954966930,
     "diff": 510994561
   },

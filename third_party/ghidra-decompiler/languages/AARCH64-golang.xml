@@ -239,6 +239,11 @@
         <datatype name="array" maxelements="1"/>
         <join_per_primitive/>
       </rule>
+      <!-- Meets no value. It says that a call nothing is known of may return several registers. -->
+      <rule>
+        <datatype name="struct" minsize="0x7fffffff"/>
+        <join_per_primitive storage="general"/>
+      </rule>
     </output>
     <killedbycall>
       <register name="x0"/>

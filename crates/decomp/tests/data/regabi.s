@@ -12,6 +12,8 @@
 #   func imaginary(c complex128) float64 { return imag(c) }
 #   func packed(a, b, c, d, e, f, g, h, i int, x, y uint8) uint8 { return x + y }
 #   func boxes(p *any) { *p = "none" }
+#   func clear(p *string) { log(nil, 0); *p = "" }
+#   func reads(r interface{ read(int) (int, *uint8) }, n int) int { m, bad := r.read(n); if bad != nil { return 0 }; return m }
 #   func boxed() any { return struct{ s string; p *uint64; n int }{"some", &number, 3} }
 #   func both[T any](x T) (T, int) { return x, 1 }
 #   func wrapped(n int) int { return n }
@@ -24,6 +26,7 @@
     .globl first
     .type main.wrapped.abi0, @function
     .type reports, @function
+    .type runtime.vgetrandom1, @function
     .type runtime.rodata, @object
     .type runtime.erodata, @object
 pick:
@@ -143,6 +146,29 @@ boxed:
     add rsp, 8
     ret
 boxed_end:
+clear:
+    sub rsp, 8
+    mov [rsp + 16], rax
+    xor eax, eax
+    xor ebx, ebx
+    call log
+    mov rax, [rsp + 16]
+    movups [rax], xmm15
+    add rsp, 8
+    ret
+clear_end:
+reads:
+    sub rsp, 8
+    mov rdx, [rax + 24]
+    mov rax, rbx
+    mov rbx, rcx
+    call rdx
+    test rbx, rbx
+    je 1f
+    xor eax, eax
+1:  add rsp, 8
+    ret
+reads_end:
 both_int:
     mov ebx, 1
     ret
@@ -173,6 +199,16 @@ wrote:
     lea r11, buffer[rip]
     ret
 wrote_end:
+runtime.vgetrandom1:
+random:
+    sub rsp, 8
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, rcx
+    call qword ptr buffer[rip]
+    add rsp, 8
+    ret
+random_end:
 allocated:
     lea rax, buffer[rip]
     ret
@@ -204,7 +240,7 @@ header:
 number:
     .ascii "XWVUTSRQ"
     .balign 8
-    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, boxed, both_int, both_string, wrapped, reports
+    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, boxed, clear, reads, both_int, both_string, wrapped, reports
 runtime.erodata:
 full:
     .asciz "the disk is nearly full"
@@ -424,6 +460,14 @@ first_xs:
     function "main.boxed", boxed
     parameter "~r0", 1, any
     .byte 0
+    function "main.clear", clear
+    parameter "p", 0, strings
+    .byte 0
+    function "main.reads", reads
+    parameter "r", 0, any
+    parameter "n", 0, int
+    parameter "~r0", 1, int
+    .byte 0
     .macro both type, start
     function "main.both[\type]", \start
 1:  named 16, ".param0"
@@ -445,6 +489,7 @@ first_xs:
     .byte 0
     assembly "runtime.gcWriteBarrier2", wrote
     assembly "runtime.memequal", equal
+    assembly "runtime.vgetrandom1", random
     assembly "runtime.newobject", allocated
     .byte 0
 info_end:

@@ -119,6 +119,36 @@ fn a_child_that_did_a_function_lost_before_is_replaced() {
     assert!(worker.lost());
 }
 
+/// A new child, which knows no parameters of the callees, can do a function that crashed the last
+/// one. It is not asked for one that ran out of time, which would only double the wait.
+#[test]
+fn a_crash_is_tried_again_and_a_timeout_is_not() {
+    let record = serde_json::to_string(&FunctionRecord::failed(0, Status::Ok, String::new(), 0.0)).unwrap();
+    let first_try = |goes_wrong: &'static str| {
+        let failed = std::env::temp_dir().join(format!("recore-retry-{}", std::process::id()));
+        let _ = std::fs::remove_file(&failed);
+        // Stands in for the engine: 1 calls 2, and goes wrong the first time it is asked for.
+        let script = r#"echo '"Ready"'; while read -r line; do
+            case "$line" in
+                "") continue ;;
+                *Callees*) echo '{"Callees":[2]}'; continue ;;
+                *Decompile*) [ -e "$0" ] || { : > "$0"; eval "$2"; } ;;
+            esac
+            printf '{"Done":{"record":%s,"c_text":null}}\n' "$1"; done"#;
+        let (marker, record) = (failed.clone(), record.clone());
+        let command = move || {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).arg(&marker).args([&record, goes_wrong]);
+            command
+        };
+        let (record, _) = Worker::new(command, Path::new(RUNNER), &Options::default()).decompile(1, Duration::from_secs(2));
+        std::fs::remove_file(&failed).unwrap();
+        record.status
+    };
+    assert_eq!(first_try("kill -SEGV $$"), Status::Ok);
+    assert_eq!(first_try("exec sleep 600"), Status::Timeout);
+}
+
 /// A child whose parent is killed exits, though its stdin stays open as it does while the
 /// child is busy with a function and not reading it.
 #[test]
