@@ -158,6 +158,102 @@
 	ret
 	.size with_shadow_call_stack, . - with_shadow_call_stack
 
+	.macro protected name, slot, store, local, load, place="mrs x8, SP_EL0"
+	function \name
+	sub	sp, sp, #48
+	str	x30, [x18], #8
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	str	x8, [sp, #24]
+	\store
+	add	x0, sp, #\local
+	bl	fill
+	\load
+	\place
+	ldr	x8, [x8, #1504]
+	ldr	x9, [sp, #\slot]
+	cmp	x8, x9
+	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	ldr	x30, [x18, #-8]!
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size \name, . - \name
+	.endm
+
+	protected with_canary, 24, "", 8, "ldr w0, [sp, #8]"
+	// What it compares is not what it saved.
+	protected other_slot, 16, "", 8, "ldr w0, [sp, #8]"
+	// What it compares with is not where the canary came from.
+	protected other_source, 24, "", 8, "ldr w0, [sp, #8]", "adrp x8, table; ldr x8, [x8, :lo12:table]"
+	// buffer[16] = 0, of 16 bytes.
+	protected writes_past_buffer, 24, "", 8, "strb wzr, [sp, #24]"
+	// buffer[0] = 0 after the last call, which only the failure can read.
+	protected writes_last, 24, "", 8, "str wzr, [sp, #8]"
+	protected passes_canary, 24, "", 24, ""
+
+	// if (x1 == 5) leads to the branch of the check too.
+	function shared_branch
+	sub	sp, sp, #48
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mov	x19, x1
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	str	x8, [sp, #24]
+	add	x0, sp, #8
+	bl	fill
+	cbz	w0, 4f
+	cmp	x19, #5
+	b	5f
+4:	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	ldr	x9, [sp, #24]
+	cmp	x8, x9
+5:	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size shared_branch, . - shared_branch
+
+	// As GCC has it, which clears the register of the canary before the function returns.
+	.macro protected_by_gcc name, last, load, place="mrs x0, SP_EL0", offset=1384
+	function \name
+	sub	sp, sp, #48
+	\place
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	ldr	x2, [x0, #\offset]
+	str	x2, [sp, #24]
+	mov	x2, #0
+	add	x0, sp, #8
+	bl	fill
+	\last
+	\place
+	ldr	x2, [sp, #24]
+	ldr	x1, [x0, #\offset]
+	subs	x2, x2, x1
+	mov	x1, #0
+	b.ne	1f
+	\load
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	stp	x19, x20, [sp, #32]
+	bl	__stack_chk_fail
+	.size \name, . - \name
+	.endm
+
+	protected_by_gcc returns_nothing, "bl compare_exchange", ""
+	// A call comes after the check, with what the check left in x2.
+	protected_by_gcc calls_after_check, "", "ldr x0, [sp, #8]; bl fill"
+	// Outside a kernel the canary is a variable, whose address the global offset table holds.
+	protected_by_gcc returns_nothing_either, "bl compare_exchange", "", "adrp x0, table; ldr x0, [x0, :lo12:table]", 0
+
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps
 	.type cpu_hwcaps, %object
@@ -165,6 +261,11 @@
 cpu_hwcaps:
 	.xword 0
 	.size cpu_hwcaps, 8
+
+table:
+	.xword guard
+guard:
+	.xword 0
 
 	.globl users
 	.type users, %object

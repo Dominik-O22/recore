@@ -1193,6 +1193,7 @@ void Heritage::guard(const Address &addr,int4 size,bool addIndirects,
     // Query for generic properties of address (use empty usepoint)
     fd->getScopeLocal()->queryProperties(addr,size,Address(),fl);
     guardCalls(fl,addr,size,write);
+    guardCanaryChecks(fl,addr,size,write);	// recore
     guardReturns(fl,addr,size,write);
     if (addr.highPtrPossible(size)) {
       guardStores(addr,size,write);
@@ -1558,6 +1559,29 @@ void Heritage::guardStores(const Address &addr,int4 size,vector<Varnode *> &writ
       indop->getOut()->setActiveHeritage();
       write.push_back(indop->getOut());
     }
+  }
+}
+
+/// \brief recore: Keep what a variable on the stack holds up to each check of the stack canary
+///
+/// One operation stands for the check, and for the call to `__stack_chk_fail` in it. As for any
+/// call, a variable that has its address taken may be read there, so the stores to it stay.
+/// \param fl are any boolean properties associated with the address range
+/// \param addr is the first address of the given range
+/// \param size is the number of bytes in the given range
+/// \param write is the list of written Varnodes in the range (may be updated)
+void Heritage::guardCanaryChecks(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write)
+
+{
+  if (addr.getSpace()->getType() != IPTR_SPACEBASE || (fl&Varnode::addrtied)==0) return;
+  list<PcodeOp *>::const_iterator iter;
+  for(iter=fd->beginOp(CPUI_CALLOTHER);iter!=fd->endOp(CPUI_CALLOTHER);++iter) {
+    if ((*iter)->isDead() || !fd->getArch()->isCanaryCheck(*iter)) continue;
+    PcodeOp *indop = fd->newIndirectOp(*iter,addr,size,PcodeOp::indirect_store);
+    indop->getIn(0)->setActiveHeritage();
+    indop->getOut()->setActiveHeritage();
+    indop->getOut()->setAddrForce();
+    write.push_back(indop->getOut());
   }
 }
 

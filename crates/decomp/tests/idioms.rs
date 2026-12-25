@@ -98,3 +98,39 @@ fn a_shadow_call_stack_leaves_nothing_but_the_program() {
     // Where nothing takes the address back, the register is one like any other.
     assert!(says(&decompiled("stores_through_x18"), "*in_x18 = "));
 }
+
+#[test]
+fn a_check_of_the_stack_canary_is_one_line_and_so_is_its_load() {
+    let c = decompiled("with_canary");
+    let body = ["undefined4 auStack_28 [4];", "stack_canary_t sStack_18;", "sStack_18 = stack_canary();", "fill(auStack_28);", "stack_canary_check(sStack_18);", "return auStack_28[0];", "}"];
+    assert_eq!(c[2..], body);
+    for function in ["returns_nothing", "returns_nothing_either"] {
+        let c = decompiled(function);
+        assert!(c[0] == format!("void {function}(void)") && says(&c, "stack_canary_check(sStack_18);") && !says(&c, "__stack_chk_fail"), "{c:#?}");
+    }
+    // The register of the slot is no argument of the next call.
+    assert!(says(&decompiled("calls_after_check"), "fill(auStack_28[0],0);"));
+}
+
+#[test]
+fn what_the_failure_of_a_canary_could_read_stays() {
+    assert!(says(&decompiled("writes_last"), "auStack_28[0] = 0;"));
+}
+
+#[test]
+fn a_check_of_a_canary_says_what_it_compares() {
+    let c = decompiled("other_slot");
+    assert!(says(&c, "sStack_18 = stack_canary();") && says(&c, "stack_canary_check(sStack_20);"), "{c:#?}");
+    let c = decompiled("writes_past_buffer");
+    assert!(says(&c, "uStack_18 = uStack_18 & 0xffffffffffffff00;") && says(&c, "stack_canary_check(uStack_18);"), "{c:#?}");
+    assert!(says(&decompiled("passes_canary"), "fill(&sStack_18);"));
+}
+
+#[test]
+fn a_check_against_something_else_or_with_another_way_in_keeps_its_text() {
+    for function in ["other_source", "shared_branch"] {
+        let c = decompiled(function);
+        assert!(says(&c, "if (") && says(&c, "__stack_chk_fail();") && says(&c, "sp_el0"), "{function}: {c:#?}");
+    }
+    assert!(says(&decompiled("shared_branch"), "param_2 == 5"));
+}

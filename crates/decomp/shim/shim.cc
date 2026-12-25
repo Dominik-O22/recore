@@ -74,6 +74,8 @@ enum : uint32_t {
   RD_FOLD_OPENS_USER_ACCESS,
   RD_FOLD_CLOSES_USER_ACCESS,
   RD_FOLD_LEFT_OVER,
+  RD_FOLD_STACK_CANARY,
+  RD_FOLD_STACK_CANARY_CHECK,
 };
 
 // Pointers stay valid until the next call on the same session.
@@ -237,6 +239,8 @@ class SectionImage : public LoadImage {
   unordered_set<uint64_t> atomic_loads, atomic_stores;
   // The registers that instructions of an idiom leave without a value of the program's.
   unordered_map<uint64_t, uint32_t> left_over;
+  // The loads of the canary and the checks of it, each with the register that holds it.
+  unordered_map<uint64_t, uint32_t> canary_loads, canary_checks;
   // The addresses that `reads_as` is decoded at: those of its instructions with this bit turned
   // over, where no image has code. The engine keeps what it decoded by address, and the listing
   // shows the instruction that is there.
@@ -372,17 +376,19 @@ class Placed : public PcodeEmit {
 
  public:
   Placed(PcodeEmit &o, const Address &a) : out(o), at(a) {}
-  void dump(const Address &, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+  void dump(const Address &from, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+    // A branch goes as far from here as it does from there.
+    if (opc == CPUI_BRANCH && vars[0].space == at.getSpace()) vars[0].offset += at.getOffset() - from.getOffset();
     out.dump(at, opc, outvar, vars, isize);
   }
 };
 
-// The operations an idiom can read as, which come after the processor's own. All but the first two
-// are not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
+// The operations an idiom can read as, which come after the processor's own. The last two are
+// not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
 // The other sets a register that an idiom leaves without a value of the program's: see
 // AncestorRealistic::enterNode.
-static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "atomic_load", "left_over"};
-enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, ATOMIC_LOAD, LEFT_OVER };
+static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "atomic_load", "left_over"};
+enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, ATOMIC_LOAD, LEFT_OVER };
 
 // The translator, which decodes what the image lets the function being decompiled see.
 class SectionSleigh : public Sleigh {
@@ -406,12 +412,23 @@ class SectionSleigh : public Sleigh {
         emit.dump(addr, CPUI_CALLOTHER, nullptr, &index, 1);
         if (operation->second != ATOMIC_LOAD) return 4;
       }
-      auto left = image.left_over.find(at);
-      if (left != image.left_over.end()) {
-        VarnodeData value = getRegister("x" + to_string(left->second));
-        VarnodeData index = {getConstantSpace(), image.first_operation + LEFT_OVER, 4};
+      // One of OPERATIONS that gives a register its value.
+      auto gives = [&](uint4 operation, uint32_t reg) {
+        VarnodeData value = getRegister("x" + to_string(reg));
+        VarnodeData index = {getConstantSpace(), image.first_operation + operation, 4};
         emit.dump(addr, CPUI_CALLOTHER, &value, &index, 1);
         return 4;
+      };
+      auto left = image.left_over.find(at);
+      if (left != image.left_over.end()) return gives(LEFT_OVER, left->second);
+      auto canary = image.canary_loads.find(at);
+      if (canary != image.canary_loads.end()) return gives(STACK_CANARY, canary->second);
+      auto check = image.canary_checks.find(at);
+      if (check != image.canary_checks.end()) {
+        VarnodeData in[] = {{getConstantSpace(), image.first_operation + STACK_CANARY_CHECK, 4}, getRegister("x" + to_string(check->second))};
+        emit.dump(addr, CPUI_CALLOTHER, nullptr, in, 2);
+        // What the slot held is no argument of the next call and no result.
+        return check->second < 8 ? gives(LEFT_OVER, check->second) : 4;
       }
       if (image.reads_as.count(at) != 0) {
         Placed placed(emit, addr);
@@ -662,6 +679,10 @@ class SectionArchitecture : public SleighArchitecture {
     image->space = getDefaultCodeSpace();
     image->constant = translate->getConstantSpace();
     image->first_operation = userops.getOp(OPERATIONS[0])->getIndex();
+    // With a type that nothing else has, the slot of the canary is no element of an array below it.
+    Datatype *canary = types->getBase(8, TYPE_UINT, "stack_canary_t");
+    userops.registerOp(new DatatypeUserOp(OPERATIONS[STACK_CANARY], this, image->first_operation + STACK_CANARY, canary));
+    userops.registerOp(new DatatypeUserOp(OPERATIONS[STACK_CANARY_CHECK], this, image->first_operation + STACK_CANARY_CHECK, types->getTypeVoid(), canary));
     image->assist_place = {translate->getUniqueSpace(), translate->getUniqueStart(Translate::RUNTIME_RETURN_LOCATION), image->space->getAddrSize()};
   }
 
@@ -680,6 +701,9 @@ class SectionArchitecture : public SleighArchitecture {
 
   bool isAtomicLoad(const PcodeOp *op) const override {
     return !image->atomic_loads.empty() && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
+  }
+  bool isCanaryCheck(const PcodeOp *op) const override {
+    return !image->canary_checks.empty() && op->getIn(0)->getOffset() == image->first_operation + STACK_CANARY_CHECK;
   }
   bool isLeftOver(const PcodeOp *op) const override {
     return image->folds && op->getIn(0)->getOffset() == image->first_operation + LEFT_OVER;
@@ -1933,6 +1957,12 @@ void rd_fold(RdSession *session, uint64_t addr, uint32_t kind, uint32_t word) {
       break;
     case RD_FOLD_LEFT_OVER:
       image.left_over[addr] = word;
+      return;
+    case RD_FOLD_STACK_CANARY:
+      image.canary_loads[addr] = word;
+      return;
+    case RD_FOLD_STACK_CANARY_CHECK:
+      image.canary_checks[addr] = word;
       return;
   }
   image.reads_as[addr] = word;

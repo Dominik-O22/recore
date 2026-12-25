@@ -2,8 +2,8 @@
 //!
 //! An atomic operation is a loop that tries a store until it succeeds, opening user memory
 //! switches two page tables with interrupts masked, and a function saves its return address on
-//! a second stack. Each takes several lines of C, and none of them is about what the function
-//! does. A sequence that is not matched whole is left as it is.
+//! a second stack and checks a canary before it returns. Each takes several lines of C, and none
+//! of them is about what the function does. A sequence that is not matched whole is left as it is.
 
 use std::cell::OnceCell;
 
@@ -23,6 +23,10 @@ pub enum Fold {
     AtomicStore(u32),
     /// Nothing, but that this register, which passes arguments and results, no longer holds one.
     LeftOver(u32),
+    /// The load it is, of the canary of the stack protector into this register.
+    StackCanary(u32),
+    /// The check of what this register holds of the canary, `__stack_chk_fail` included.
+    StackCanaryCheck(u32),
     /// Nothing, but that the kernel can reach user memory from here on: `uaccess_ttbr0_enable`.
     OpensUserAccess,
     /// Nothing, but that the kernel can no longer reach user memory: `uaccess_ttbr0_disable`.
@@ -39,6 +43,7 @@ const MOVE: u32 = 0xAA00_03E0;
 const READ_DAIF: u32 = 0xD53B_4220;
 const WRITE_DAIF: u32 = 0xD51B_4220;
 const READ_SP_EL0: u32 = 0xD538_4100;
+const READ_TPIDR_EL0: u32 = 0xD53B_D040;
 const READ_TTBR1: u32 = 0xD538_2020;
 const WRITE_TTBR0: u32 = 0xD518_2000;
 const WRITE_TTBR1: u32 = 0xD518_2020;
@@ -72,8 +77,9 @@ struct Layout {
 const LAYOUTS: [Layout; 2] = [Layout { mask: 0xD503_43DF, table: 8, has_pan: 24 }, Layout { mask: 0xD503_42DF, table: 16, has_pan: 4 }];
 
 /// The instructions of the function at `entry` whose code `body` gives that read as others, by
-/// address. A call at an address `ends` accepts never returns.
-pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, ends: &dyn Fn(u64) -> bool) -> Vec<(u64, Fold)> {
+/// address. A call at an address `fails` accepts is one to `__stack_chk_fail`, and one at an
+/// address `ends` accepts never returns.
+pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, fails: &dyn Fn(u64) -> bool, ends: &dyn Fn(u64) -> bool) -> Vec<(u64, Fold)> {
     if image.machine != Machine::Aarch64 {
         return Vec::new();
     }
@@ -111,6 +117,7 @@ pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, 
     if !switches.is_empty() {
         found.extend(code.iter().flat_map(|insns| unread_tasks(insns, &found)).collect::<Vec<_>>());
     }
+    found.extend(canary(flow, fails));
     found
 }
 
@@ -345,7 +352,7 @@ fn value(flow: &Flow, insns: &[Insn], at: usize, register: u32, trail: usize) ->
         let of = |register| value(flow, insns, at, register, trail + 1);
         let loaded = |value: Option<Value>, offset: u32| value.map(|value| Value { offset: value.offset + u64::from(offset), ..value }).map(|place| Value { root: Root::Loaded(Box::new(place)), offset: 0 });
         match insn.word {
-            word if word & !31 == READ_SP_EL0 => Some(Value { root: Root::System(word & !31), offset: 0 }),
+            word if matches!(word & !31, READ_SP_EL0 | READ_TPIDR_EL0) => Some(Value { root: Root::System(word & !31), offset: 0 }),
             // `mov xd, xm`.
             word if word & 0xFFE0_FFE0 == MOVE => of(word >> 16 & 31),
             // `add xd, xn, #imm`.
@@ -580,4 +587,120 @@ fn setter(flow: &Flow, insns: &[Insn], at: usize, register: u32) -> Option<usize
 /// The offset of a 64-bit load, in its size, that is not from the frame.
 fn load_offset(load: Insn) -> Option<u32> {
     (load.word & 0xFFC0_0000 == 0xF940_0000 && !matches!(base(load), 29 | 31)).then_some(load.word >> 10 & 0xFFF)
+}
+
+/// Where in the frame a 64-bit load or store with an offset goes: the stack or frame pointer,
+/// and the offset in bytes.
+fn frame_slot(insn: Insn) -> Option<(u32, i64)> {
+    let offset = match insn.word & 0xFFA0_0C00 {
+        _ if insn.word & 0xFF80_0000 == 0xF900_0000 => i64::from(insn.word >> 10 & 0xFFF) * 8,
+        0xF800_0000 => i64::from((insn.word << 11) as i32 >> 23),
+        _ => return None,
+    };
+    matches!(base(insn), 29 | 31).then_some((base(insn), offset))
+}
+
+/// Whether the instruction at `reader` is the only one to read what the one at `setter` gave
+/// `register`, where nothing reads it past an instruction that `ends` accepts.
+fn only_reader(insns: &[Insn], setter: usize, reader: usize, register: u32, ends: &dyn Fn(Insn) -> bool) -> bool {
+    insns[setter + 1..reader].iter().all(|insn| insn.registers().read >> register & 1 == 0)
+        && (insns[reader].registers().written >> register & 1 == 1 || is_unread(insns, reader + 1, register, ends))
+}
+
+/// Whether the code at `target` calls `__stack_chk_fail`, by [`folds`]' `fails`. GCC saves the
+/// registers there that the function has not saved yet, for the call's sake.
+fn leads_to_failure(insns: &[Insn], target: u64, fails: &dyn Fn(u64) -> bool) -> bool {
+    // `str` and `stp` of 64-bit registers at an offset from `sp`.
+    let saves = |insn: &&Insn| matches!(insn.word & 0xFFC0_0000, 0xF900_0000 | 0xA900_0000) && base(**insn) == 31;
+    let block = &insns[insns.partition_point(|insn| insn.addr < target)..];
+    fails(target) || block.iter().find(|insn| !saves(insn)).is_some_and(|insn| fails(insn.addr))
+}
+
+/// What finds the canary that the instruction at `load` loads, as nothing, where it serves nothing
+/// else: past an instruction that `ends` accepts nothing takes what it leaves.
+fn canary_place(flow: &Flow, insns: &[Insn], load: usize, ends: &dyn Fn(Insn) -> bool) -> Vec<(u64, Fold)> {
+    let mut found = Vec::new();
+    let mut next = Some((base(insns[load]), load));
+    while let Some((register, reader)) = next {
+        let Some(index) = setter(flow, insns, reader, register).filter(|&index| only_reader(insns, index, reader, register, ends)) else { break };
+        let insn = insns[index];
+        next = match insn.word {
+            word if word == READ_SP_EL0 | register => None,
+            // `adrp`, and `ldr` from a literal.
+            _ if insn.pc_relative().is_some_and(|(is_page, _)| is_page) || insn.word & 0xFF00_0000 == 0x5800_0000 => None,
+            // `mov xd, xm`.
+            _ if insn.word & 0xFFE0_FFE0 == MOVE => Some((insn.word >> 16 & 31, index)),
+            // `ldr` from the global offset table.
+            _ if load_offset(insn).is_some() => Some((base(insn), index)),
+            _ => break,
+        };
+        found.push((insn.addr, leaves(register)));
+    }
+    found
+}
+
+/// What an instruction whose only purpose was to give `register` a value reads as.
+fn leaves(register: u32) -> Fold {
+    if register < 8 { Fold::LeftOver(register) } else { Fold::Reads(NOP) }
+}
+
+/// The stack protector: each check of a canary in the frame that leads to `__stack_chk_fail` as
+/// one operation on what is there, and the load of the canary that the function stored.
+fn canary(flow: &Flow, fails: &dyn Fn(u64) -> bool) -> Vec<(u64, Fold)> {
+    let ends = |insn: Insn| fails(insn.addr) || calls(insn) || returns(insn);
+    let lines = || flow.code.iter().flat_map(|insns| (0..insns.len()).map(move |at| (&insns[..], at)));
+    let checks: Vec<_> = lines().filter_map(|(insns, at)| canary_check(flow, insns, at, fails, &ends)).collect();
+    if checks.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut stored = Vec::new();
+    for (insns, at) in lines().filter(|&(insns, at)| !is_load(insns[at]) && frame_slot(insns[at]).is_some()) {
+        let register = low(insns[at]);
+        let load = setter(flow, insns, at, register).and_then(|load| Some((load, canary_source(flow, insns, load)?)));
+        if let Some((load, source)) = load.filter(|(_, source)| checks.iter().any(|(checked, _)| checked == source)) {
+            found.extend(canary_place(flow, insns, load, &ends));
+            found.push((insns[load].addr, Fold::StackCanary(register)));
+            stored.push(source);
+        }
+    }
+    found.extend(checks.into_iter().filter(|(source, _)| stored.contains(source)).flat_map(|(_, folds)| folds));
+    found
+}
+
+/// The check of the canary that ends with the branch at `at`, and where it finds the canary.
+fn canary_check(flow: &Flow, insns: &[Insn], at: usize, fails: &dyn Fn(u64) -> bool, ends: &dyn Fn(Insn) -> bool) -> Option<(Value, Vec<(u64, Fold)>)> {
+    let branch = insns[at];
+    // `b.ne` to the failure, or `b.eq` past it.
+    let passes = match (branch.word & 0xFF00_001F, branch.conditional()?) {
+        (0x5400_0001, target) if leads_to_failure(insns, target, fails) => NOP,
+        (0x5400_0000, target) if leads_to_failure(insns, branch.addr + 4, fails) => 0x1400_0000 | (target.wrapping_sub(branch.addr) >> 2) as u32 & 0x03FF_FFFF,
+        _ => return None,
+    };
+    // `cmp xn, xm`, or GCC's `subs`.
+    let compare = (at.saturating_sub(4)..at).rev().find(|&index| uses(insns[index]).1 & FLAGS != 0).filter(|&index| insns[index].word & 0xFFE0_FC00 == 0xEB00_0000)?;
+    // Another comparison may lead to the branch.
+    if insns[compare + 1..=at].iter().any(|insn| flow.jumps_to(insn.addr).next().is_some()) || insns[compare + 1..at].iter().any(|&insn| jump(insn).is_some() || calls(insn) || branches_through_register(insn)) {
+        return None;
+    }
+    let operands = [base(insns[compare]), insns[compare].word >> 16 & 31];
+    let load = |register| Some((register, setter(flow, insns, compare, register)?));
+    let loads = [load(operands[0])?, load(operands[1])?];
+    let (stored, _) = *loads.iter().find(|&&(_, load)| is_load(insns[load]) && frame_slot(insns[load]).is_some())?;
+    let (register, canary) = *loads.iter().find(|&&(_, load)| load_offset(insns[load]).is_some())?;
+    // Nothing else may read the canary, the difference or what the slot held.
+    let difference = low(insns[compare]);
+    if difference != 31 && !(operands.contains(&difference) && is_unread(insns, compare + 1, difference, ends)) || !only_reader(insns, canary, compare, register, ends) {
+        return None;
+    }
+    let source = canary_source(flow, insns, canary)?;
+    let mut found = canary_place(flow, insns, canary, ends);
+    found.extend([(insns[canary].addr, leaves(register)), (insns[compare].addr, Fold::StackCanaryCheck(stored)), (branch.addr, Fold::Reads(passes))]);
+    Some((source, found))
+}
+
+/// Where the canary that the instruction at `load` loads is.
+fn canary_source(flow: &Flow, insns: &[Insn], load: usize) -> Option<Value> {
+    let offset = load_offset(insns[load])? * 8;
+    value(flow, insns, load, base(insns[load]), 0).map(|value| Value { offset: value.offset + u64::from(offset), ..value })
 }

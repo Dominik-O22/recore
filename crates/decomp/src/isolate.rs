@@ -512,6 +512,12 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             .map(|r| r.to)
             .collect()
     };
+    // What a stack protector calls when the canary is gone.
+    let canary_failures: Vec<CallTarget> = {
+        let is_failure = |name: &str| name == "__stack_chk_fail";
+        let imports = analysis.imports.iter().filter(|import| is_failure(&import.name)).map(|import| CallTarget::Import(import.slot));
+        facts.names.iter().filter(|(_, name)| is_failure(name)).map(|&(addr, _)| CallTarget::Function(addr)).chain(imports).collect()
+    };
     // Readies the session to decompile the function at `entry`: what the debug information says
     // of it, of its callees with `with_callees`, and of the globals its code refers to if those
     // go in lazily, with the edits' names and types over them as they would be had every global
@@ -532,8 +538,9 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         }
         let calls = &analysis.calls;
         let call = |at: u64| calls.binary_search_by_key(&at, |call| call.at).ok().map(|index| &calls[index]);
+        let fails = |at: u64| call(at).is_some_and(|call| canary_failures.contains(&call.target));
         let ends = |at: u64| call(at).is_some_and(|call| call.noreturn);
-        session.fold(&recore::idioms::folds(&image, entry, || body(entry), &ends));
+        session.fold(&recore::idioms::folds(&image, entry, || body(entry), &fails, &ends));
         for (at, target, position, format) in text_calls(entry, &|addr| formats.contains(&addr)) {
             // One the engine does not take leaves the call to be worked out as before.
             let _ = session.format_call(entry, at, target, position, format);

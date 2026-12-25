@@ -297,6 +297,7 @@ class Heritage {
   void guardOutputOverlapStack(PcodeOp *callOp,const Address &addr,int4 size,const Address &retAddr,int4 retSize,vector<Varnode *> &write);
   void guardCalls(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write);
   void guardStores(const Address &addr,int4 size,vector<Varnode *> &write);
+  void guardCanaryChecks(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write);
   void guardAtomicLoads(const Address &addr,int4 size,const vector<Varnode *> &read,vector<Varnode *> &write);
   void guardLoads(uint4 fl,const Address &addr,int4 size,vector<Varnode *> &write);
   void guardReturnsOverlapping(const Address &addr,int4 size);

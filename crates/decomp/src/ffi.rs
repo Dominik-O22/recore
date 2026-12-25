@@ -45,6 +45,8 @@ pub const RD_FOLD_ATOMIC_STORE: u32 = 2;
 pub const RD_FOLD_OPENS_USER_ACCESS: u32 = 3;
 pub const RD_FOLD_CLOSES_USER_ACCESS: u32 = 4;
 pub const RD_FOLD_LEFT_OVER: u32 = 5;
+pub const RD_FOLD_STACK_CANARY: u32 = 6;
+pub const RD_FOLD_STACK_CANARY_CHECK: u32 = 7;
 
 #[repr(C)]
 pub struct RdDecompiled {

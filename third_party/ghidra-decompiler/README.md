@@ -89,6 +89,14 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `crates/decomp` has folded the idiom away. The virtual method says no in the engine. Marked
   with `recore:` comments.
 
+- `cpp/architecture.hh`, `cpp/heritage.hh` and `cpp/heritage.cc`, `Architecture::isCanaryCheck`
+  and `Heritage::guardCanaryChecks`: `crates/decomp` folds the check of a stack canary, with its
+  call to `__stack_chk_fail`, into one `CALLOTHER`. As a call does, it may read each variable on
+  the stack whose address is taken, by an `INDIRECT` there. Without it the engine removes the
+  last stores to such a variable. The virtual method says no in the engine.
+  `UserOpManage::registerOp` in `cpp/userop.hh` is public, so that `crates/decomp` can give the
+  operation and the load of the canary a type. Marked with `recore:` comments.
+
 - `cpp/architecture.hh`, `cpp/printc.hh` and `cpp/printc.cc`, `Architecture::isLeftOut`: a
   virtual method, which says no in the engine, that `PrintC::skipUnnamed` and
   `PrintC::pushPartialSymbol` ask of each struct or union on the way to a member. The three
