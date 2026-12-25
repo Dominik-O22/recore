@@ -317,6 +317,9 @@ fn a_go_program_shows_no_string_or_prototype_it_does_not_have() {
     // Its argument is on the stack.
     let wrapped = c_of("main.wrapped.abi0");
     assert!(!wrapped.contains("int8 n"), "{wrapped}");
+    // Assembly that calls C through a pointer, with its first two arguments the other way round.
+    let random = c_of("runtime.vgetrandom1");
+    assert!(random.contains(")(param_2,param_1,param_3)"), "{random}");
     // The number after a string of C is not its length.
     let reports = c_of("reports");
     assert!(reports.contains("\"the disk is nearly full\""), "{reports}");

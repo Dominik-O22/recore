@@ -2417,8 +2417,9 @@ int4 ActionDefaultParams::apply(Funcdata &data)
   ProtoModel *evalfp = data.getArch()->evalfp_called; // Special model used when evaluating called funcs
   if (evalfp == (ProtoModel *)0) // If no special evaluation
     evalfp = data.getArch()->defaultfp;	// Use the default model
-  // recore: Go calls through a value as it calls by name
-  const bool isGo = data.getArch()->counts_strings && data.getFuncProto().getModelName() == "golang";
+  // recore: Go calls through a value as it calls by name. Assembly, whose prototype is not known, may call C.
+  const FuncProto &caller(data.getFuncProto());
+  const bool isGo = data.getArch()->counts_strings && caller.isInputLocked() && caller.getModelName() == "golang";
 
   size = data.numCalls();
   for(i=0;i<size;++i) {

@@ -59,7 +59,8 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   none. Marked with `recore:` comments.
 
 - `cpp/coreaction.cc`, `ActionDefaultParams`: a call through a value in a function with Go's convention
-  has that convention. Upstream gives it the compiler spec's default. Marked with a `recore:` comment.
+  has that convention, if the function's prototype is known. Assembly has none, and may call C.
+  Upstream gives every such call the compiler spec's default. Marked with a `recore:` comment.
 
 - `cpp/heritage.cc`, `Heritage::splitJoinWrite`: a struct passed in several registers that ends in
   padding is taken apart at the start of its block. Upstream reads the address of an operation that

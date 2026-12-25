@@ -26,6 +26,7 @@
     .globl first
     .type main.wrapped.abi0, @function
     .type reports, @function
+    .type runtime.vgetrandom1, @function
     .type runtime.rodata, @object
     .type runtime.erodata, @object
 pick:
@@ -198,6 +199,16 @@ wrote:
     lea r11, buffer[rip]
     ret
 wrote_end:
+runtime.vgetrandom1:
+random:
+    sub rsp, 8
+    mov rdi, rbx
+    mov rsi, rax
+    mov rdx, rcx
+    call qword ptr buffer[rip]
+    add rsp, 8
+    ret
+random_end:
 allocated:
     lea rax, buffer[rip]
     ret
@@ -478,6 +489,7 @@ first_xs:
     .byte 0
     assembly "runtime.gcWriteBarrier2", wrote
     assembly "runtime.memequal", equal
+    assembly "runtime.vgetrandom1", random
     assembly "runtime.newobject", allocated
     .byte 0
 info_end:
