@@ -1,9 +1,10 @@
-//! Names from the symbol table an ELF file keeps when it is not stripped, `.symtab`.
+//! Names from the symbol table an ELF file keeps when it is not stripped, `.symtab`, and the sizes
+//! that it and `.dynsym` give variables.
 //!
-//! These names only label addresses: a symbol makes no function start and gives none its size, so
-//! a file that lies in them has wrong names and the same functions as without them. A name that
-//! `.dynsym` gives an address stays, so an exported function is called the same whether the file
-//! is stripped or not.
+//! The names only label addresses. A function that the table gives a size starts where the code
+//! bears that out, and takes no size from it, so a file that lies has wrong names and, wherever
+//! the code shows better, the same functions. A name that `.dynsym` gives an address stays, so an
+//! exported function is called the same whether the file is stripped or not.
 
 use std::ops::Range;
 
@@ -23,7 +24,8 @@ const LONGEST: usize = 4096;
 /// (`write` before `__write`), and then the first in the table.
 type Rank = (bool, bool, bool, usize, usize);
 
-/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`.
+/// Names the addresses of `image` that it has no name for yet from the `.symtab` of `file`, and
+/// takes what it says are functions.
 pub(crate) fn name(file: &object::File, image: &mut Image) {
     let _phase = phase::scope("load/symtab");
     // Of the sections that are loaded. Any other holds no address, whatever its symbols say.
@@ -51,6 +53,9 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         if image.machine == Machine::Arm && image.is_code(addr & !1) {
             addr &= !1;
         }
+        if symbol.kind() == SymbolKind::Text && symbol.size() > 0 {
+            image.claimed_functions.push((addr, addr.saturating_add(symbol.size())));
+        }
         if image.symbol_names.contains_key(&addr) {
             continue;
         }
@@ -59,6 +64,18 @@ pub(crate) fn name(file: &object::File, image: &mut Image) {
         best.entry(addr).and_modify(|held| *held = (*held).min((rank, name))).or_insert((rank, name));
     }
     image.symbol_names.extend(best.into_iter().map(|(addr, (_, name))| (addr, String::from_utf8_lossy(name).into_owned())));
+}
+
+/// The bytes that each variable takes: by `.dynsym`, or by the symbol of `.symtab` that [`name`] took
+/// its name from.
+pub(crate) fn variable_sizes(file: &object::File, image: &Image) -> FxHashMap<u64, u64> {
+    let names_it = |symbol: &object::Symbol| {
+        let held = image.symbol_names.get(&symbol.address());
+        held.is_some_and(|held| symbol.name_bytes().ok().and_then(|name| plain(name, true)) == Some(held.as_bytes()))
+    };
+    let exported = file.dynamic_symbols().filter(ObjectSymbol::is_definition);
+    let sized = exported.chain(file.symbols().filter(names_it)).filter(|symbol| symbol.kind() == SymbolKind::Data && symbol.size() > 0);
+    sized.map(|symbol| (symbol.address(), symbol.size())).collect()
 }
 
 /// The name a symbol gives what it stands at, or `None` where that is no name for it: a mapping
