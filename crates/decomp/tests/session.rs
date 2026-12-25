@@ -941,3 +941,69 @@ fn two_unsigned_numbers_are_converted_to_doubles_and_divided() {
     let c_text = session(&code).decompile(0x1000).unwrap().c_text;
     assert!(c_text.contains(" / (float8)param_2"), "{c_text}");
 }
+
+/// A damaged file can say that a struct holds itself, or that structs hold thousands of each other
+/// with nothing in any. The engine would follow the first until its stack ends, and the second
+/// takes 8000^3 looks to tell that it is empty.
+#[test]
+fn structs_only_a_damaged_file_has_are_given_without_what_is_wrong() {
+    use recore_decomp::types::{Base, Field, Named, Type, Types, Writer};
+    let mut types = Types::new(8);
+    let field = |name: &str, kind| Field { name: name.into(), offset: 0, kind, bits: None };
+    let int = types.add(Type::Base { base: Base::Int, size: 4 });
+    let node = types.named(Named::Struct, "node", 16).0;
+    types.set_fields(node, vec![field("itself", node), Field { offset: 8, ..field("number", int) }]);
+    let mut empty = types.named(Named::Struct, "empty_0", 8).0;
+    for level in 1..4 {
+        let holder = types.named(Named::Struct, &format!("empty_{level}"), 8).0;
+        types.set_fields(holder, (0..8000).map(|index| field(&format!("m{index}"), empty)).collect());
+        empty = holder;
+    }
+    let holder = types.named(Named::Struct, "holder", 8).0;
+    types.set_fields(holder, vec![field("number", int), field("empty", empty)]);
+    let mut writer = Writer::new(&types);
+    [node, holder].into_iter().for_each(|id| writer.named(id));
+    let mut session = session(&[0xc3]);
+    assert_eq!(session.add_types(&writer.take().unwrap()).unwrap(), Vec::<String>::new());
+    let mut layout = |name| session.type_layout(name).unwrap();
+    assert!(layout("node").contains("number") && !layout("node").contains("itself"), "{}", layout("node"));
+    assert!(layout("holder").contains("number") && !layout("holder").contains("empty"), "{}", layout("holder"));
+}
+
+/// The engine knows a type by its name alone, so each struct of a name that is taken gets a name of
+/// its own. A damaged file can have tens of thousands of one name, and to try every number for each
+/// would take minutes.
+#[test]
+fn types_of_one_name_are_told_apart_by_kind_and_size() {
+    use recore_decomp::types::{Named, Types};
+    let started = std::time::Instant::now();
+    let mut types = Types::new(8);
+    let first: Vec<_> = (1..=60_000).map(|size| types.named(Named::Struct, "same", size)).collect();
+    assert!(first.iter().all(|given| given.1));
+    let again: Vec<_> = (1..=60_000).map(|size| types.named(Named::Struct, "same", size)).collect();
+    assert!(first.iter().zip(&again).all(|(first, again)| *again == (first.0, false)));
+    assert_eq!(types.named(Named::Struct, "same", 0), (first[0].0, false));
+    // One only declared so far is the one defined next.
+    let (declared, _) = types.named(Named::Union, "same", 0);
+    assert_eq!(types.named(Named::Union, "same", 16), (declared, true));
+    assert_eq!(types.named(Named::Union, "same", 0), (declared, false));
+    assert_eq!(types.size(declared), 16);
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+/// Two structs without a name of which a hash says the same one: one has the members, and the other
+/// is only declared.
+#[test]
+fn a_declaration_leaves_the_struct_of_its_name_its_members() {
+    use recore_decomp::types::{Base, Field, Named, Type, Types};
+    let mut types = Types::new(8);
+    let number = types.add(Type::Base { base: Base::Int, size: 4 });
+    let [defined, declared] = [8, 0].map(|size| types.named(Named::Struct, "", size).0);
+    types.set_fields(defined, vec![Field { name: "number".into(), offset: 0, kind: number, bits: None }]);
+    types.nameless.extend([defined, declared]);
+    let device = types.named(Named::Struct, "device", 0).0;
+    for id in [defined, declared] {
+        types.learn(id, device, &|is| is);
+    }
+    assert!([defined, declared].iter().all(|&id| matches!(types.get(id), Type::Composite { name, fields, .. } if name == "device" && fields.len() == 1)));
+}
