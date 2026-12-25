@@ -43,6 +43,10 @@ impl Insn {
     fn rm(self) -> usize {
         (self.word >> 16 & 31) as usize
     }
+    /// The second register of a pair.
+    fn second(self) -> usize {
+        (self.word >> 10 & 31) as usize
+    }
 
     /// Target of a branch whose offset is `bits` wide starting at bit `low`, counted in words.
     fn branch_target(self, low: u32, bits: u32) -> u64 {
@@ -748,12 +752,44 @@ impl Arch for Arm64 {
         // The last vector register that carries an argument is stored to the stack, alone or
         // as the second of a pair, which nothing but saving the arguments does at an entry.
         let stores_q7 = |insn: &Insn| {
-            let vector_to_stack = insn.word >> 26 & 1 == 1 && insn.rn() == 31 && insn.word >> 22 & 1 == 0;
             let single = insn.word & 0x3B00_0000 == 0x3900_0000 && insn.rd() == 7;
-            let pair = insn.word & 0x3A00_0000 == 0x2800_0000 && (insn.word >> 10 & 31) == 7;
-            vector_to_stack && (single || pair)
+            let pair = insn.word & 0x3A00_0000 == 0x2800_0000 && insn.second() == 7;
+            insn.word >> 26 & 1 == 1 && (single || pair)
         };
-        insns.iter().any(stores_q7)
+        // Code that reads no float from them saves the general registers alone, and keeps the address
+        // past the last. A parameter that is spilled has none of its slot's end.
+        let slot_of = |insn: &Insn, register: usize| {
+            if insn.word & 0xFFC0_0000 == 0xF900_0000 {
+                (insn.rd() == register).then(|| u64::from(insn.word >> 10 & 0xFFF) * 8)
+            } else if insn.word & 0xFFE0_0000 == 0xA900_0000 {
+                let slot = u64::from(insn.word >> 15 & 0x3F) * 8;
+                if insn.rd() == register { Some(slot) } else { (insn.second() == register).then_some(slot + 8) }
+            } else {
+                None
+            }
+        };
+        let stores_to_stack = || insns.iter().filter(|insn| insn.word & 0x0A40_03E0 == 0x0800_03E0);
+        let saves_general = |last: u64| {
+            // Registers that hold an address in the frame, by how far above `sp` it is.
+            let mut frame = [None; 32];
+            frame[31] = Some(0);
+            stores_to_stack().find_map(|insn| slot_of(insn, 6)).is_some_and(|slot| slot + 8 == last)
+                && insns.iter().any(|insn| {
+                    let taken = insn.add_immediate().and_then(|offset| Some(frame[insn.rn()]? + offset));
+                    if taken.is_some() && insn.rd() != 31 {
+                        frame[insn.rd()] = taken;
+                    }
+                    taken == Some(last + 8)
+                })
+        };
+        let mut last = None;
+        for insn in stores_to_stack() {
+            if stores_q7(insn) {
+                return true;
+            }
+            last = last.or_else(|| slot_of(insn, 7));
+        }
+        last.is_some_and(saves_general)
     }
 
     fn field_use(insn: &Insn) -> Option<(u64, FieldUse)> {
@@ -905,6 +941,24 @@ pub(crate) fn marked_data(file: &object::File) -> Vec<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_variable_number_of_arguments_is_told_by_the_address_past_the_save_area() {
+        let takes = |words: &[u32]| {
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let image = Image::bare(String::new(), crate::image::Format::Elf, crate::image::Machine::Aarch64, 0, Vec::new());
+            let insns: Vec<Insn> = Arm64::decode(&image, &bytes, 0).filter_map(|decoded| decoded.insn).collect();
+            Arm64::takes_variable_arguments(&insns)
+        };
+        // sub sp, #0x60; stp x6, x7, [sp, #0x40]; add x8, sp, #0x50
+        assert!(takes(&[0xD101_83FF, 0xA904_1FE6, 0x9101_43E8]));
+        // The same with str x6 and str x7, and the address off add x29, sp, #0x10.
+        assert!(takes(&[0xD101_83FF, 0x9100_43FD, 0xF900_23E6, 0xF900_27E7, 0x9101_03A8]));
+        // Two parameters that are spilled, next to the address of something else.
+        assert!(!takes(&[0xD101_83FF, 0xA904_1FE6, 0x9101_63E8]));
+        // x7 alone, next to the address of a local: str x7, [sp]; add x0, sp, #8.
+        assert!(!takes(&[0xD101_83FF, 0xF900_03E7, 0x9100_23E0]));
+    }
 
     #[test]
     fn each_entry_of_a_cfi_jump_table_reaches_a_function() {
