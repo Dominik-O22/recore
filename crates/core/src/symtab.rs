@@ -209,20 +209,23 @@ mod tests {
         assert_eq!(image.symbol_names[&TEXT], "exported");
     }
 
+    /// Go's linker puts this into the data of each program.
+    const GO_RECORD: &[u8] = b"\xff Go buildinf:\x08\x02";
+
     /// Code that no path reaches after a return opens a function, but in a Go program not inside one
     /// whose symbol has a size.
     #[test]
     fn a_go_function_ends_where_its_symbol_says() {
         let data = linked(Architecture::X86_64, vec![symbol("main.main", TEXT, 32, SymbolKind::Text)]);
-        let starts = |section: &str| {
+        let starts = |data_section: &[u8]| {
             let mut image = Image::parse("linked".into(), data.clone()).unwrap();
             image.sections[0].data = [[0xc3; 1].as_slice(), &[0xcc; 15], &[0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3], &[0xcc; 8]].concat();
-            image.sections[1].name = section.into();
+            image.sections[1].data = data_section.to_vec();
             name(&object::File::parse(&*data).unwrap(), &mut image);
             crate::analyze(&image).functions.iter().map(|function| function.addr).collect::<Vec<_>>()
         };
-        assert_eq!(starts(".data"), [TEXT, TEXT + 16]);
-        assert_eq!(starts(".gopclntab"), [TEXT]);
+        assert_eq!(starts(b""), [TEXT, TEXT + 16]);
+        assert_eq!(starts(GO_RECORD), [TEXT]);
     }
 
     /// Code that one function jumps to and that never returns is a cold part of it, but in a Go
@@ -230,15 +233,15 @@ mod tests {
     #[test]
     fn a_go_function_is_no_part_of_the_one_that_jumps_to_it() {
         let data = linked(Architecture::X86_64, vec![symbol("runtime.sigpanic", TEXT, 4, SymbolKind::Text), symbol("runtime.sigpanic0", TEXT + 16, 7, SymbolKind::Text)]);
-        let part_of = |section: &str| {
+        let part_of = |data_section: &[u8]| {
             let mut image = Image::parse("linked".into(), data.clone()).unwrap();
             image.sections[0].data = [[0x31, 0xc0, 0x0f, 0x0b].as_slice(), &[0xcc; 12], &[0x31, 0xc0, 0xe9, 0xe9, 0xff, 0xff, 0xff], &[0xcc; 9]].concat();
-            image.sections[1].name = section.into();
+            image.sections[1].data = data_section.to_vec();
             image.entry = 0;
             name(&object::File::parse(&*data).unwrap(), &mut image);
             crate::analyze(&image).functions.iter().map(|function| (function.addr, function.fragment_of)).collect::<Vec<_>>()
         };
-        assert_eq!(part_of(".data"), [(TEXT, Some(TEXT + 16)), (TEXT + 16, None)]);
-        assert_eq!(part_of(".gopclntab"), [(TEXT, None), (TEXT + 16, None)]);
+        assert_eq!(part_of(b""), [(TEXT, Some(TEXT + 16)), (TEXT + 16, None)]);
+        assert_eq!(part_of(GO_RECORD), [(TEXT, None), (TEXT + 16, None)]);
     }
 }
