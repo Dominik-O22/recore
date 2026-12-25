@@ -1671,6 +1671,8 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
 
     /// What is left of an answer, in characters, for a function still to be worth beginning.
     const LEAST: usize = 2_000;
+    /// The characters of one function's C from which on the answer names the way to a part of it.
+    const LONG: usize = 5_000;
     /// Names of no function that are told why, and the others that are named.
     const REASONS: usize = 5;
     // The smallest first, so that one that takes all the time or room there is costs no other.
@@ -1757,6 +1759,9 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
         }
     }
     let mut out = answers.concat();
+    if near.is_none() && page.from == 1 && answers.iter().any(|answer| answer.len() > LONG) {
+        writeln!(out, "// `around` with an address in a long function, such as that of a call or a reference, shows only the C near it")?;
+    }
     if !left_out.is_empty() {
         left_out.sort_unstable();
         let again: Vec<String> = left_out.iter().map(|&index| functions[index].clone()).collect();

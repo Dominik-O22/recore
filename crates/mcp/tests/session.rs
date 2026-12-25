@@ -158,7 +158,11 @@ fn several_functions_share_an_answer() {
     let entry = client.entry();
     let text = client.tool("decompile", json!({ "functions": [long, entry], "timeout": 120.0 })).unwrap();
     assert!(text.len() < 25_000 && text.contains(" goes on)\n"), "{text}");
-    assert!(text.rsplit("\n// ").next().unwrap().starts_with(&entry), "{text}");
+    let (functions, hint) = text.trim_end().rsplit_once("\n// ").unwrap();
+    assert!(functions.rsplit("\n// ").next().unwrap().starts_with(&entry), "{text}");
+    assert!(hint.starts_with("`around` with an address in a long function"), "{text}");
+    let short = client.tool("decompile", json!({ "functions": [entry] })).unwrap();
+    assert!(!short.contains("`around`"), "{short}");
     let listed = client.tool("functions", json!({ "sort": "size", "limit": 2_000 })).unwrap();
     let many: Vec<&str> = listed.lines().rev().take(60).map(|line| line.split(' ').next().unwrap()).collect();
     let text = client.tool("decompile", json!({ "functions": many, "timeout": 120.0 })).unwrap();
