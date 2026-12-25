@@ -78,12 +78,16 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   shim puts before the load, as a store through a pointer gives it one. Without the loop the
   engine would take the value it read last for the one the operation loads, find that the two
   agree, and remove the comparison that notices another processor's write. `PrintC` prints
-  `/* atomic with its load */` after the store. Marked with `recore:` comments.
+  `/* atomic with its load */` after the store. `ActionMarkExplicit::baseExplicit` in
+  `cpp/coreaction.cc` gives the loaded value a variable unless it goes into the store alone:
+  printed in place, a comparison of it with an earlier read of the same location would have the
+  same text on both sides. Marked with `recore:` comments.
 
 - `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
-  `AncestorRealistic::enterNode`: a register that an idiom used, such as the
-  status of an exclusive store, holds nothing that a call takes or the function returns, once
-  `crates/decomp` has folded the idiom away. The virtual method says no in the engine. Marked with `recore:` comments.
+  `AncestorRealistic::enterNode`: a register that an idiom used, such as the status of an
+  exclusive store, holds nothing that a call takes or the function returns, once
+  `crates/decomp` has folded the idiom away. The virtual method says no in the engine. Marked
+  with `recore:` comments.
 
 - `cpp/architecture.hh`, `cpp/printc.hh` and `cpp/printc.cc`, `Architecture::isLeftOut`: a
   virtual method, which says no in the engine, that `PrintC::skipUnnamed` and

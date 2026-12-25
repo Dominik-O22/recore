@@ -131,6 +131,23 @@
 	ret
 	.size switch_mm, . - switch_mm
 
+	// cmpxchg(p, *p, new).
+	function exchange_what_was_read
+	ldr	w8, [x0]
+1:	ldxr	w9, [x0]
+	eor	w10, w9, w8
+	cbnz	w10, 2f
+	stlxr	w10, w1, [x0]
+	cbnz	w10, 1b
+2:	ret
+	.size exchange_what_was_read, . - exchange_what_was_read
+
+	// *x18++ = x30, where x18 is a register like any other.
+	function stores_through_x18
+	str	x30, [x18], #8
+	ret
+	.size stores_through_x18, . - stores_through_x18
+
 	function with_shadow_call_stack
 	str	x30, [x18], #8
 	stp	x29, x30, [sp, #-16]!

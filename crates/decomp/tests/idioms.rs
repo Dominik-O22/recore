@@ -40,6 +40,12 @@ fn an_atomic_exchange_keeps_its_comparison() {
 }
 
 #[test]
+fn what_an_atomic_operation_loads_is_not_compared_as_the_same_text_twice() {
+    let c = decompiled("exchange_what_was_read");
+    assert!(says(&c, "iVar1 = *param_1;") && says(&c, "if (iVar1 == *param_1) {"), "{c:#?}");
+}
+
+#[test]
 fn a_global_that_an_atomic_operation_loads_is_read_again() {
     // Another processor may have changed it since the first read, which is what it compares.
     let c = decompiled("add_unless_zero");
@@ -89,4 +95,6 @@ fn a_switch_of_the_page_tables_that_is_not_the_kernels_own_says_what_it_does() {
 #[test]
 fn a_shadow_call_stack_leaves_nothing_but_the_program() {
     assert_eq!(decompiled("with_shadow_call_stack")[2..], ["fill();", "return;", "}"]);
+    // Where nothing takes the address back, the register is one like any other.
+    assert!(says(&decompiled("stores_through_x18"), "*in_x18 = "));
 }

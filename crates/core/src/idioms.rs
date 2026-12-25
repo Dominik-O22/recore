@@ -86,13 +86,16 @@ pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, 
         })
         .collect();
     let flow = &Flow { code: &code, jumps: OnceCell::new(), entry, ends };
+    // A function that never returns takes nothing back.
+    let [push, pop] = SHADOW_STACK.map(|word| code.iter().flatten().any(|insn| insn.word == word));
+    let saves_return_address = push && (pop || !code.iter().flatten().any(|&insn| returns(insn)));
     let mut found = Vec::new();
     // The first instruction of each switch of the page tables, and the bit that says there is no
     // need for it, by the address after its last.
     let mut switches = FxHashMap::default();
     for insns in &code {
         for (at, insn) in insns.iter().enumerate() {
-            if SHADOW_STACK.contains(&insn.word) {
+            if saves_return_address && SHADOW_STACK.contains(&insn.word) {
                 found.push((insn.addr, Fold::Reads(NOP)));
             }
             found.extend(atomic(insns, at).into_iter().flatten());
