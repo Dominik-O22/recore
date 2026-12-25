@@ -73,19 +73,19 @@
 
 	// put_user(value in w0, address in x1), of a kernel that switches page tables where
 	// cpu_hwcaps has no bit 24.
-	.macro stores_to_user name, task="mrs x10, SP_EL0", bit=24, mask="msr DAIFSet, #3"
+	.macro stores_to_user name, task="mrs x10, SP_EL0", bit=24, mask="msr DAIFSet, #3", table=8, unless="and w11, w9, #0x80", kernel="mov x12, x10", empty="sub x10, x9, #1, lsl #12"
 	function \name
 	\task
 	adrp	x8, cpu_hwcaps
 	ldr	w8, [x8, :lo12:cpu_hwcaps]
 	tbnz	w8, #\bit, 2f
 	mrs	x9, DAIF
-	and	w11, w9, #0x80
+	\unless
 	cbnz	w11, 1f
 	\mask
-1:	add	x10, x10, #8
+1:	add	x10, x10, #\table
 	ldar	x10, [x10]
-	mov	x12, x10
+	\kernel
 	mrs	x11, TTBR1_EL1
 	bfxil	x12, x11, #0, #48
 	msr	TTBR1_EL1, x12
@@ -98,7 +98,7 @@
 	msr	DAIFSet, #3
 	mrs	x9, TTBR1_EL1
 	and	x9, x9, #0xffffffffffff
-	sub	x10, x9, #1, lsl #12
+	\empty
 	msr	TTBR0_EL1, x10
 	msr	TTBR1_EL1, x9
 	isb
@@ -113,6 +113,12 @@
 	stores_to_user store_to_other_task, "mov x10, x2"
 	stores_to_user store_unless_other_bit, bit=3
 	stores_to_user store_with_interrupts, mask="nop"
+	stores_to_user store_unless_told, unless="mov w11, w2"
+	stores_to_user store_to_other_field, table=2000
+	stores_to_user store_with_other_kernel_table, kernel="mov x12, x2"
+	stores_to_user store_and_open_other_table, empty="add x10, x9, #1, lsl #12"
+	// As a 5.10 kernel has it.
+	stores_to_user store_to_user_before_5_15, bit=4, mask="msr DAIFSet, #2", table=16
 
 	// One of the two tables only.
 	function switch_mm
@@ -162,6 +168,33 @@
 	protected writes_past_buffer, 24, "", 8, "strb wzr, [sp, #24]"
 	protected reads_past_buffer, 24, "ldr w9, [sp, #24]; str w9, [x0]", 8, ""
 	protected passes_canary, 24, "", 24, ""
+	// for (p = buffer; p != buffer + 16; p += 4), whose end is where the canary is.
+	protected ends_at_canary, 24, "", 8, "add x19, sp, #8; add x20, sp, #24; 2: mov x0, x19; bl fill; add x19, x19, #4; cmp x19, x20; b.ne 2b"
+
+	// if (x1 == 5) leads to the branch of the check too.
+	function shared_branch
+	sub	sp, sp, #48
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mov	x19, x1
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	str	x8, [sp, #24]
+	add	x0, sp, #8
+	bl	fill
+	cbz	w0, 4f
+	cmp	x19, #5
+	b	5f
+4:	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	ldr	x9, [sp, #24]
+	cmp	x8, x9
+5:	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size shared_branch, . - shared_branch
 
 	function one_return_unchecked
 	sub	sp, sp, #48

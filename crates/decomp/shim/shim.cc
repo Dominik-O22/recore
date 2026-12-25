@@ -1425,13 +1425,44 @@ static bool canary_uses(const RdSession *session, uint64_t addr, Funcdata *fd, c
   return true;
 }
 
-// Whether the C names the address `at` of the stack.
-static bool names_address(Funcdata *fd, const Address &at) {
+// What the C does with the address of the slot at `at`, `size` bytes of the stack: whether it has
+// it at all, and whether it only compares it, as a loop does that ends there. What is passed on,
+// stored or gone through can reach the slot where the engine does not see it.
+static void address_uses(Funcdata *fd, const Address &at, uintb size, bool &taken, bool &only_compared) {
+  taken = false;
+  only_compared = true;
   const Varnode *base = fd->findSpacebaseInput(at.getSpace());
-  if (base == nullptr) return false;
-  for (auto it = base->beginDescend(); it != base->endDescend(); ++it)
-    if ((*it)->code() == CPUI_PTRSUB && at.getSpace()->wrapOffset((*it)->getIn(1)->getOffset()) == at.getOffset()) return true;
-  return false;
+  if (base == nullptr) return;
+  vector<const Varnode *> pending;
+  set<const Varnode *> seen;
+  for (auto it = base->beginDescend(); it != base->endDescend(); ++it) {
+    const PcodeOp *op = *it;
+    if ((op->code() != CPUI_PTRSUB && op->code() != CPUI_INT_ADD && op->code() != CPUI_PTRADD) || !op->getIn(1)->isConstant()) continue;
+    if (at.getSpace()->wrapOffset(op->getIn(1)->getOffset() - at.getOffset()) < size) pending.push_back(op->getOut());
+  }
+  taken = !pending.empty();
+  while (!pending.empty()) {
+    const Varnode *address = pending.back();
+    pending.pop_back();
+    if (!seen.insert(address).second) continue;
+    for (auto it = address->beginDescend(); it != address->endDescend(); ++it) {
+      switch ((*it)->code()) {
+        case CPUI_COPY:
+        case CPUI_CAST:
+        case CPUI_MULTIEQUAL:
+          pending.push_back((*it)->getOut());
+          break;
+        case CPUI_INT_EQUAL:
+        case CPUI_INT_NOTEQUAL:
+        case CPUI_INT_LESS:
+        case CPUI_INT_LESSEQUAL:
+          break;
+        default:
+          only_compared = false;
+          return;
+      }
+    }
+  }
 }
 
 // Keeps what stands in for an idiom without being part of the program out of the C: the marks
@@ -1455,11 +1486,12 @@ static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
   vector<PcodeOp *> uses;
   AddrSpace *stack = session->arch->getStackSpace();
   Address slot(stack, stack->wrapOffset((uintb)(intb)image.canary_slots.at(addr)));
-  if (!canary_uses(session, addr, fd, slot, values, uses)) return false;
+  bool named, only_compared;
+  address_uses(fd, slot, 8, named, only_compared);
+  if (!only_compared || !canary_uses(session, addr, fd, slot, values, uses)) return false;
   for (PcodeOp *op : uses) fd->opMarkNonPrinting(op);
-  // The printer declares no variable without a name. The slot keeps its own where the code takes
-  // its address, as a loop does that ends at the canary.
-  bool named = names_address(fd, slot);
+  // The printer declares no variable without a name. The slot keeps its own where the C compares
+  // its address.
   for (const Varnode *value : values) {
     Symbol *symbol = value->getHigh()->getSymbol();
     if (symbol == nullptr || symbol->getScope() != scope || symbol->getName().empty()) continue;
@@ -1467,20 +1499,6 @@ static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
     scope->renameSymbol(symbol, "");
   }
   return true;
-}
-
-// The type of the slot of a function's canary is set, so that no array below takes it in.
-static Symbol *lock_canary(RdSession *session, uint64_t addr, Funcdata *fd) {
-  auto slot = session->image->canary_slots.find(addr);
-  if (slot == session->image->canary_slots.end()) return nullptr;
-  Architecture *arch = session->arch;
-  AddrSpace *stack = arch->getStackSpace();
-  Address at(stack, stack->wrapOffset((uintb)(intb)slot->second));
-  ScopeLocal *scope = fd->getScopeLocal();
-  SymbolEntry *entry = scope->findAddr(at, Address());
-  if (entry == nullptr) entry = scope->addSymbol("", arch->types->getBase(8, TYPE_UNKNOWN), at, Address());
-  scope->setAttribute(entry->getSymbol(), Varnode::typelock);
-  return entry->getSymbol();
 }
 
 // Gives the variables of a decompiled function the names rd_name_local recorded, then lists
@@ -3632,7 +3650,6 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     Action *root = arch->allacts.getCurrent();
     root->reset(*fd);
     session->image->current = addr;
-    Symbol *canary = lock_canary(session, addr, fd);
     // Follows flow from the entry point, then runs the whole simplification pipeline.
     if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
     if (only_spills_register_param(fd)) {
@@ -3706,7 +3723,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       fd->warningHeader("Decompiled again without recovered structs the code reaches past the end of: " + names);
     }
     if (!hide_folded(session, addr, fd)) {
-      // The function writes over its canary or reads it, so it keeps its text.
+      // The function may write over its canary or read it, so it keeps its text.
       for (uint64_t part : session->image->canaries[addr]) {
         session->image->reads_as.erase(part);
         session->image->left_over.erase(part);
@@ -3715,7 +3732,6 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       session->image->canaries.erase(addr);
       session->image->canary_slots.erase(addr);
       arch->clearAnalysis(fd);
-      if (canary != nullptr) fd->getScopeLocal()->removeSymbol(canary);
       root->reset(*fd);
       if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
       hide_folded(session, addr, fd);

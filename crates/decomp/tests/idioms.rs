@@ -55,10 +55,11 @@ fn a_loop_whose_tries_count_or_a_store_tried_once_keeps_its_text() {
 
 #[test]
 fn a_store_to_user_memory_stands_between_two_named_switches() {
-    let c = decompiled("store_to_user");
-    let at = c.iter().position(|line| line == "uaccess_ttbr0_enable();").unwrap();
-    assert_eq!(c[at..], ["uaccess_ttbr0_enable();", "*param_2 = param_1;", "uaccess_ttbr0_disable();", "return 0;", "}"]);
-    assert!(!says(&c, "daif") && !says(&c, "ttbr1_el1") && !says(&c, "cpu_hwcaps"), "{c:#?}");
+    for function in ["store_to_user", "store_to_user_before_5_15"] {
+        let c = decompiled(function);
+        let body = c.iter().position(|line| line == "{").unwrap() + 1;
+        assert_eq!(c[body..], ["uaccess_ttbr0_enable();", "*param_2 = param_1;", "uaccess_ttbr0_disable();", "return 0;", "}"], "{function}");
+    }
 }
 
 #[test]
@@ -68,12 +69,19 @@ fn a_switch_of_one_page_table_keeps_its_text() {
 }
 
 #[test]
-fn a_switch_to_another_task_or_with_interrupts_on_or_unless_an_unrelated_bit_is_set_says_so() {
-    for function in ["store_to_other_task", "store_with_interrupts"] {
+fn a_switch_of_the_page_tables_that_is_not_the_kernels_own_says_what_it_does() {
+    for (function, text) in [
+        ("store_to_other_task", "param_3"),
+        ("store_with_interrupts", "ttbr0_el1 ="),
+        ("store_unless_told", "if (param_3 == 0) {"),
+        ("store_to_other_field", "+ 2000)"),
+        ("store_with_other_kernel_table", "ttbr1_el1 = param_3 &"),
+    ] {
         let c = decompiled(function);
-        assert!(says(&c, "ttbr0_el1 =") && says(&c, "daif =") && !says(&c, "uaccess_ttbr0_enable"), "{function}: {c:#?}");
+        assert!(says(&c, text) && says(&c, "ttbr0_el1 =") && !says(&c, "uaccess_ttbr0_enable"), "{function}: {c:#?}");
     }
-    assert!(says(&decompiled("store_to_other_task"), "param_3"));
+    let c = decompiled("store_and_open_other_table");
+    assert!(says(&c, "uaccess_ttbr0_enable();") && says(&c, "+ 0x1000;") && !says(&c, "uaccess_ttbr0_disable"), "{c:#?}");
     let c = decompiled("store_unless_other_bit");
     assert!(says(&c, "cpu_hwcaps >> 3 & 1) == 0) {") && says(&c, "uaccess_ttbr0_enable();"), "{c:#?}");
 }
@@ -108,10 +116,11 @@ fn a_value_below_the_canary_does_not_take_its_slot_for_an_element() {
 
 #[test]
 fn a_check_of_something_else_or_not_before_every_return_keeps_its_text() {
-    for function in ["other_slot", "other_source", "one_return_unchecked"] {
+    for function in ["other_slot", "other_source", "one_return_unchecked", "shared_branch"] {
         let c = decompiled(function);
         assert!(says(&c, "if (") && says(&c, "__stack_chk_fail();") && says(&c, "sp_el0"), "{function}: {c:#?}");
     }
+    assert!(says(&decompiled("shared_branch"), "param_2 == 5"));
 }
 
 #[test]
@@ -123,7 +132,9 @@ fn an_overflow_into_the_canary_or_a_read_of_it_is_there_with_the_check() {
 }
 
 #[test]
-fn the_canary_has_a_name_where_its_address_is_passed() {
+fn a_canary_whose_address_is_passed_keeps_its_check_and_one_that_ends_a_loop_its_name() {
     let c = decompiled("passes_canary");
-    assert_eq!(c[2..4], ["undefined8 uStack_18;", "fill(&uStack_18);"], "{c:#?}");
+    assert!(says(&c, "fill(&iStack_18);") && says(&c, "iStack_18 = *") && says(&c, "__stack_chk_fail();"), "{c:#?}");
+    let c = decompiled("ends_at_canary");
+    assert!(says(&c, "&uStack_18") && says(&c, "undefined8 uStack_18;") && !says(&c, "__stack_chk_fail"), "{c:#?}");
 }

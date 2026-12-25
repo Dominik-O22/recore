@@ -45,8 +45,8 @@ const ISB: u32 = 0xD503_3FDF;
 const MOVE_ZERO: u32 = 0x5280_0000;
 /// `mov x0, #0`.
 const CLEAR: u32 = 0xD280_0000;
-/// `msr DAIFSet, #3` and `#0xf`.
-const MASK_INTERRUPTS: [u32; 2] = [0xD503_43DF, 0xD503_4FDF];
+/// `mov xd, xm`, with both registers left 0.
+const MOVE: u32 = 0xAA00_03E0;
 /// The system registers of `mrs` and `msr`, with the register moved in bits 0 to 4 left 0.
 const READ_DAIF: u32 = 0xD53B_4220;
 const WRITE_DAIF: u32 = 0xD51B_4220;
@@ -69,8 +69,20 @@ const LONGEST_LOOK: usize = 400;
 const LONGEST_CHECK: usize = 64;
 /// How many steps lead back to where a value comes from.
 const LONGEST_TRAIL: usize = 8;
-/// `ARM64_HAS_PAN` in the `cpu_hwcaps` of a 5.15 kernel. Later ones patch the code instead.
-const HAS_PAN: u32 = 24;
+
+/// How a kernel switches the page tables.
+struct Layout {
+    /// `msr DAIFSet` of the interrupts it masks.
+    mask: u32,
+    /// Where a task has its table: `ttbr0` in `thread_info`.
+    table: u64,
+    /// `ARM64_HAS_PAN`, the bit of `cpu_hwcaps` that says the processor needs no switch.
+    has_pan: u32,
+}
+
+/// Those of Android's kernels from 5.15 on, and of 4.19 to 5.10. The bit is 5.15's and 5.10's:
+/// later ones patch the code instead.
+const LAYOUTS: [Layout; 2] = [Layout { mask: 0xD503_43DF, table: 8, has_pan: 24 }, Layout { mask: 0xD503_42DF, table: 16, has_pan: 4 }];
 
 /// The instructions of the function at `entry` whose code `body` gives that read as others, by
 /// address. A call at an address `fails` accepts is one to `__stack_chk_fail`, and one at an
@@ -89,7 +101,8 @@ pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, 
         .collect();
     let flow = &Flow { code: &code, jumps: OnceCell::new(), entry, fails, ends };
     let mut found = Vec::new();
-    // The first instruction of each switch of the page tables by the address after its last.
+    // The first instruction of each switch of the page tables, and the bit that says there is no
+    // need for it, by the address after its last.
     let mut switches = FxHashMap::default();
     for insns in &code {
         for (at, insn) in insns.iter().enumerate() {
@@ -97,8 +110,8 @@ pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, 
                 found.push((insn.addr, Fold::Reads(NOP)));
             }
             found.extend(atomic(insns, at).into_iter().flatten());
-            if let Some(folds) = user_access(flow, insns, at) {
-                switches.extend(folds.last().map(|&(end, _)| (end + 4, insn.addr)));
+            if let Some((folds, has_pan)) = user_access(flow, insns, at) {
+                switches.extend(folds.last().map(|&(end, _)| (end + 4, (insn.addr, has_pan))));
                 found.extend(folds);
             }
         }
@@ -348,7 +361,7 @@ fn value(flow: &Flow, insns: &[Insn], at: usize, register: u32, trail: usize) ->
         match insn.word {
             word if matches!(word & !31, READ_SP_EL0 | READ_TPIDR_EL0) => Some(Value { root: Root::System(word & !31), offset: 0 }),
             // `mov xd, xm`.
-            word if word & 0xFFE0_FFE0 == 0xAA00_03E0 => of(word >> 16 & 31),
+            word if word & 0xFFE0_FFE0 == MOVE => of(word >> 16 & 31),
             // `add xd, xn, #imm`.
             word if word & 0xFF80_0000 == 0x9100_0000 => of(base(*insn)).map(|value| Value { offset: value.offset + (u64::from(word >> 10 & 0xFFF) << (12 * (word >> 22 & 1))), ..value }),
             // `ldr` from a literal.
@@ -375,71 +388,102 @@ fn is_step(insns: &[Insn], at: usize, register: u32) -> bool {
     insns[at + 1..].iter().find(touches).is_some_and(|insn| insn.registers().written >> register & 1 == 1)
 }
 
+/// What a register holds within a switch of the page tables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Other,
+    /// The interrupt mask.
+    Mask,
+    /// `ttbr1_el1`, and the kernel's table in it without the number of the task's address space.
+    Kernel,
+    KernelTable,
+    /// The empty table, which lies a page before the kernel's.
+    Empty,
+    /// The running task's table, and the kernel's with the number of the task's address space.
+    Task,
+    KernelForTask,
+}
+
 /// The switch of the page tables that starts at `at` by saving the interrupt mask: the kernel's
 /// `__uaccess_ttbr0_enable`, or its `__uaccess_ttbr0_disable`. The last fold is of its last
-/// instruction.
-fn user_access(flow: &Flow, insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
+/// instruction, and with the folds comes the bit of `cpu_hwcaps` that says there is no need for it.
+fn user_access(flow: &Flow, insns: &[Insn], at: usize) -> Option<(Vec<(u64, Fold)>, u32)> {
     let saved = low(insns[at]);
     if insns[at].word & !31 != READ_DAIF {
         return None;
     }
     let end = at + insns[at..].iter().take(LONGEST_SWITCH).position(|insn| insn.word == WRITE_DAIF | saved)?;
     let restore = insns[end];
+    let masked = at + insns[at..end].iter().position(|insn| LAYOUTS.iter().any(|layout| layout.mask == insn.word))?;
+    let layout = LAYOUTS.iter().find(|layout| layout.mask == insns[masked].word)?;
+    let mut held = [Held::Other; 32];
+    held[saved as usize] = Held::Mask;
     let mut tables = [None; 2];
     // Where the setting of the mask is skipped, which is where it is set already.
     let mut skipped = 0..0;
-    let mut masked = false;
     let mut written = 1 << saved;
+    // The instructions that are part of the switch: what they compute can be left out.
+    let mut parts = vec![at, masked];
     for (index, &insn) in insns.iter().enumerate().take(end).skip(at + 1) {
-        match insn.word & !31 {
-            WRITE_TTBR0 | WRITE_TTBR1 => {
-                if !masked || tables[usize::from(insn.word & !31 == WRITE_TTBR1)].replace(index).is_some() {
+        if [NOP, ISB, layout.mask].contains(&insn.word) {
+            parts.push(index);
+            continue;
+        }
+        let from = held[base(insn) as usize];
+        let value = match insn.word {
+            word if matches!(word & !31, WRITE_TTBR0 | WRITE_TTBR1) => {
+                if index < masked || !skipped.is_empty() && skipped.contains(&index) || tables[usize::from(word & !31 == WRITE_TTBR1)].replace(held[low(insn) as usize]).is_some() {
                     return None;
                 }
+                parts.push(index);
                 continue;
             }
-            READ_TTBR1 => {}
-            _ if MASK_INTERRUPTS.contains(&insn.word) => {
-                masked = true;
-                continue;
-            }
-            _ if [NOP, ISB].contains(&insn.word) => continue,
-            _ if computes(insn) => {}
-            // `ldr` and `ldar`.
-            _ if insn.word & 0xFFC0_0000 == 0xF940_0000 || insn.word & 0xFFFF_FC00 == 0xC8DF_FC00 => {}
-            _ => {
+            // `cbnz` past the mask.
+            word if word & 0x7F00_0000 == 0x3500_0000 => {
                 let past = insn.conditional().filter(|&target| target > insn.addr && target <= restore.addr)?;
-                if !skipped.is_empty() {
+                if held[low(insn) as usize] != Held::Mask || !skipped.is_empty() {
                     return None;
                 }
                 skipped = index..insns.partition_point(|insn| insn.addr < past);
+                parts.push(index);
                 continue;
             }
-        }
+            word if word & !31 == READ_TTBR1 => Held::Kernel,
+            // `and wd, wn, #0x80`, the bit of interrupts in the mask.
+            word if word & !0x3FF == 0x1219_0000 && from == Held::Mask => Held::Mask,
+            // `and xd, xn, #0xffffffffffff`, `sub xd, xn, #1, lsl #12` and `mov`.
+            word if word & !0x3FF == 0x9240_BC00 && from == Held::Kernel => Held::KernelTable,
+            word if word & !0x3FF == 0xD140_0400 && from == Held::KernelTable => Held::Empty,
+            word if word & 0xFFE0_FFE0 == MOVE => held[(word >> 16 & 31) as usize],
+            // `bfxil xd, xn, #0, #48`.
+            word if word & !0x3FF == 0xB340_BC00 && from == Held::Kernel && held[low(insn) as usize] == Held::Task => Held::KernelForTask,
+            // `ldr` and `ldar`.
+            word if canary_offset(insn).is_some() || word & 0xFFFF_FC00 == 0xC8DF_FC00 => {
+                let offset = canary_offset(insn).unwrap_or(0) * 8;
+                if value(flow, insns, index, base(insn), 0).is_some_and(|task| task.root == Root::System(READ_SP_EL0) && task.offset + u64::from(offset) == layout.table) {
+                    // The `add` that works out the address.
+                    parts.extend(setter(flow, insns, index, base(insn)).filter(|&step| step > at));
+                    Held::Task
+                } else {
+                    Held::Other
+                }
+            }
+            word if computes(insn) || is_load(insn) && word & 0x3B00_0000 == 0x3900_0000 || word & !31 == READ_SP_EL0 => Held::Other,
+            _ => return None,
+        };
         if insn.registers().written >> saved & 1 == 1 {
             return None;
         }
         written |= insn.registers().written;
-    }
-    // The running task's own table is loaded. The empty one lies next to the kernel's, which `ttbr1_el1` holds.
-    let [Some(user), Some(kernel)] = tables else { return None };
-    if skipped.contains(&user) || skipped.contains(&kernel) {
-        return None;
-    }
-    let mut register = low(insns[user]);
-    let source = at + insns[at..user].iter().rposition(|insn| {
-        let registers = insn.registers();
-        let sets = registers.written >> register & 1 == 1;
-        let follows = sets && computes(*insn) && registers.read.count_ones() == 1;
-        if follows {
-            register = registers.read.trailing_zeros();
+        held[low(insn) as usize] = value;
+        if value != Held::Other || insn.registers().read == 0 {
+            parts.push(index);
         }
-        sets && !follows
-    })?;
-    let last = match insns[source].word & !31 {
-        READ_TTBR1 => Fold::ClosesUserAccess,
-        _ if computes(insns[source]) || value(flow, insns, source, base(insns[source]), 0)?.root != Root::System(READ_SP_EL0) => return None,
-        _ => Fold::OpensUserAccess,
+    }
+    let last = match tables {
+        [Some(Held::Task), Some(Held::KernelForTask)] => Fold::OpensUserAccess,
+        [Some(Held::Empty), Some(Held::KernelTable)] => Fold::ClosesUserAccess,
+        _ => return None,
     };
     // What it computes is left out too, but for a value that is read later: a register that is
     // set and never read would pass for an argument of the next call.
@@ -448,16 +492,16 @@ fn user_access(flow: &Flow, insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)
     for (index, insn) in insns.iter().enumerate().take(end).skip(at).rev() {
         let (read, written) = uses(*insn);
         // Flags may be read past the end, where nothing looked for that.
-        if written & (live | FLAGS) == 0 {
+        if written & (live | FLAGS) == 0 && parts.contains(&index) {
             found.push((insn.addr, Fold::Reads(NOP)));
-        } else if skipped.contains(&index) {
+        } else if skipped.contains(&index) || written == 0 {
             return None;
         } else {
             live = live & !written | read;
         }
     }
     found.push((restore.addr, last));
-    Some(found)
+    Some((found, layout.has_pan))
 }
 
 /// Whether nothing reads `register` from the instruction at `at` on, wherever the function goes,
@@ -502,13 +546,16 @@ fn is_unread(insns: &[Insn], at: usize, register: u32, ends: &dyn Fn(Insn) -> bo
 /// The branch at `at` past a switch of the page tables where the processor needs none, which
 /// `cpu_hwcaps` says: both of the kernel's functions start by asking that. `switches` has the start
 /// of each switch by the address after it.
-fn guard(image: &Image, flow: &Flow, insns: &[Insn], at: usize, switches: &FxHashMap<u64, u64>) -> Option<(u64, Fold)> {
+fn guard(image: &Image, flow: &Flow, insns: &[Insn], at: usize, switches: &FxHashMap<u64, (u64, u32)>) -> Option<(u64, Fold)> {
     let branch = insns[at];
-    // `tbnz` of that bit.
-    if branch.word & 0xFFF8_0000 != 0x3700_0000 | HAS_PAN << 19 {
+    // `tbnz`.
+    if branch.word & 0xFF00_0000 != 0x3700_0000 {
         return None;
     }
-    let start = *switches.get(&branch.conditional()?)?;
+    let (start, has_pan) = *switches.get(&branch.conditional()?)?;
+    if branch.word >> 19 & 31 != has_pan {
+        return None;
+    }
     let leads = |insn: &Insn| insn.word == NOP || insn.addr == start;
     let next = *insns.get(at + 1)?;
     let onward = if let Some((false, target)) = next.direct() { insns.partition_point(|insn| insn.addr < target) } else { at + 1 };
@@ -629,7 +676,7 @@ fn canary_load(flow: &Flow, insns: &[Insn], load: usize, reader: usize, ends: &d
             // `adrp`, and `ldr` from a literal.
             _ if insn.pc_relative().is_some_and(|(is_page, _)| is_page) || insn.word & 0xFF00_0000 == 0x5800_0000 => None,
             // `mov xd, xm`.
-            _ if insn.word & 0xFFE0_FFE0 == 0xAA00_03E0 => Some((insn.word >> 16 & 31, index)),
+            _ if insn.word & 0xFFE0_FFE0 == MOVE => Some((insn.word >> 16 & 31, index)),
             // `ldr` from the global offset table.
             _ if canary_offset(insn).is_some() => Some((base(insn), index)),
             _ => break,
@@ -668,6 +715,10 @@ fn canary(flow: &Flow) -> Option<Vec<(u64, Fold)>> {
             };
             // `cmp xn, xm` or `subs`.
             let compare = (at.saturating_sub(4)..at).rev().find(|&index| uses(insns[index]).1 & FLAGS != 0).filter(|&index| insns[index].word & 0xFFE0_FC00 == 0xEB00_0000)?;
+            // Another comparison may lead to the branch.
+            if insns[compare + 1..=at].iter().any(|insn| flow.jumps_to(insn.addr).next().is_some()) || insns[compare + 1..at].iter().any(|&insn| jump(insn).is_some() || insn.direct().is_some() || branches_through_register(insn)) {
+                return None;
+            }
             let difference = low(insns[compare]);
             by_gcc = difference != 31;
             if by_gcc && !is_unread(insns, compare + 1, difference, &ends) {
