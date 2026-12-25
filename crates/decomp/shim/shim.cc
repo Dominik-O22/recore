@@ -2336,15 +2336,19 @@ static void dump_members(const RdSession *session, const Funcdata *fd, ostream &
   sort(ops.begin(), ops.end(), [](const PcodeOp *a, const PcodeOp *b) { return a->getTime() < b->getTime(); });
   CollectPcode lifted;
   for (const PcodeOp *op : ops) {
-    // A load keeps the place its instruction leaves the value in.
+    // A load keeps the place its instruction leaves the value in, or hands it to the cast of what
+    // it loads.
     int4 part = -1;
     if (op->code() == CPUI_LOAD) {
+      const Varnode *loaded = op->getOut();
+      const PcodeOp *use = loaded->loneDescend();
+      if (use != nullptr && use->code() == CPUI_CAST) loaded = use->getOut();
       lifted.clear();
       session->arch->translate->oneInstruction(lifted, op->getAddr());
       int4 loads = 0;
       for (const CollectPcode::Op &raw : lifted.ops) {
         if (raw.code != CPUI_LOAD) continue;
-        if (raw.output.getAddr() == op->getOut()->getAddr()) part = loads;
+        if (raw.output.getAddr() == op->getOut()->getAddr() || raw.output.getAddr() == loaded->getAddr()) part = loads;
         loads += 1;
       }
     }
