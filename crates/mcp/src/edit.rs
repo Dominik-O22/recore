@@ -10,12 +10,13 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::binary::{Binary, QUICK};
-use crate::tools::{DEFAULT_LIMIT, addr_arg, describe, options, resolve_function, schema, shown};
+use crate::tools::{self, ANSWER, DEFAULT_LIMIT, Page, addr_arg, cut, describe, options, resolve_function, schema};
 
 #[derive(Deserialize)]
 struct Naming {
-    addr: String,
-    /// The variable of the function at `addr` to name, by its present name.
+    addr: Option<String>,
+    function: Option<String>,
+    /// The variable of the function to name, by its present name.
     var: Option<String>,
     name: String,
 }
@@ -23,10 +24,11 @@ struct Naming {
 options! {
     pub struct Rename {
         addr: Option<String> = schema::addr("A function entry or a data address; with `var`, the function, by address or name. Or a struct, `Struct.field` for one of its fields"),
+        function: Option<String> = json!({ "type": "string", "description": "Instead of `addr`, for a function or with `var` a variable of it: its name, or a hex address anywhere inside it." }),
         var: Option<String> = json!({ "type": "string", "description": "A parameter or local variable of the function, as `decompile` spells it now: `param_1`, `local_18`, `uVar3`." }),
         name: Option<String> = json!({ "type": "string", "description": "The new name; empty to remove." }),
         #[serde(default)]
-        names: Vec<Naming> = json!({ "type": "array", "items": { "type": "object", "properties": { "addr": { "type": "string" }, "var": { "type": "string" }, "name": { "type": "string" } }, "required": ["addr", "name"] }, "description": "Several renames at once. From a shell, an address and a name, again and again." }),
+        names: Vec<Naming> = json!({ "type": "array", "items": { "type": "object", "properties": { "addr": { "type": "string" }, "function": { "type": "string" }, "var": { "type": "string" }, "name": { "type": "string" } }, "required": ["name"] }, "description": "Several renames at once, each with `addr` or `function`. From a shell, an address and a name, again and again." }),
     }
 }
 
@@ -66,8 +68,8 @@ fn local(binary: &mut Binary, function: &str, var: &str, name: &str) -> Result<N
     ensure!(name.is_empty() || name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit()), "`{name}` is not a C identifier");
     ensure!(name == var || locals.iter().all(|local| local.name != name), "{label} already has a variable `{name}`");
     let Some(found) = locals.iter().find(|local| local.name == var) else {
-        let names: Vec<&str> = locals.iter().map(|local| local.name.as_str()).collect();
-        bail!("{label} has no variable `{var}`; it has {}", names.join(", "));
+        let names: Vec<&str> = locals.iter().take(DEFAULT_LIMIT).map(|local| local.name.as_str()).collect();
+        bail!("{label} has no variable `{var}`; it has {}{}", names.join(", "), cut(DEFAULT_LIMIT, locals.len(), "", "`decompile` shows all"));
     };
     Ok(Named::Local { function, place: found.place.clone(), was: var.to_string() })
 }
@@ -169,22 +171,26 @@ fn change(edits: &mut Edits, named: &Named, name: &str, typed: bool) -> Result<O
 
 pub fn rename(binary: &mut Binary, args: Rename) -> Result<String> {
     let mut namings = args.names;
-    match (args.addr, args.name) {
-        (Some(addr), Some(name)) => namings.push(Naming { addr, var: args.var, name }),
-        (None, None) => {}
-        _ => bail!("`rename` needs `addr` and `name` together"),
+    match args.name {
+        Some(name) => namings.push(Naming { addr: args.addr, function: args.function, var: args.var, name }),
+        None => ensure!(args.addr.is_none() && args.function.is_none(), "`rename` needs `name` with `addr` or `function`"),
     }
     ensure!(!namings.is_empty(), "`rename` needs `addr` and `name`, or `names`");
     let mut changes = Vec::new();
     for naming in &namings {
         let name = naming.name.trim();
         ensure!(!name.chars().any(char::is_control), "a name cannot contain control characters");
+        let target = match (&naming.addr, &naming.function) {
+            (Some(addr), None) => addr.trim().to_string(),
+            (None, Some(function)) => format!("{:#x}", resolve_function(binary, function)?),
+            _ => bail!("`rename` needs either `addr` or `function` with `name`"),
+        };
         let named = match &naming.var {
-            Some(var) => local(binary, &naming.addr, var.trim(), name)?,
-            None => match struct_target(binary, naming.addr.trim())? {
+            Some(var) => local(binary, &target, var.trim(), name)?,
+            None => match struct_target(binary, &target)? {
                 Some(named) => named,
                 None => {
-                    let addr = addr_arg(&naming.addr)?;
+                    let addr = addr_arg(&target)?;
                     nameable(binary, addr)?;
                     // Two functions under one name could not be told apart where a name is asked for.
                     if let Some(other) = binary.program.functions().find(|function| function.addr != addr && function.name.as_deref() == Some(name)) {
@@ -335,6 +341,7 @@ fn holders<'a>(edits: &'a Edits, name: &'a str) -> impl Iterator<Item = (u64, &'
 options! {
     pub struct Symbols {
         pattern: Option<String> = schema::pattern("name"),
+        from: Option<usize> = schema::from(),
         limit: Option<usize> = schema::limit(),
     }
 }
@@ -363,11 +370,6 @@ pub fn symbols(binary: &mut Binary, args: Symbols) -> Result<String> {
     rows.extend(program.image.symbol_names.iter().filter(|(addr, _)| program.function(**addr).is_none() && !binary.edits.names.contains_key(addr)).map(|(&addr, name)| (addr, kind(addr), name.clone())));
     rows.retain(|(_, _, name)| matches(name, pattern.as_ref()));
     rows.sort();
-    let limit = args.limit.unwrap_or(DEFAULT_LIMIT);
-    let mut out = String::new();
-    writeln!(out, "{} names{}", rows.len(), shown(rows.len(), limit))?;
-    for (addr, kind, name) in rows.iter().take(limit) {
-        writeln!(out, "{addr:#x} {kind}: {name}")?;
-    }
-    Ok(out)
+    let (listed, cut) = tools::rows(&rows, Page::new(args.from, args.limit)?, ANSWER, |out, (addr, kind, name)| Ok(writeln!(out, "{addr:#x} {kind}: {name}")?))?;
+    Ok(format!("{} names{cut}\n{listed}", rows.len()))
 }

@@ -664,10 +664,14 @@ impl Arch for Arm64 {
     }
 
     fn memory_reference(insn: &Insn, state: &State) -> Option<u64> {
-        match (insn.access_offset(), state.registers[insn.rn()]) {
-            (Some(offset), Value::Page(base) | Value::Addr(base)) if insn.rn() != 31 => Some(base.wrapping_add(offset)),
-            _ => insn.load_literal(),
+        // The register first: few hold an address, and the form takes longer to tell.
+        if let Value::Page(base) | Value::Addr(base) = state.registers[insn.rn()]
+            && insn.rn() != 31
+            && let Some(offset) = insn.access_offset()
+        {
+            return Some(base.wrapping_add(offset));
         }
+        insn.load_literal()
     }
 
     fn offset_address(insn: &Insn, state: &State) -> Option<u64> {

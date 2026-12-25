@@ -31,10 +31,16 @@ pub fn usage() -> String {
 fn arguments(tool: &str, properties: &Map<String, Value>, binary: &str, rest: &[String]) -> Result<Value> {
     let mut named = Map::from_iter([("path".to_string(), json!(binary))]);
     let mut plain = Vec::new();
+    // `run` with its function named takes plain arguments as the function's, after `--args` or not.
+    let of_function = tool == "run" && rest.iter().any(|argument| argument == "--function" || argument == "--addr");
     let mut rest = rest.iter();
     while let Some(argument) = rest.next() {
         let Some(key) = argument.strip_prefix("--") else {
-            plain.push(argument.as_str());
+            if of_function {
+                named.entry("args").or_insert_with(|| json!([])).as_array_mut().expect("a list").push(json!(argument));
+            } else {
+                plain.push(argument.as_str());
+            }
             continue;
         };
         // `path` is the binary, which comes first and plain.
@@ -53,7 +59,10 @@ fn arguments(tool: &str, properties: &Map<String, Value>, binary: &str, rest: &[
         let Some(value) = rest.next() else { bail!("--{key} needs a value") };
         // A count in decimal or in hex with `0x`, or seconds with a fraction.
         let hex = || value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")).and_then(|digits| u64::from_str_radix(digits, 16).ok()).map(Value::from);
-        let number = || hex().map(Ok).unwrap_or_else(|| value.parse::<u64>().map(Value::from).or_else(|_| value.parse::<f64>().map(Value::from)));
+        let whole = || value.parse::<u64>().ok().map(Value::from);
+        // JSON has no `inf` or `nan`, and would pass on that nothing was given.
+        let fraction = || value.parse::<f64>().ok().filter(|number| number.is_finite()).map(Value::from);
+        let number = || hex().or_else(whole).or_else(fraction);
         let value = if kind == "integer" || kind == "number" { number().with_context(|| format!("--{key} takes a number, in decimal or with 0x in hex, not `{value}`"))? } else { json!(value) };
         if kind == "array" {
             named.entry(key).or_insert_with(|| json!([])).as_array_mut().expect("a list").push(value);
@@ -66,9 +75,9 @@ fn arguments(tool: &str, properties: &Map<String, Value>, binary: &str, rest: &[
         // Separated by spaces or by commas.
         ("decompile", functions) => drop(named.insert("functions".into(), json!(functions.iter().flat_map(|listed| listed.split(',')).filter(|function| !function.is_empty()).collect::<Vec<_>>()))),
         ("strings" | "imports" | "functions" | "classes" | "symbols", [pattern]) => drop(named.insert("pattern".into(), json!(pattern))),
-        ("disassemble" | "pcode" | "trace" | "structs", [function]) => drop(named.insert("function".into(), json!(function))),
+        ("function" | "disassemble" | "pcode" | "trace" | "structs", [function]) => drop(named.insert("function".into(), json!(function))),
         // The function, then its arguments: numbers, or `hex:`, `str:` and `buf:` for memory.
-        ("run", [function, args @ ..]) if !named.contains_key("function") => {
+        ("run", [function, args @ ..]) => {
             named.insert("function".into(), json!(function));
             named.entry("args").or_insert_with(|| json!([])).as_array_mut().expect("a list").extend(args.iter().map(|arg| json!(arg)));
         }
@@ -97,8 +106,8 @@ fn arguments(tool: &str, properties: &Map<String, Value>, binary: &str, rest: &[
             named.insert("type".into(), json!(kind));
         }
         ("type", [name]) => drop(named.insert("name".into(), json!(name))),
-        // `add` is a name and a hex number; a function called that needs `--name add`.
-        ("function", [which]) => drop(named.insert(if parse_addr(which).is_some() { "addr" } else { "name" }.into(), json!(which))),
+        // `add` is a name and a hex number; for a function called that, `--function add`.
+        ("xrefs", [function]) if parse_addr(function).is_none() => drop(named.insert("function".into(), json!(function))),
         ("xrefs" | "addr", [addr]) => drop(named.insert("addr".into(), json!(addr))),
         ("bytes", [addr, len @ ..]) if len.len() <= 1 => {
             named.insert("addr".into(), json!(addr));
@@ -150,10 +159,20 @@ mod tests {
         }
     }
 
+    /// Agents write the arguments of `run` in a row after `--args`, with the function before or after.
+    #[test]
+    fn the_arguments_of_a_run_may_follow_its_named_function() {
+        let described = tools::described("run").unwrap();
+        let properties = described["inputSchema"]["properties"].as_object().unwrap();
+        for given in [["--function", "f", "--args", "2026", "0"], ["--args", "2026", "0", "--function", "f"], ["f", "--args", "2026", "--args", "0"]] {
+            assert_eq!(arguments("run", properties, "bin", &given.map(String::from)).unwrap(), json!({ "path": "bin", "function": "f", "args": ["2026", "0"] }), "{given:?}");
+        }
+    }
+
     #[test]
     fn an_unknown_option_is_refused_from_a_shell() {
         let error = run("functions", "/nonexistent/binary", &["--limt".into(), "2".into()]).unwrap_err();
-        assert_eq!(error.to_string(), "`functions` has no option `--limt` (did you mean `--limit`?). Its options: `--limit`, `--pattern`, `--sort`.");
+        assert_eq!(error.to_string(), "`functions` has no option `--limt` (did you mean `--limit`?). Its options: `--from`, `--limit`, `--pattern`, `--sort`.");
     }
 
     #[test]
@@ -170,5 +189,9 @@ mod tests {
         let given = ["f", "1", "--steps", "0x10", "--set", "A=1", "--set", "B=2", "--coverage", "--snapshot", "12"].map(String::from);
         let read = arguments("run", run["inputSchema"]["properties"].as_object().unwrap(), "bin", &given).unwrap();
         assert_eq!(read, json!({ "path": "bin", "function": "f", "args": ["1"], "steps": 16, "set": ["A=1", "B=2"], "coverage": true, "snapshot": "12" }));
+        for given in ["inf", "nan", "1e999"] {
+            let error = arguments("run", run["inputSchema"]["properties"].as_object().unwrap(), "bin", &["f", "--timeout", given].map(String::from)).unwrap_err();
+            assert!(error.to_string().starts_with("--timeout takes a number"), "{error}");
+        }
     }
 }

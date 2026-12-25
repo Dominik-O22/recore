@@ -13,7 +13,7 @@ use recore_decomp::flow::{Kind, Op};
 use serde_json::json;
 
 use crate::binary::Binary;
-use crate::tools::{addr_arg, cut, describe, options, resolve_function, schema};
+use crate::tools::{ANSWER, Page, addr_arg, cut, describe, options, resolve_function, schema, time_limits};
 
 /// Instructions shown for a whole function unless the caller sets `count`.
 const FUNCTION_COUNT: usize = 500;
@@ -28,7 +28,7 @@ options! {
     pub struct Disassemble {
         function: Option<String> = schema::function(),
         addr: Option<String> = schema::addr("Where to start; inside a function this snaps to the instruction it is in"),
-        count: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": "Instructions to show (default 500 for a function, 32 from an address)." }),
+        count: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Instructions to show (default 500 for a function, 32 from an address, or as many as {ANSWER} characters hold).") }),
         #[serde(default)]
         pcode: bool = json!({ "type": "boolean", "description": "Also show each instruction's raw p-code: what it does to registers and memory, one operation per line." }),
     }
@@ -115,7 +115,7 @@ pub fn disassemble(binary: &mut Binary, args: Disassemble) -> Result<String> {
         instructions.extend(binary.listing(from, end.min(from + wanted * LONGEST_INSTRUCTION), args.pcode)?);
     }
     let total = graph.as_ref().map(|graph| graph.instructions.len());
-    let more = instructions.get(count).map(|next| next.addr);
+    let mut more = instructions.get(count).map(|next| next.addr);
     instructions.truncate(count);
 
     if let (Some(entry), Some(graph)) = (entry, &graph) {
@@ -125,7 +125,9 @@ pub fn disassemble(binary: &mut Binary, args: Disassemble) -> Result<String> {
     }
     let runs_on = entry.and_then(|entry| binary.program.function(entry)).and_then(|function| function.runs_on);
     let blocks: BTreeMap<u64, &recore::cfg::Block> = graph.iter().flat_map(|graph| &graph.blocks).map(|block| (block.start, block)).collect();
+    let mut listed = 0;
     for instruction in &instructions {
+        let shown = out.len();
         if let Some(block) = blocks.get(&instruction.addr) {
             let mut leaves: Vec<String> = block.successors.iter().map(|successor| format!("{successor:#x}")).collect();
             leaves.extend(block.exit.map(|exit| {
@@ -150,10 +152,17 @@ pub fn disassemble(binary: &mut Binary, args: Disassemble) -> Result<String> {
         for operation in &instruction.pcode {
             writeln!(out, "      {operation}")?;
         }
+        // The p-code of one instruction can take thousands of characters.
+        if args.count.is_none() && listed > 0 && out.len() > ANSWER {
+            out.truncate(shown);
+            more = Some(instruction.addr);
+            break;
+        }
+        listed += 1;
     }
     if let Some(next) = more {
         let of = total.map_or_else(String::new, |total| format!(" of {total}"));
-        writeln!(out, "{} instructions{of} shown; continue with addr {next:#x}", instructions.len())?;
+        writeln!(out, "{listed} instructions{of} shown; continue with addr {next:#x}")?;
     }
     Ok(out)
 }
@@ -172,19 +181,17 @@ fn operation(binary: &Binary, flow: &Flow, op: &Op) -> String {
 options! {
     pub struct Pcode {
         function: String = schema::function(),
-        limit: Option<usize> = schema::limit(),
+        from: Option<usize> = schema::from(),
+        limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most operations to return (default {OPERATIONS}).") }),
         timeout: Option<f64> = schema::timeout(),
     }
 }
 
-fn timeout_arg(seconds: Option<f64>) -> Result<Duration> {
-    Duration::try_from_secs_f64(seconds.unwrap_or(30.0)).map_err(|_| anyhow::anyhow!("`timeout` must be a positive number of seconds"))
-}
-
 pub fn pcode(binary: &mut Binary, args: Pcode) -> Result<String> {
     let entry = resolve_function(binary, &args.function)?;
-    let flow = binary.flow(entry, timeout_arg(args.timeout)?)?;
-    let limit = args.limit.unwrap_or(OPERATIONS);
+    let timeout = time_limits(binary, args.timeout, None)?;
+    let page = Page::new(args.from, args.limit)?.usual(OPERATIONS);
+    let flow = binary.flow_part(entry, timeout, page.from > 1)?;
     let mut parameters: Vec<(usize, &str, u32)> = flow.values.values().filter_map(|value| match &value.kind {
         Kind::Param { index, name } => Some((*index, name.as_str(), value.size)),
         _ => None,
@@ -192,6 +199,9 @@ pub fn pcode(binary: &mut Binary, args: Pcode) -> Result<String> {
     parameters.sort_unstable();
     parameters.dedup();
     let mut out = String::new();
+    if let Some(note) = binary.callees_left() {
+        writeln!(out, "{note}")?;
+    }
     writeln!(out, "function {}: {} blocks, {} operations", binary.program.label(entry), flow.blocks.len(), flow.ops.len())?;
     writeln!(out, "parameters: {}", if parameters.is_empty() { "none".into() } else { parameters.iter().map(|(_, name, size)| format!("{name} ({size} bytes)")).collect::<Vec<_>>().join(", ") })?;
     // An INDIRECT says that a call may have changed a global, and a global copied to itself
@@ -205,13 +215,20 @@ pub fn pcode(binary: &mut Binary, args: Pcode) -> Result<String> {
     let kept = |op: &Op| matches!(op.code.as_str(), "COPY" | "MULTIEQUAL") && op.output.and_then(global).is_some_and(|to| op.inputs.iter().all(|&input| global(input) == Some(to)));
     let visible = |op: &&Op| op.code != "INDIRECT" && !kept(op);
     let total = flow.ops.iter().filter(visible).count();
-    let mut shown = 0;
+    ensure!(page.from <= total.max(1), "it has {total} operations, so none at `from` {}", page.from);
+    let (mut before, mut shown) = (0, 0);
     for (index, block) in flow.blocks.iter().enumerate() {
+        let ops: Vec<&Op> = flow.ops.iter().filter(|op| op.block == index).filter(visible).collect();
+        let skipped = ops.len().min(page.from - 1 - before);
+        before += skipped;
+        if skipped > 0 && skipped == ops.len() {
+            continue;
+        }
         let successors: Vec<String> = block.successors.iter().map(|successor| successor.to_string()).collect();
         writeln!(out, "block {index} {:#x}-{:#x} -> {}", block.start, block.stop, if successors.is_empty() { "exit".into() } else { successors.join(" ") })?;
-        for op in flow.ops.iter().filter(|op| op.block == index).filter(visible) {
-            if shown == limit {
-                writeln!(out, "...{}", cut(limit, total, "operations ", &format!("`limit` {total} shows all")))?;
+        for op in &ops[skipped..] {
+            if shown == page.most() || page.limit.is_none() && out.len() > ANSWER {
+                writeln!(out, "...{}", page.cut(shown, total))?;
                 return Ok(out);
             }
             shown += 1;
@@ -249,6 +266,8 @@ struct Tracer<'a> {
     lines: usize,
     /// `(function, value)` pairs already followed, so that recursion and loops end.
     seen: BTreeSet<(u64, u32)>,
+    /// Whether the request had no time for a function the trace reached.
+    late: bool,
 }
 
 impl Tracer<'_> {
@@ -266,7 +285,12 @@ impl Tracer<'_> {
             if self.flows.len() == TRACE_FUNCTIONS {
                 return None;
             }
+            if self.binary.out_of_time() {
+                self.late = true;
+                return None;
+            }
             let flow = self.binary.flow(entry, self.timeout).ok()?;
+            self.late |= self.binary.callees_left().is_some();
             self.flows.insert(entry, flow);
         }
         self.flows.get(&entry).cloned()
@@ -383,11 +407,12 @@ fn returned(flow: &Flow) -> Vec<u32> {
 
 pub fn trace(binary: &mut Binary, args: Trace) -> Result<String> {
     let entry = resolve_function(binary, &args.function)?;
-    let timeout = timeout_arg(args.timeout)?;
+    let timeout = time_limits(binary, args.timeout, None)?;
     let depth = args.depth.unwrap_or(2);
     let label = binary.program.label(entry);
-    let mut tracer = Tracer { binary, timeout, flows: HashMap::new(), out: String::new(), lines: 0, seen: BTreeSet::new() };
+    let mut tracer = Tracer { binary, timeout, flows: HashMap::new(), out: String::new(), lines: 0, seen: BTreeSet::new(), late: false };
     let flow = tracer.binary.flow(entry, timeout)?;
+    tracer.late = tracer.binary.callees_left().is_some();
     tracer.flows.insert(entry, flow.clone());
     match (args.param, args.returns, &args.call) {
         (Some(number), false, None) => {
@@ -414,10 +439,13 @@ pub fn trace(binary: &mut Binary, args: Trace) -> Result<String> {
         }
         _ => bail!("`trace` needs exactly one of `param`, `returns` and `call` with `arg`"),
     }
-    let (lines, decompiled) = (tracer.lines, tracer.flows.len());
+    let (lines, decompiled, late) = (tracer.lines, tracer.flows.len(), tracer.late);
     let mut out = tracer.out;
     if lines > TRACE_LINES {
         writeln!(out, "...{}", cut(TRACE_LINES, lines, "lines ", "a smaller `depth` narrows the trace to fit"))?;
+    }
+    if late {
+        writeln!(out, "the request ran out of time, so the trace may stop short: a smaller `depth` asks for less")?;
     }
     writeln!(out, "{decompiled} functions decompiled, {TRACE_FUNCTIONS} at most. Values that pass through memory are not followed.")?;
     Ok(out)
