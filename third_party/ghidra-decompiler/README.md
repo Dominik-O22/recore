@@ -47,6 +47,25 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   print each line of C with the address of the instruction it came from. Marked with a
   `recore:` comment.
 
+- `cpp/type.hh`, `Datatype::printNameBase`: a variable without a name is called by the first letter
+  of its type's name, where upstream takes the first character. Types of Go are called `[]string`
+  and `(int, error)`. Marked with a `recore:` comment.
+
+- `cpp/architecture.hh`, `counts_strings` and `countedString`: strings that are a pointer and a length
+  with no zero at their end, as Go's are. Where a program has them, the session says which bytes a
+  value is a string of, and `cpp/printlanguage.cc`, `cpp/printlanguage.hh`, `cpp/printc.cc` and
+  `cpp/printc.hh` print those bytes and no more. `RulePieceStructure` in `cpp/ruleaction.cc` leaves
+  a struct that is a constant string in one piece, and `ActionSetCasts` in `cpp/coreaction.cc` casts
+  none. Marked with `recore:` comments.
+
+- `cpp/heritage.cc`, `Heritage::splitJoinWrite`: a struct passed in several registers that ends in
+  padding is taken apart at the start of its block. Upstream reads the address of an operation that
+  it has not made yet, and crashes. Marked with a `recore:` comment.
+
+- `cpp/modelrules.cc`, `GotoStack::assignAddress`: fails where the stack has no room left. Upstream
+  gives the value no address and says it has one, and crashes where it is part of a struct. Marked with a
+  `recore:` comment.
+
 - `cpp/funcdata.hh`, `Funcdata::setName`: renames a function after it was made. Upstream sets
   the name only on construction. `crates/decomp` renames the function's symbol and the function
   together, so a rename keeps the prototype the session found for it. Marked with a `recore:`
@@ -263,6 +282,11 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   upstream names them as the registers of banks 1 to 3, where most programs keep variables.
   The jump assists `byteCases` and `wordCases` say how C51 lists the cases of a `switch`;
   the engine reads a jump assist from the processor spec only. Marked with `recore:` comments.
+
+- `languages/x86-64-golang.xml` and `languages/AARCH64-golang.xml`, which only a session of a Go
+  program reads: the prototype `golang`, Go's calling convention for the functions of a program whose
+  debug information says it has it, and `golang_write_barrier`, that of `runtime.gcWriteBarrier1` to
+  `8`. Upstream has Go's in compiler specs of its own, which say nothing of how a struct is passed.
 
 - `languages/keil-cx51.cspec`, each change marked with a `recore:` comment:
   - The stack is in `INTMEM`, where the language's pushes and calls keep it, with the stack

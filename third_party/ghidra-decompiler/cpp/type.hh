@@ -263,7 +263,13 @@ public:
   ///
   /// This is used for building variable names to give some indication of the variable's underlying data-type
   /// \param s is the stream write the name prefix to
-  virtual void printNameBase(ostream &s) const { if (!name.empty()) s<<name[0]; }
+  // recore: upstream takes the first character, which starts no name of a variable where a type is
+  // called `[]string`, `(int, error)` or `<A as B>::C`.
+  virtual void printNameBase(ostream &s) const {
+    for(char c : name)
+      if (c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { s << c; return; }
+    if (!name.empty()) s << name[0];
+  }
   virtual int4 compare(const Datatype &op,int4 level) const; ///< Order types for propagation
   virtual int4 compareDependency(const Datatype &op) const; ///< Compare for storage in tree structure
   virtual void encode(Encoder &encoder) const;	///< Encode the data-type to a stream

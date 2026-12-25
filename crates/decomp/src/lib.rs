@@ -171,6 +171,15 @@ impl Target {
         }
     }
 
+    /// The file of Go's calling conventions among the language files.
+    fn go_conventions(self) -> Option<&'static str> {
+        match self {
+            Target::X86_64Gcc => Some("x86-64-golang.xml"),
+            Target::Aarch64 => Some("AARCH64-golang.xml"),
+            _ => None,
+        }
+    }
+
     /// The compiler spec file among the language files.
     fn compiler_spec(self) -> &'static str {
         match self {
@@ -499,11 +508,17 @@ impl Session {
         let loaded = facts::loaded(image);
         let sections: Vec<Section> = loaded.iter().map(|l| Section { addr: l.addr, data: &l.data, readonly: l.constant, code: l.code }).collect();
         let session_target = Target::of(image);
-        let mut session = Session::new(&vendored_spec_dir()?, session_target, &sections)?;
+        let spec_dir = vendored_spec_dir()?;
+        let mut session = Session::new(&spec_dir, session_target, &sections)?;
         // Apple's arm64 convention passes variadic arguments on the stack, where the engine does
         // not look for them.
         let variadic_on_stack = image.format == Format::MachO && image.machine == Machine::Aarch64;
         unsafe { ffi::rd_variadic_on_stack(session.raw.as_ptr(), variadic_on_stack.into()) };
+        if image.is_go() {
+            let conventions = session_target.go_conventions().map(|file| CString::new(spec_dir.join(file).as_os_str().as_encoded_bytes())).transpose()?;
+            let conventions = conventions.as_ref().map_or(std::ptr::null(), |file| file.as_ptr());
+            check(|err, len| unsafe { ffi::rd_set_go(session.raw.as_ptr(), conventions, err, len) != 0 })?;
+        }
         // Go passes its first argument in `rax`, where it also returns a result.
         if image.machine == Machine::X86_64 && image.is_go() {
             unsafe { ffi::rd_returns_as_entered(session.raw.as_ptr()) };
@@ -724,9 +739,11 @@ impl Session {
         Ok(())
     }
 
-    /// Declares the strings recore found, so that references to them print as literals.
-    pub fn add_strings(&mut self, analysis: &Analysis) -> Result<()> {
-        for string in &analysis.strings {
+    /// Declares the strings recore found, so that references to them print as literals. Not those
+    /// among Go's constants, which are other strings run together, or the bytes of an address.
+    pub fn add_strings(&mut self, image: &Image, analysis: &Analysis) -> Result<()> {
+        let constants = image.go_constants();
+        for string in analysis.strings.iter().filter(|string| !constants.iter().any(|range| range.contains(&string.addr))) {
             // Named in Ghidra's style: a readable prefix of the text, then the address.
             let prefix: String = string.text.chars().take(16).map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             let chars = if string.wide { string.text.encode_utf16().count() } else { string.text.len() };

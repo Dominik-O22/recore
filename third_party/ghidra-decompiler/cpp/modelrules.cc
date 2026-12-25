@@ -783,6 +783,7 @@ uint4 GotoStack::assignAddress(Datatype *dt,const PrototypePieces &proto,int4 po
   int4 grp = stackEntry->getGroup();
   res.type = dt;
   res.addr = stackEntry->getAddrBySlot(status[grp],dt->getSize(),dt->getAlignment(),resource->getManager());
+  if (res.addr.isInvalid()) return fail;	// recore: no room is left, or a struct gets a piece without a space
   res.flags = 0;
   return success;
 }

@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use object::{Object, ObjectSection};
@@ -120,6 +121,10 @@ pub struct Types {
     pub types: Vec<Type>,
     /// At most one per address.
     pub functions: Vec<Function>,
+    /// The calling conventions of functions of which no more is known, by address.
+    pub conventions: HashMap<u64, &'static str>,
+    /// Where Go's linker put the text of its strings, and nothing else.
+    pub go_strings: Option<Range<u64>>,
     pub globals: Vec<Global>,
     /// Whether code reaches each global by its own address, as an IL2CPP build's code reaches
     /// its usage slots, so that the addresses a function's code refers to name every global it
@@ -166,7 +171,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, records: HashMap::new(), current: None, elsewhere: HashSet::new(), nameless: HashSet::new(), pointer, names, made_up: HashMap::new(), next: HashMap::new() }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), conventions: HashMap::new(), go_strings: None, globals: Vec::new(), globals_by_reference: false, functions_by_name: false, records: HashMap::new(), current: None, elsewhere: HashSet::new(), nameless: HashSet::new(), pointer, names, made_up: HashMap::new(), next: HashMap::new() }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
@@ -244,6 +249,32 @@ impl Types {
         }
     }
 
+    /// Makes the struct [`Types::named`] handed out as declared one of members of `kinds`, called
+    /// `r0`, `r1` and so on, each at the next place it is aligned at.
+    pub fn set_members(&mut self, id: TypeId, kinds: &[TypeId]) {
+        let (mut fields, mut end, mut widest) = (Vec::with_capacity(kinds.len()), 0u64, 1);
+        for (index, &kind) in kinds.iter().enumerate() {
+            let align = self.align(kind, 8);
+            widest = widest.max(align);
+            let offset = end.next_multiple_of(align);
+            fields.push(Field { name: format!("r{index}"), offset, kind, bits: None });
+            end = offset.saturating_add(self.size(kind)).min(u64::from(u32::MAX));
+        }
+        if let Type::Composite { size, fields: members, .. } = &mut self.types[id as usize] {
+            (*size, *members) = (end.next_multiple_of(widest), fields);
+        }
+    }
+
+    /// The alignment of a value of type `id`, no more than a pointer's, from its members to `depth`.
+    fn align(&self, id: TypeId, depth: u32) -> u64 {
+        let id = self.untypedef(id);
+        match self.get(id) {
+            Type::Array { element, .. } if depth > 0 => self.align(*element, depth - 1),
+            Type::Composite { fields, .. } if depth > 0 => fields.iter().map(|field| self.align(field.kind, depth - 1)).max().unwrap_or(1),
+            _ => self.size(id).clamp(1, self.pointer).next_power_of_two(),
+        }
+    }
+
     /// Fills in the values of an enum [`Types::named`] handed out.
     pub fn set_values(&mut self, id: TypeId, names: Vec<(String, i64)>) {
         if let Type::Enum { values, .. } = &mut self.types[id as usize] {
@@ -291,6 +322,16 @@ impl Types {
             }
         }
         VOID
+    }
+
+    /// What the array `id` holds, through arrays of arrays and typedefs, or what `id` stands for if
+    /// it is no array.
+    pub fn innermost(&self, id: TypeId) -> TypeId {
+        let element = |&id: &TypeId| match self.get(id) {
+            Type::Array { element, .. } => Some(self.untypedef(*element)),
+            _ => None,
+        };
+        std::iter::successors(Some(self.untypedef(id)), element).take(16).last().unwrap_or(VOID)
     }
 
     /// The size of a type in bytes; 0 for `void`, a function, and a type only declared.
@@ -486,22 +527,11 @@ fn base_name(base: Base, size: u64) -> String {
 fn elements(types: &Types) -> Vec<bool> {
     let mut in_array: Vec<bool> = types.types.iter().map(|kind| matches!(kind, Type::Composite { union: true, .. })).collect();
     let mut member = vec![false; types.types.len()];
-    // What an array holds, through arrays of arrays, or `id` itself if it is none.
-    let innermost = |id: TypeId| {
-        let id = types.untypedef(id);
-        std::iter::successors(Some(id), |&id| match types.get(id) {
-            Type::Array { element, .. } => Some(types.untypedef(*element)),
-            _ => None,
-        })
-        .take(16)
-        .last()
-        .filter(|&element| element != id)
-    };
     for kind in &types.types {
         match kind {
-            Type::Array { element, .. } => in_array[innermost(*element).unwrap_or_else(|| types.untypedef(*element)) as usize] = true,
+            Type::Array { element, .. } => in_array[types.innermost(*element) as usize] = true,
             Type::Composite { fields, .. } => {
-                for field in fields.iter().filter(|field| innermost(field.kind).is_none()) {
+                for field in fields.iter().filter(|field| !matches!(types.get(types.untypedef(field.kind)), Type::Array { .. })) {
                     member[types.untypedef(field.kind) as usize] = true;
                 }
             }
@@ -668,6 +698,11 @@ impl<'a> Writer<'a> {
             Type::Function(prototype) => {
                 if !std::mem::replace(&mut self.written[id as usize], true) {
                     self.define_prototype(prototype);
+                    // The engine finds the registers of a function type's structs as it reads the type.
+                    if prototype.convention == Some("golang") {
+                        self.complete(prototype.returns);
+                        prototype.params.iter().for_each(|param| self.complete(param.1));
+                    }
                     let name = self.function_type(prototype);
                     if !self.function_types.contains_key(&name) {
                         let _ = write!(self.out, r#"<functype name="{name}" id="{}""#, self.ident(id));
@@ -785,70 +820,96 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Writes the fields of the struct or union a value of type `id` is or is made of, and those of
+    /// its members, where they are only announced.
+    fn complete(&mut self, id: TypeId) {
+        let id = self.sized(id);
+        let types = self.types;
+        match &types.types[id as usize] {
+            Type::Array { element, .. } => self.complete(*element),
+            Type::Typedef { target, .. } => self.complete(*target),
+            Type::Composite { fields, .. } => {
+                let Some(at) = self.pending.iter().rposition(|&pending| pending == id) else { return };
+                self.pending.remove(at);
+                for field in fields {
+                    self.define(field.kind);
+                    self.complete(field.kind);
+                }
+                self.fill(id);
+            }
+            _ => {}
+        }
+    }
+
     /// Writes the fields of every struct and union announced so far, and of the ones those
     /// announce in turn.
     fn drain(&mut self) {
-        let types = self.types;
         while let Some(id) = self.pending.pop() {
-            let Type::Composite { name, union, size, fields } = &types.types[id as usize] else { continue };
-            // Declared and never defined: the announcement is all there is to say.
-            if *size == 0 {
-                continue;
-            }
-            // The engine wants fields in order and rejects a struct with one that does not fit;
-            // a field that overlaps the one before it, as an empty base class does, is left out.
-            // A member with nothing in it, as an empty base class is, holds no data, and the
-            // engine faults on a struct that is all one such member. A union of the engine holds
-            // no bitfield. The struct itself is looked through first, which finds whether it is in
-            // one of its members.
-            types.holds(id, &mut self.holds);
-            let mut kept: Vec<&Field> = fields.iter().filter(|field| !field.name.is_empty() && matches!(types.holds(field.kind, &mut self.holds), Holds::Data(_)) && !(*union && field.bits.is_some())).collect();
-            if !*union {
-                kept.sort_by_key(|field| (field.offset, field.bits.map_or(0, |bits| bits.0)));
-            }
-            // Where the last whole field ends, and the last bit of a bitfield.
-            let (mut end, mut bit_end) = (0, 0);
-            kept.retain(|field| {
-                let bytes = match field.bits {
-                    Some((first, count)) => u64::from(first + count).div_ceil(8),
-                    None => types.size(field.kind),
-                };
-                let start = if *union { 0 } else { field.offset };
-                let first_bit = 8 * start + u64::from(field.bits.map_or(0, |bits| bits.0));
-                let fits = bytes > 0 && start + bytes <= *size && (*union || (start >= end && first_bit >= bit_end));
-                let numeric = field.bits.is_none() || matches!(types.get(self.sized(field.kind)), Type::Base { base: Base::Int | Base::Uint | Base::Bool, .. } | Type::Enum { .. });
-                if !(fits && numeric) {
-                    return false;
-                }
-                match field.bits {
-                    Some((_, count)) => bit_end = first_bit + u64::from(count),
-                    None if !*union => (end, bit_end) = (start + bytes, 8 * (start + bytes)),
-                    None => {}
-                }
-                true
-            });
-            for field in &kept {
-                self.define(field.kind);
-            }
-            let meta = if *union { "union" } else { "struct" };
-            let _ = writeln!(self.out, r#"<type name="{}"{} id="{}" metatype="{meta}" size="{size}">"#, escaped(name), self.label_attribute(id), self.ident(id));
-            for (index, field) in kept.iter().enumerate() {
-                let offset = if *union { 0 } else { field.offset };
-                match field.bits {
-                    Some((first, count)) => {
-                        let _ = write!(self.out, r#"<bitfield name="{}" id="{index}" offset="{offset}" size="{count}" first="{first}">"#, escaped(&field.name));
-                        self.reference(field.kind);
-                        self.out.push_str("</bitfield>\n");
-                    }
-                    None => {
-                        let _ = write!(self.out, r#"<field name="{}" offset="{offset}">"#, escaped(&field.name));
-                        self.reference(field.kind);
-                        self.out.push_str("</field>\n");
-                    }
-                }
-            }
-            self.out.push_str("</type>\n");
+            self.fill(id);
         }
+    }
+
+    /// Writes the fields of the struct or union at `id`.
+    fn fill(&mut self, id: TypeId) {
+        let types = self.types;
+        let Type::Composite { name, union, size, fields } = &types.types[id as usize] else { return };
+        // Declared and never defined: the announcement is all there is to say.
+        if *size == 0 {
+            return;
+        }
+        // The engine wants fields in order and rejects a struct with one that does not fit;
+        // a field that overlaps the one before it, as an empty base class does, is left out.
+        // A member with nothing in it, as an empty base class is, holds no data, and the
+        // engine faults on a struct that is all one such member. A union of the engine holds
+        // no bitfield. The struct itself is looked through first, which finds whether it is in
+        // one of its members.
+        types.holds(id, &mut self.holds);
+        let mut kept: Vec<&Field> = fields.iter().filter(|field| !field.name.is_empty() && matches!(types.holds(field.kind, &mut self.holds), Holds::Data(_)) && !(*union && field.bits.is_some())).collect();
+        if !*union {
+            kept.sort_by_key(|field| (field.offset, field.bits.map_or(0, |bits| bits.0)));
+        }
+        // Where the last whole field ends, and the last bit of a bitfield.
+        let (mut end, mut bit_end) = (0, 0);
+        kept.retain(|field| {
+            let bytes = match field.bits {
+                Some((first, count)) => u64::from(first + count).div_ceil(8),
+                None => types.size(field.kind),
+            };
+            let start = if *union { 0 } else { field.offset };
+            let first_bit = 8 * start + u64::from(field.bits.map_or(0, |bits| bits.0));
+            let fits = bytes > 0 && start + bytes <= *size && (*union || (start >= end && first_bit >= bit_end));
+            let numeric = field.bits.is_none() || matches!(types.get(self.sized(field.kind)), Type::Base { base: Base::Int | Base::Uint | Base::Bool, .. } | Type::Enum { .. });
+            if !(fits && numeric) {
+                return false;
+            }
+            match field.bits {
+                Some((_, count)) => bit_end = first_bit + u64::from(count),
+                None if !*union => (end, bit_end) = (start + bytes, 8 * (start + bytes)),
+                None => {}
+            }
+            true
+        });
+        for field in &kept {
+            self.define(field.kind);
+        }
+        let meta = if *union { "union" } else { "struct" };
+        let _ = writeln!(self.out, r#"<type name="{}"{} id="{}" metatype="{meta}" size="{size}">"#, escaped(name), self.label_attribute(id), self.ident(id));
+        for (index, field) in kept.iter().enumerate() {
+            let offset = if *union { 0 } else { field.offset };
+            match field.bits {
+                Some((first, count)) => {
+                    let _ = write!(self.out, r#"<bitfield name="{}" id="{index}" offset="{offset}" size="{count}" first="{first}">"#, escaped(&field.name));
+                    self.reference(field.kind);
+                    self.out.push_str("</bitfield>\n");
+                }
+                None => {
+                    let _ = write!(self.out, r#"<field name="{}" offset="{offset}">"#, escaped(&field.name));
+                    self.reference(field.kind);
+                    self.out.push_str("</field>\n");
+                }
+            }
+        }
+        self.out.push_str("</type>\n");
     }
 
     /// Writes the named type at `id` and the types it is built from.
@@ -869,6 +930,17 @@ impl<'a> Writer<'a> {
         }
         self.prototype(prototype);
         self.out.push_str("</function>\n");
+    }
+
+    /// Writes that the function at `addr`, whose prototype is not known, is called as `convention`
+    /// says.
+    pub fn convention(&mut self, addr: u64, convention: &str) {
+        let _ = writeln!(self.out, r#"<function addr="{addr:x}" model="{convention}"/>"#);
+    }
+
+    /// Writes where the text of Go's strings is.
+    fn go_strings(&mut self, strings: &Range<u64>) {
+        let _ = writeln!(self.out, r#"<gostrings addr="{:x}" end="{:x}"/>"#, strings.start, strings.end);
     }
 
     /// Writes the global variable `global` and the types it is built from.
@@ -915,7 +987,11 @@ pub struct Importer<'a> {
 
 impl<'a> Importer<'a> {
     pub fn new(types: &'a Types, stubs: HashMap<u64, u64>) -> Importer<'a> {
-        Importer { types, writer: Writer::new(types), compiler: None, stubs, given: HashSet::new(), given_globals: HashSet::new(), given_current: false }
+        let mut writer = Writer::new(types);
+        if let Some(strings) = &types.go_strings {
+            writer.go_strings(strings);
+        }
+        Importer { types, writer, compiler: None, stubs, given: HashSet::new(), given_globals: HashSet::new(), given_current: false }
     }
 
     /// Has each prototype that is a function's by its name alone checked against the function's
@@ -999,10 +1075,21 @@ impl<'a> Importer<'a> {
                 records.extend(self.types.records.get(&addr).map(|&record| (addr, record)));
                 let compiled = self.compiler.as_mut().map_or(Compiled::AsDeclared, |compiler| compiler.prototype(self.types, function));
                 match (compiled, self.types.get(function.prototype)) {
-                    (Compiled::AsDeclared, Type::Function(prototype)) => self.writer.function(addr, prototype),
+                    (Compiled::AsDeclared, Type::Function(prototype)) => {
+                        // The engine refuses a prototype with a result on the stack. The function
+                        // still has Go's convention.
+                        if prototype.convention == Some("golang") {
+                            self.writer.convention(addr, "golang");
+                        }
+                        self.writer.function(addr, prototype);
+                    }
                     (Compiled::As(prototype), _) => self.writer.function(addr, &prototype),
                     _ => {}
                 }
+            } else if let Some(convention) = self.types.conventions.get(&addr)
+                && self.given.insert(addr)
+            {
+                self.writer.convention(addr, convention);
             }
         }
         self.flush(session);

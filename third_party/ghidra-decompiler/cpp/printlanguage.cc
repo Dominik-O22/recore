@@ -527,6 +527,10 @@ void PrintLanguage::recurse(void)
     mods = nodepend.back().vnmod;
     nodepend.pop_back();
     pending -= 1;
+    if (glb->counts_strings && pushCountedString(vn,op)) {	// recore: a string without a zero at its end
+      pending = nodepend.size();
+      continue;
+    }
     if (vn->isImplied()) {
       if (vn->hasImpliedField()) {
 	pushImpliedField(vn, op);
