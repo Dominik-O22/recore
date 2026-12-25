@@ -818,9 +818,9 @@ impl<'a> Writer<'a> {
             let unique = !name.is_empty() && !prototype.params[..index].iter().any(|earlier| earlier.0 == *name);
             let name = if unique { escaped(name) } else { format!("param_{}", index + 1).into() };
             let _ = write!(self.out, r#"<p name="{name}""#);
-            let kind = &self.types.untypedef(*kind);
-            if self.types.open.contains(kind) {
-                let _ = write!(self.out, r#" open="{kind}""#);
+            let resolved = self.types.untypedef(*kind);
+            if self.types.open.contains(&resolved) {
+                let _ = write!(self.out, r#" open="{resolved}""#);
             }
             self.out.push('>');
             self.reference(if self.is_bytes(*kind) { UNKNOWN } else { *kind });

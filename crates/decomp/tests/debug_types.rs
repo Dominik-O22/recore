@@ -96,6 +96,25 @@ fn unnamed_members_without_end_are_followed_so_far() {
 }
 
 #[test]
+fn a_parameter_keeps_the_name_of_its_typedef() {
+    let path = fixture("types.elf");
+    let image = recore::Image::load(&path).unwrap();
+    let analysis = recore::analyze(&image);
+    let mut debug = types::load(&path, &image).unwrap();
+    let total = debug.functions.iter().find(|function| function.name == "total").unwrap().clone();
+    let Type::Function(mut prototype) = debug.get(total.prototype).clone() else { panic!("not a function type") };
+    let (amount, _) = debug.named(types::Named::Typedef, "amount_t", 4);
+    debug.set_target(amount, prototype.params[1].1);
+    prototype.params[1].1 = amount;
+    let prototype = debug.add(Type::Function(prototype));
+    debug.functions = vec![types::Function { prototype, ..total }];
+    let mut session = Session::from_image(&image, &analysis).unwrap();
+    Importer::new(&debug, Default::default()).functions(&mut session, [total.addr]);
+    let c_text = session.decompile(total.addr).unwrap().c_text;
+    assert!(c_text.contains("(node *list,amount_t scale)"), "{c_text}");
+}
+
+#[test]
 fn dwarf_gives_fields_their_names() {
     let (c_text, layout) = decompiled("types.elf", "draw", "shape");
     assert!(c_text.contains("(shape *shape)\n"), "{c_text}");
