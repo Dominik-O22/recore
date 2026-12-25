@@ -588,13 +588,10 @@ class LazyScope : public ScopeInternal {
   set<Symbol *> guesses;
   bool guessing = false;
 
- protected:
   void addSymbolInternal(Symbol *sym) override {
     ScopeInternal::addSymbolInternal(sym);
     if (guessing && !sym->isTypeLocked()) guesses.insert(sym);
   }
-
- private:
 
   // Declares the pending function at `at`, which must be one.
   void declare_one(map<Address, Pending>::iterator at) {
@@ -1134,7 +1131,7 @@ struct RdSession {
   pair<uint64_t, ParameterPieces> returns_like = {0, {Address(), nullptr, 0}};
   // Whether the function being decompiled returns that, as far as is known.
   bool settled = false;
-  // Whether the decompilation under way is for the function's callers: see rd_learn.
+  // Whether the decompilation under way is for the function's callers: see rd_decompile.
   bool learning = false;
   // The prototypes learned of functions, for the callers that rd_see lets see them.
   map<uint64_t, FuncProto> learned;
@@ -3669,7 +3666,7 @@ void rd_see(RdSession *session, const uint64_t *functions, size_t count) {
   session->returns_like.second.type = nullptr;
 }
 
-// With `keep` set, what rd_learn learns of a function holds the parameters it recovered, so that
+// With `keep` set, what rd_decompile learns of a function holds the parameters it recovered, so that
 // decompilations of its callers that see it pass at least those.
 void rd_keep_prototypes(RdSession *session, int keep) { session->keep_prototypes = keep != 0; }
 
@@ -4871,8 +4868,8 @@ static bool narrow_parameters(RdSession *session, Funcdata *fd) {
   return changed;
 }
 
-// What the last decompilation left of a function: its prototype as it was declared, and the overrides
-// it was given. Goes back to both, so that no decompilation of a function depends on an earlier one.
+// Holds a function's prototype as it was declared and the overrides it was given, and puts both back
+// once it is decompiled, so that no decompilation of it depends on an earlier one.
 class AsDeclared {
   Funcdata *fd;
   FuncProto declared;
