@@ -899,6 +899,7 @@ name = "recore-mcp"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "iced-x86",
  "recore",
  "recore-decomp",
  "recore-lift",

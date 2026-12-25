@@ -127,6 +127,8 @@ fn functions() -> Vec<(&'static str, Vec<u8>)> {
             "mmx",
             vec![0x0f, 0x6f, 0x44, 0x24, 0x04, 0x0f, 0x6f, 0x4c, 0x24, 0x0c, 0x0f, 0xed, 0xc1, 0x0f, 0xe0, 0xc1, 0x0f, 0x70, 0xc0, 0x1b, 0x0f, 0x7e, 0xc0, 0x0f, 0x77, RET],
         ),
+        // WAIT; NOP; FSTCW [GLOBAL], which begins with the byte of a WAIT; RET.
+        ("waits", [&[0x9b, 0x90, 0x9b, 0xd9, 0x3d][..], &le(GLOBAL), &[RET]].concat()),
         // FEMMS, an AMD instruction the run has no meaning for, and a function that calls it.
         ("femms", vec![0x0f, 0x0e, RET]),
         ("calls_femms", vec![0x90, 0xe8, 0xf7, 0xff, 0xff, 0xff, RET]),
@@ -438,6 +440,8 @@ fn coverage_lists_what_a_run_would_stop_on_without_running() {
     assert!(whole.contains(&format!("  FEMMS: the processor operation FastExitMediaState is not run, 1 at {}\n", program.addr("femms"))), "{whole}");
     let spread = program.run("spread", json!({ "coverage": true }));
     assert_eq!(spread, format!("run executes all 4 instructions of {}, and every import they call has a stand-in\n", program.addr("spread")));
+    let waits = program.run("waits", json!({ "coverage": true }));
+    assert!(waits.starts_with("run executes all 4 instructions of "), "{waits}");
     let files = program.run("system", json!({ "coverage": true }));
     assert_eq!(files, format!("run executes all 29 instructions of {}, and every import they call has a stand-in\n", program.addr("system")));
     // What a function calls is covered too, from an address anywhere in it.
