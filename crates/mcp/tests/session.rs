@@ -440,6 +440,23 @@ fn a_function_changed_in_numbers_only_shows_the_numbers() {
 }
 
 #[test]
+fn a_function_that_switches_to_a_variable_of_the_same_name_is_a_change() {
+    // Two static variables are called `count`, and the C of `next` reads the same with either.
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+    let mut client = Client::start();
+    let mut diff = |to: &str, function: Option<&str>| client.tool("diff", json!({ "path": format!("{data}/alike.elf"), "to": format!("{data}/{to}"), "function": function })).unwrap();
+    let switched = diff("alike-switched.elf", None);
+    assert!(switched.starts_with("4 functions before, 4 after: 3 the same, 1 changed, 0 removed, 0 added\n"), "{switched}");
+    let line = "now uses another count: 0x403034, where it used 0x403030 (after: 0x403030)";
+    assert!(switched.contains(&format!("(same name)\n    {line}\n\n")), "{switched}");
+    let next = diff("alike-switched.elf", Some("next"));
+    assert!(next.contains(&format!("\n{line}\nthe C is the same line for line, and so is its code but for that\n")), "{next}");
+    // Both variables change places, and each function still uses its own.
+    let moved = diff("alike-moved.elf", None);
+    assert!(moved.starts_with("4 functions before, 4 after: 4 the same, 0 changed, 0 removed, 0 added\n"), "{moved}");
+}
+
+#[test]
 fn a_line_of_c_is_found_by_the_address_of_its_instruction() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/types.elf");
     let mut client = Client::start();

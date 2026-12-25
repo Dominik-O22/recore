@@ -6,7 +6,8 @@
 //! in more than the addresses they hold is a change. Code that cannot be hashed, as the 8051's,
 //! is paired all the same, and says it was not compared.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 
@@ -45,6 +46,9 @@ pub struct Pair {
 pub enum Change {
     /// In nothing but the addresses it holds.
     Same,
+    /// The code is the same and uses another variable of a name that several have: see
+    /// [`Diff::switched`].
+    Variable,
     /// The instructions are the same and only numbers in them differ: a constant, or the
     /// offsets of fields, as in every function that uses a structure which gained one.
     Numbers,
@@ -64,6 +68,22 @@ pub struct Diff {
     pub removed: Vec<u64>,
     /// Entries of the new build's functions that the old build has no counterpart for.
     pub added: Vec<u64>,
+    /// By the old address of a paired function, the variables it uses in place of others of the
+    /// same name, whatever else changed in it.
+    pub switched: BTreeMap<u64, Vec<Switch>>,
+}
+
+/// A function that uses another variable than it did, where the name does not say so: static
+/// variables of two source files can share one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    pub name: String,
+    /// The address in the old build of the variable the function used there.
+    pub before: u64,
+    /// Where that variable is in the new build, if other functions show it.
+    pub moved: Option<u64>,
+    /// The address in the new build of the variable it uses now.
+    pub after: u64,
 }
 
 /// What a call goes to, in terms two builds share.
@@ -182,6 +202,104 @@ fn pair_in_order(old: &Side, new: &Side, pairing: &mut Pairing) -> bool {
     found.into_iter().fold(false, |any, (old, new)| pairing.pair(old, new, Evidence::Order) | any)
 }
 
+/// The variables of names that several variables of either build share, by name and in order.
+fn alike<'a>(old: &'a Program, new: &'a Program) -> [FxHashMap<&'a str, Vec<u64>>; 2] {
+    let [mut old, mut new] = [old, new].map(|program| {
+        let mut by_name: FxHashMap<&str, Vec<u64>> = FxHashMap::default();
+        for (&addr, name) in program.image.symbol_names.iter().filter(|&(&addr, _)| !program.image.is_code(addr)) {
+            by_name.entry(name).or_default().push(addr);
+        }
+        by_name.values_mut().for_each(|addrs| addrs.sort_unstable());
+        by_name
+    });
+    old.retain(|name, addrs| new.get(name).is_some_and(|others| addrs.len().max(others.len()) > 1));
+    new.retain(|name, _| old.contains_key(name));
+    [old, new]
+}
+
+/// Which functions use another variable than before of the same name. Which variable of the old
+/// build is which of the new, functions whose instructions did not change tell, use by use.
+/// Only where they disagree is there a switch, so variables that merely moved are none, and the
+/// most functions then decide which of them switched.
+fn switches(old: &Program, new: &Program, pairs: &[Pair]) -> BTreeMap<u64, Vec<Switch>> {
+    let names = alike(old, new);
+    if names[0].is_empty() {
+        return BTreeMap::new();
+    }
+    let [names_before, names_after] = names.each_ref().map(|names| -> FxHashMap<u64, &str> { names.iter().flat_map(|(&name, addrs)| addrs.iter().map(move |&addr| (addr, name))).collect() });
+    // What each function uses of them, in the order of its code.
+    let uses = |program: &Program, names: &FxHashMap<u64, &str>| -> FxHashMap<u64, Vec<u64>> {
+        let mut found: Vec<(u64, u64, u64)> = names.keys().flat_map(|&addr| program.refs_to(addr)).flat_map(|reference| program.owners(reference.from).into_iter().map(|entry| (entry, reference.from, reference.to))).collect();
+        found.sort_unstable();
+        let mut by_function: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+        for (entry, _, to) in found {
+            by_function.entry(entry).or_default().push(to);
+        }
+        by_function
+    };
+    let (mut before, mut after) = (uses(old, &names_before), uses(new, &names_after));
+    // In a pair of which only one uses any, none took the place of another.
+    let used: Vec<(&Pair, Vec<u64>, Vec<u64>)> = pairs.iter().filter_map(|pair| Some((pair, before.remove(&pair.old)?, after.remove(&pair.new)?))).collect();
+
+    // Use by use, which variable of the new build stands where one of the old did, in a function
+    // whose instructions did not change.
+    let in_place = |pair: &Pair, before: &[u64], after: &[u64]| -> Option<BTreeSet<(u64, u64)>> {
+        let same_names = before.iter().map(|addr| names_before[addr]).eq(after.iter().map(|addr| names_after[addr]));
+        (matches!(pair.change, Change::Same | Change::Numbers) && same_names).then(|| before.iter().copied().zip(after.iter().copied()).collect())
+    };
+    // How many functions say that the one variable is the other.
+    let mut votes: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+    for (pair, before, after) in &used {
+        for vote in in_place(pair, before, after).into_iter().flatten() {
+            *votes.entry(vote).or_default() += 1;
+        }
+    }
+    let (mut claims_before, mut claims_after): (FxHashMap<u64, usize>, FxHashMap<u64, usize>) = Default::default();
+    for &(before, after) in votes.keys() {
+        *claims_before.entry(before).or_default() += 1;
+        *claims_after.entry(after).or_default() += 1;
+    }
+    // Between as many functions, for the variables that fewer others are said to be, and then
+    // for those at the same place among the ones of the name.
+    let place = |names: &FxHashMap<&str, Vec<u64>>, name: &str, addr: u64| (names[name].len(), names[name].binary_search(&addr));
+    let mut ranked: Vec<_> = votes
+        .iter()
+        .map(|(&(before, after), &count)| {
+            let name = names_before[&before];
+            let elsewhere = place(&names[0], name, before) != place(&names[1], name, after);
+            (Reverse(count), claims_before[&before] + claims_after[&after], elsewhere, before, after)
+        })
+        .collect();
+    ranked.sort_unstable();
+    let (mut moved, mut came): (FxHashMap<u64, u64>, FxHashMap<u64, u64>) = Default::default();
+    for (.., before, after) in ranked {
+        if !moved.contains_key(&before) && !came.contains_key(&after) {
+            moved.insert(before, after);
+            came.insert(after, before);
+        }
+    }
+
+    // In code that changed, a variable gone is taken to be replaced by one of its name that came.
+    let replaced = |before: &[u64], after: &[u64]| -> BTreeSet<(u64, u64)> {
+        let came_in: BTreeSet<u64> = after.iter().copied().filter(|addr| came.get(addr).is_none_or(|from| !before.contains(from))).collect();
+        let mut gone: BTreeSet<u64> = before.iter().copied().filter(|addr| moved.get(addr).is_none_or(|to| !after.contains(to))).collect();
+        let replaces = |to: u64| {
+            let from = gone.iter().copied().find(|from| names_before[from] == names_after[&to])?;
+            gone.remove(&from);
+            Some((from, to))
+        };
+        came_in.into_iter().filter_map(replaces).collect()
+    };
+    // Of two variables that no function pairs with others, nothing says that they are not one.
+    let another = |&(from, to): &(u64, u64)| moved.get(&from) != Some(&to) && (moved.contains_key(&from) || came.contains_key(&to));
+    let switches_of = |(pair, before, after): &(&Pair, Vec<u64>, Vec<u64>)| {
+        let changed = in_place(pair, before, after).unwrap_or_else(|| replaced(before, after));
+        let switches: Vec<Switch> = changed.into_iter().filter(another).map(|(from, to)| Switch { name: names_after[&to].to_string(), before: from, moved: moved.get(&from).copied(), after: to }).collect();
+        (!switches.is_empty()).then_some((pair.old, switches))
+    };
+    used.iter().filter_map(switches_of).collect()
+}
+
 /// Pairs the functions of `old` with those of `new`.
 pub fn diff(old: &Program, new: &Program) -> Diff {
     let (old, new) = (Side::new(old), Side::new(new));
@@ -251,9 +369,14 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
         (Some(_), Some(_)) => Change::Code,
         _ => Change::Unknown,
     };
-    let pairs = pairing.by_old.iter().map(|(&from, &(to, evidence))| Pair { old: from, new: to, evidence, change: change(from, to) }).collect();
+    let mut pairs: Vec<Pair> = pairing.by_old.iter().map(|(&from, &(to, evidence))| Pair { old: from, new: to, evidence, change: change(from, to) }).collect();
+    let switched = switches(old.program, new.program, &pairs);
+    for pair in pairs.iter_mut().filter(|pair| pair.change == Change::Same && switched.contains_key(&pair.old)) {
+        pair.change = Change::Variable;
+    }
     Diff {
         pairs,
+        switched,
         removed: old.entries().filter(|entry| !pairing.by_old.contains_key(entry)).collect(),
         added: new.entries().filter(|entry| !pairing.new.contains(entry)).collect(),
     }

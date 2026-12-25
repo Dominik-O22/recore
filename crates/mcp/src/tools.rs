@@ -15,7 +15,7 @@ use recore::FxHashMap;
 use recore::arch::{Arch, FieldUse};
 use recore::arm64::Arm64;
 use recore::x86::X86;
-use recore::diff::{Change, Evidence, Pair};
+use recore::diff::{Change, Evidence, Pair, Switch};
 use recore::report::{CallTarget, DataRef};
 use recore::structs::Refusal;
 use recore_decomp::ObjectReport;
@@ -394,6 +394,13 @@ fn changed_lines(old: &mut Binary, new: &mut Binary, pair: &Pair, paired: &FxHas
     Ok(merged)
 }
 
+/// What a function uses in place of another variable of the same name, which its C shows alike.
+fn switched(switch: &Switch) -> String {
+    let Switch { name, before, moved, after } = switch;
+    let now = moved.map_or_else(String::new, |moved| format!(" (after: {moved:#x})"));
+    format!("now uses another {name}: {after:#x}, where it used {before:#x}{now}")
+}
+
 /// The C of one function before and after, as the lines that went and the lines that came.
 fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, page: Page, timeout: Duration) -> Result<String> {
     /// Unchanged lines shown around a change.
@@ -411,10 +418,14 @@ fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, page: Page,
     let merged = changed_lines(old, new, pair, &paired, timeout, page.from > 1)?;
     let mut out = String::new();
     writeln!(out, "{} -> {}", old.program.label(pair.old), new.program.label(pair.new))?;
+    for switch in found.switched.get(&pair.old).into_iter().flatten() {
+        writeln!(out, "{}", switched(switch))?;
+    }
     let changed: Vec<usize> = merged.iter().enumerate().filter(|(_, line)| line.0 != ' ').map(|(index, _)| index).collect();
     if changed.is_empty() {
         let how = match pair.change {
             Change::Same => "and so is its code",
+            Change::Variable => "and so is its code but for that",
             Change::Numbers => "though numbers in its code differ that the C does not show",
             Change::Code => "though its instructions differ: the compiler arranged them otherwise",
             Change::Unknown => "but whether its instructions differ is not known: recore could not compare them",
@@ -464,7 +475,8 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     time_limits(new, args.timeout, None)?;
     let mut in_c: FxHashMap<u64, Vec<String>> = FxHashMap::default();
     let mut no_time = 0;
-    for pair in found.pairs.iter().filter(|pair| pair.change == Change::Code).skip(page.from - 1).take(page.most().min(COMPARED)) {
+    let rewritten = |pair: &&Pair| matches!(pair.change, Change::Code | Change::Variable);
+    for pair in found.pairs.iter().filter(rewritten).skip(page.from - 1).take(page.most().min(COMPARED)).filter(|pair| pair.change == Change::Code) {
         if new.out_of_time() {
             no_time += 1;
             continue;
@@ -477,7 +489,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     let (old, new) = (&old.program, &new.program);
     let (old_sizes, new_sizes) = (old.sizes(), new.sizes());
     let size = |sizes: &FxHashMap<u64, u64>, entry: &u64| sizes.get(entry).copied().unwrap_or_default();
-    let changed: Vec<_> = found.pairs.iter().filter(|pair| pair.change == Change::Code).collect();
+    let changed: Vec<_> = found.pairs.iter().filter(rewritten).collect();
     let renumbered: Vec<_> = found.pairs.iter().filter(|pair| pair.change == Change::Numbers).collect();
     let count = |change: Change| found.pairs.iter().filter(|pair| pair.change == change).count();
     let (same, unknown) = (count(Change::Same), count(Change::Unknown));
@@ -500,6 +512,9 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     };
     // Lists what only the earlier build of a function refers to, and what only the later does.
     let references = |out: &mut String, pair: &Pair| -> Result<()> {
+        for switch in found.switched.get(&pair.old).into_iter().flatten() {
+            writeln!(out, "    {}", switched(switch))?;
+        }
         let (calls_before, strings_before) = refers(old, pair.old, &|callee| paired.get(&callee).copied());
         let (calls_after, strings_after) = refers(new, pair.new, &|callee| Some(callee));
         for (what, before, after) in [("calls", &calls_before, &calls_after), ("uses", &strings_before, &strings_after)] {
