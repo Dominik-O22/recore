@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use recore::report::CallTarget;
 use recore_decomp::Session;
 use recore_decomp::types::{self, Base, Importer, Type};
 
@@ -18,10 +19,13 @@ fn decompiled(name: &str, function: &str, layout: &str) -> (String, String) {
     let analysis = recore::analyze(&image);
     let debug = types::load(&path, &image).expect("the fixture has debug information");
     let mut session = Session::from_image(&image, &analysis).unwrap();
+    session.add_strings(&image, &analysis).unwrap();
     let mut importer = Importer::new(&debug, Default::default());
     importer.globals(&mut session);
-    let addr = debug.functions.iter().find(|found| found.name == function).expect("the function is described").addr;
-    importer.functions(&mut session, [addr]);
+    let described = debug.functions.iter().find(|found| found.name == function).map(|found| found.addr);
+    let addr = described.or_else(|| image.symbol_names.iter().find(|named| named.1 == function).map(|named| *named.0)).expect("the function is in the file");
+    let called = analysis.calls.iter().filter_map(|call| if let CallTarget::Function(to) = call.target { Some(to) } else { None });
+    importer.functions(&mut session, std::iter::once(addr).chain(called));
     (session.decompile(addr).unwrap().c_text, session.type_layout(layout).unwrap())
 }
 
@@ -212,6 +216,116 @@ fn a_typedef_called_as_a_type_of_the_engine_is_what_it_stands_for() {
     let pick = debug.functions.iter().find(|found| found.name == "pick").expect("the function is described");
     let Type::Function(prototype) = debug.get(pick.prototype) else { panic!("pick has no prototype") };
     assert_eq!(debug.get(prototype.params[0].1), &Type::Base { base: Base::Bool, size: 1 });
+}
+
+/// Go describes each interface as a typedef of a typedef of the same name. Taken for one type, that
+/// stood for itself, and reading it never ended.
+#[test]
+fn a_typedef_of_one_with_its_name_is_what_that_stands_for() {
+    let path = fixture("again.elf");
+    let debug = types::load(&path, &recore::Image::load(&path).unwrap()).expect("the fixture has debug information");
+    let state = debug.globals.iter().find(|global| global.name == "state").expect("the variable is described");
+    let Type::Composite { fields, .. } = debug.get(state.kind) else { panic!("state is no struct") };
+    let last = fields[1].kind;
+    assert!(matches!(debug.get(last), Type::Typedef { name, .. } if name == "error"));
+    let Type::Composite { fields, .. } = debug.get(debug.untypedef(last)) else { panic!("error is no struct") };
+    assert_eq!(fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["table", "data"]);
+}
+
+/// The debug information of `again.elf` with `bytes` written at `offset` of its `.debug_info`.
+fn altered(name: &str, offset: usize, bytes: &[u8]) -> types::Types {
+    use object::{Object, ObjectSection};
+    let mut data = std::fs::read(fixture("again.elf")).unwrap();
+    let start = object::File::parse(&*data).unwrap().section_by_name(".debug_info").unwrap().file_range().unwrap().0 as usize + offset;
+    data[start..start + bytes.len()].copy_from_slice(bytes);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::write(&path, data).unwrap();
+    recore_decomp::dwarf::types(&path, recore::image::Machine::X86_64).unwrap()
+}
+
+/// Before Go passed anything in registers its functions took all from the stack, which no prototype
+/// says. Its compiler did not name the register convention then.
+#[test]
+fn an_old_go_program_gives_types_and_variables_and_no_prototypes() {
+    const LANGUAGE: usize = 0x11;
+    let debug = altered("again-go", LANGUAGE, &[gimli::DW_LANG_Go.0 as u8]);
+    assert!(debug.functions.is_empty());
+    assert!(matches!(debug.get(debug.globals[0].kind), Type::Composite { name, .. } if name == "state"));
+}
+
+/// A string takes two registers of Go's convention and a slice three, several results are one
+/// struct, and a function value is called through the closure it points to.
+#[test]
+fn a_go_function_takes_and_returns_what_its_source_says() {
+    let c_of = |function: &str| decompiled("regabi.elf", function, "int8").0;
+    let pick = c_of("main.pick");
+    assert!(pick.starts_with("\n(string, bool) ") && pick.contains("([]string xs,int8 i)"), "{pick}");
+    assert!(pick.contains(".r0.len = xs.array[i].len;"), "{pick}");
+    let first = c_of("main.first");
+    assert!(first.starts_with("\nstring ") && first.contains("([]string xs)"), "{first}");
+    // A string constant ends where its length says, and the next one follows it.
+    assert!(first.contains("return \"none\";"), "{first}");
+    let name = c_of("main.name");
+    assert!(name.contains("p->str = \"some\";"), "{name}");
+    let apply = c_of("main.apply");
+    assert!(apply.starts_with("\nint8 ") && apply.contains("(**f)(x)"), "{apply}");
+    // An array of two is returned on the stack, which no prototype can say. The number is still in
+    // the register Go puts it in.
+    let table = c_of("main.table");
+    assert!(!table.contains("[2]") && table.contains("param_1") && !table.contains("in_RAX"), "{table}");
+    // Nothing says what new memory holds, but a string is stored there with its length.
+    let boxed = c_of("main.boxed");
+    assert!(boxed.contains(" = \"some\";"), "{boxed}");
+    // The bytes of the number beside a 3 would read `XWV`.
+    assert!(!boxed.contains("XWV"), "{boxed}");
+    // Each copy of a generic function has a type called `.param0`, and each its own.
+    let (int, string) = (c_of("main.both[int]"), c_of("main.both[string]"));
+    assert!(int.starts_with("\n(int, int) ") && int.contains("(int8 x)"), "{int}");
+    assert!(string.starts_with("\n(string, int) ") && string.contains("(string x)"), "{string}");
+    // The routine that makes room for a pointer the collector is told of keeps `p` and `v`.
+    let keep = c_of("main.keep");
+    assert!(keep.contains("= v;") && keep.contains("[1] = *p;") && keep.contains("  *p = v;"), "{keep}");
+    // Of a function in assembly, the debug information says only where it is.
+    let same = c_of("main.same");
+    assert!(same.contains("(a,b,n)"), "{same}");
+    // A struct may end in padding, and a function called through a value may take and return one.
+    let pads = c_of("main.pads");
+    assert!(pads.contains("p->n = v.n;") && pads.contains("p->b = v.b;"), "{pads}");
+    let calls = c_of("main.calls");
+    assert!(calls.contains(".b = v.b;") && calls.contains("(**f)(") && calls.contains(".r0;"), "{calls}");
+    let imaginary = c_of("main.imaginary");
+    assert!(imaginary.contains("return c.imag;"), "{imaginary}");
+    // Past the registers, two bytes lie side by side on the stack.
+    let packed = c_of("main.packed");
+    assert!(packed.contains("return x + y;") || packed.contains("return y + x;"), "{packed}");
+}
+
+/// What only looks like a string is none, and what is not called as Go's functions are has no
+/// prototype that says it is.
+#[test]
+fn a_go_program_shows_no_string_or_prototype_it_does_not_have() {
+    let c_of = |function: &str| decompiled("regabi.elf", function, "int8").0;
+    // The bytes of an address, which would read `A!@`.
+    let boxes = c_of("main.boxes");
+    assert!(boxes.contains("p->data = ") && !boxes.contains('"'), "{boxes}");
+    // Its argument is on the stack.
+    let wrapped = c_of("main.wrapped.abi0");
+    assert!(!wrapped.contains("int8 n"), "{wrapped}");
+    // The number after a string of C is not its length.
+    let reports = c_of("reports");
+    assert!(reports.contains("\"the disk is nearly full\""), "{reports}");
+}
+
+/// No compiler writes these, but a file can hold them: the type of `*table` is made `const` itself,
+/// and then `iface` a typedef of `error`, which is one of `iface`.
+#[test]
+fn a_type_that_is_part_of_itself_is_read_to_an_end() {
+    const CONST: (usize, u32) = (0x63, 0x62);
+    const IFACE: (usize, u32) = (0x70, 0x74);
+    for (name, (offset, target)) in [("again-const", CONST), ("again-iface", IFACE)] {
+        let debug = altered(name, offset, &target.to_le_bytes());
+        assert_eq!(debug.globals[0].name, "state");
+    }
 }
 
 #[test]

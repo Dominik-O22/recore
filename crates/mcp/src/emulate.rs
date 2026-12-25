@@ -23,15 +23,16 @@ use recore::program::parse_addr;
 use recore::report::CallTarget;
 use recore::thumb;
 use recore_machine::ops::{Code, compute, mask, signed};
-use recore_machine::x87;
+use recore_machine::{vex, wide, x87};
 use serde::Deserialize;
 use serde_json::json;
 
-use recore_lift::pcode::{CONST, Op, REGISTER, Semantics, Space, Spaces, UNIQUE, Userop, Varnode, parse_op};
+use recore_lift::pcode::{CONST, Op, REGISTER, Semantics, Space, Spaces, UNIQUE, Userop, Varnode};
 
 use crate::binary::Binary;
 use crate::tools::{addr_arg, inside, options, resolve_code, resolve_place, schema, seconds_arg, time_limits};
 
+mod coverage;
 mod snapshot;
 mod windows;
 
@@ -69,10 +70,30 @@ fn too_wide(size: usize) -> String {
     format!("an operand of {size} bytes is not run")
 }
 
+/// Whether an operation runs on operands of more than 16 bytes, up to the 64 of a ZMM register.
+fn runs_wide(op: &Op) -> bool {
+    op.widest() <= 64 && (wide::applies(op.code) || matches!(op.code, Code::Load | Code::Store))
+}
+
 /// One instruction: its length and what it does.
 struct Lifted {
     len: u64,
     semantics: Semantics,
+}
+
+/// What a run does at `instruction`, or why it stops there.
+fn semantics(image: &Image, spaces: &mut Spaces, instruction: &recore_decomp::Instruction) -> Semantics {
+    let x86 = match image.machine {
+        Machine::X86 => Some(32),
+        Machine::X86_64 => Some(64),
+        _ => None,
+    };
+    // The first byte of the EVEX encoding is also that of BOUND.
+    let evex = || image.bytes_from(instruction.addr).is_some_and(|bytes| bytes.iter().find(|byte| !matches!(byte, 0x64 | 0x65 | 0x67)) == Some(&0x62)) && !instruction.text.starts_with("BOUND");
+    if x86.is_some() && evex() {
+        return Semantics::Pcode(Err("the EVEX encoding of AVX-512 is not run".into()));
+    }
+    Semantics::of(spaces, instruction, x86)
 }
 
 /// Why a run stops at an operation that is neither harmless nor in [`recore_machine::sse`].
@@ -157,20 +178,33 @@ fn abi(image: &Image) -> Result<Abi> {
 }
 
 /// The C library functions [`Emulator::stand_in`] runs, by their names without leading underscores
-/// or a `_chk` suffix, and those whose call ends a run.
+/// or a `_chk` suffix, and those that end the program, whose call ends a run. A function that
+/// throws or jumps is not among them, since the program goes on elsewhere.
 const STAND_INS: &[&str] = &["memcpy", "memmove", "memset", "memcmp", "strncmp", "strcmp", "strlen", "strcpy", "abs", "malloc", "calloc", "free"];
-const ENDS_RUN: &[&str] = &["abort", "exit", "Exit", "stack_chk_fail", "assert_fail"];
+const ENDS_RUN: &[&str] = &[
+    "abort", "exit", "Exit", "quick_exit", "stack_chk_fail", "fortify_fail", "chk_fail", "assert_fail", "assert_perror_fail", "assert_rtn", "err", "errx", "verr", "verrx", "cxa_pure_virtual", "ZSt9terminatev",
+    "ZSt21__glibcxx_assert_failPKciS0_S0_", "ExitProcess", "FatalExit", "RaiseFailFastException", "report_gsfailure", "invalid_parameter_noinfo_noreturn",
+];
+
+/// The name of a C library function without leading underscores or a `_chk` suffix.
+fn plain_name(name: &str) -> &str {
+    name.trim_start_matches('_').trim_end_matches("_chk")
+}
+
+/// Whether the import `name` ends the program it is called in.
+fn ends_run(name: &str) -> bool {
+    ENDS_RUN.contains(&plain_name(name))
+}
 
 /// Why a call to the import `name` stops a run, if it does: on Windows, with `ticks` given or not.
 fn import_stop(name: &str, windows: bool, ticks: bool) -> Option<String> {
-    let plain = name.trim_start_matches('_').trim_end_matches("_chk");
-    if ENDS_RUN.contains(&plain) {
+    if ends_run(name) {
         return Some(format!("the run called {name}"));
     }
     if name == "GetTickCount" && windows && !ticks {
         return Some(format!("the run called {name}, which answers only with `ticks`"));
     }
-    if STAND_INS.contains(&plain) || windows && windows::STAND_INS.contains(&name) {
+    if STAND_INS.contains(&plain_name(name)) || windows && windows::STAND_INS.contains(&name) {
         return None;
     }
     Some(format!("the run called {name}, an import with no stand-in"))
@@ -633,8 +667,7 @@ impl<'a> Emulator<'a> {
             if instruction.text == "(bad)" {
                 break;
             }
-            let x86 = matches!(self.binary.program.image.machine, Machine::X86 | Machine::X86_64);
-            let semantics = Semantics::of(&mut self.spaces, &instruction, x86);
+            let semantics = semantics(&self.binary.program.image, &mut self.spaces, &instruction);
             self.lifted.entry(instruction.addr).or_insert_with(|| Rc::new(Lifted { len: instruction.len, semantics }));
         }
         self.lifted.get(&pc).cloned().ok_or_else(|| format!("no instruction decodes at {pc:#x}"))
@@ -654,6 +687,10 @@ impl<'a> Emulator<'a> {
         while let Some(op) = ops.get(index) {
             let here = index;
             index += 1;
+            if op.widest() > 16 && runs_wide(op) {
+                self.execute_wide(op)?;
+                continue;
+            }
             match op.code {
                 Code::Branch | Code::CBranch => {
                     if op.code == Code::CBranch && self.get(op.inputs[1])? == 0 {
@@ -686,6 +723,9 @@ impl<'a> Emulator<'a> {
                 }
                 Code::CallOther => match &op.userop {
                     Userop::Sse(sse) => {
+                        if sse.approximated() {
+                            self.note_once("the run took an approximate reciprocal or reciprocal square root as the exact one, which a processor's is within 1 part in 2,730 of".into());
+                        }
                         let mut inputs = Vec::with_capacity(op.inputs.len());
                         for &input in &op.inputs {
                             inputs.push(self.get(input)?);
@@ -695,6 +735,7 @@ impl<'a> Emulator<'a> {
                             self.put(out, sse.run(out.size, &inputs))?;
                         }
                     }
+                    &Userop::Vex(vex) => self.execute_vex(op, vex)?,
                     Userop::Harmless => {}
                     Userop::Other(name) => return Err(userop_stop(name)),
                 },
@@ -717,6 +758,66 @@ impl<'a> Emulator<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// A place of up to 64 bytes.
+    fn get_wide(&mut self, place: Varnode) -> wide::Value {
+        let mut value = [0; 64];
+        if place.space == CONST {
+            value[..8].copy_from_slice(&place.offset.to_le_bytes());
+        } else {
+            for (index, part) in value[..place.size].chunks_mut(16).enumerate() {
+                let bytes = self.memory.read(&self.binary.program.image, place.space, place.offset + 16 * index as u64, part.len()).to_le_bytes();
+                part.copy_from_slice(&bytes[..part.len()]);
+            }
+        }
+        value
+    }
+
+    fn put_wide(&mut self, space: Space, addr: u64, bytes: &[u8]) {
+        for (index, &byte) in bytes.iter().enumerate() {
+            self.memory.write_byte(&self.binary.program.image, space, addr.wrapping_add(index as u64), byte, true);
+        }
+    }
+
+    /// Runs an operation on operands of more than 16 bytes, one that [`runs_wide`].
+    fn execute_wide(&mut self, op: &Op) -> Result<(), String> {
+        match (op.code, op.out) {
+            (Code::Load, Some(out)) => {
+                let addr = self.get(op.inputs[0])? as u64;
+                for at in (0..out.size).step_by(16) {
+                    let size = (out.size - at).min(16);
+                    let value = self.memory.read(&self.binary.program.image, op.space, addr.wrapping_add(at as u64), size);
+                    self.put(Varnode { offset: out.offset + at as u64, size, ..out }, value)?;
+                }
+            }
+            (Code::Store, _) => {
+                let addr = self.get(op.inputs[0])? as u64;
+                let value = self.get_wide(op.inputs[1]);
+                self.put_wide(op.space, addr, &value[..op.inputs[1].size]);
+            }
+            (code, Some(out)) => {
+                let inputs: Vec<(wide::Value, usize)> = op.inputs.iter().map(|&input| (self.get_wide(input), input.size)).collect();
+                self.put_wide(out.space, out.offset, &wide::compute(code, out.size, &inputs)[..out.size]);
+            }
+            (code, None) => return Err(format!("{code:?} with no output")),
+        }
+        Ok(())
+    }
+
+    /// Runs an AVX operation. One that writes a register clears what lies above it in the ZMM
+    /// register, which the specification leaves out where the shift count is an immediate.
+    fn execute_vex(&mut self, op: &Op, vex: vex::Op) -> Result<(), String> {
+        if op.widest() > 64 {
+            return Err(too_wide(op.widest()));
+        }
+        let inputs: Vec<wide::Value> = op.inputs.iter().map(|&input| self.get_wide(input)).collect();
+        // `Userop::parse` gives an operation of `vex` only where there is an output.
+        if let Some(out) = op.out {
+            let written = if out.space == REGISTER { 64 } else { out.size };
+            self.put_wide(out.space, out.offset, &vex.run(out.size, &inputs)[..written]);
+        }
+        Ok(())
     }
 
     /// The `n`th argument of a call that is about to be made, or of a tail call that has been.
@@ -773,7 +874,7 @@ impl<'a> Emulator<'a> {
         if let Some(why) = import_stop(name, self.abi.windows, self.ticks.is_some()) {
             return Err(why);
         }
-        let plain = name.trim_start_matches('_').trim_end_matches("_chk");
+        let plain = plain_name(name);
         let value = match plain {
             "memcpy" | "memmove" => {
                 let (to, from, len) = (self.argument(0, tail)?, self.argument(1, tail)?, self.argument(2, tail)?);
@@ -1184,6 +1285,7 @@ options! {
         addr: Option<String> = schema::addr("Instead of `function`: exactly where the run starts, such as code inside a function that the analysis did not tell apart"),
         #[serde(default)]
         coverage: bool = json!({ "type": "boolean", "description": "Run nothing, and list what a run would stop on: the instructions it cannot run and the calls to imports with no stand-in, in `function` and every function it calls, or in the whole binary without `function`. A path that never reaches them still runs; calls through pointers are not followed, and `skip`, `ticks` and `args` are not read. x86 and x86-64 only." }),
+        limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most lines of each list of `coverage` (default {}).", coverage::LINES) }),
         #[serde(default)]
         args: Vec<Given> = json!({ "type": "array", "items": { "type": ["integer", "string"] }, "description": "The arguments in order, as the platform's calling convention passes them. A number, decimal or hex as 0x1f; `f32:1.5` or `f64:1.5` for a float, passed where the platform passes floats (the stack on x86-32, XMM registers on x86-64, d0 to d7 on AArch64); `hex:4142` for bytes put in memory and passed by their address; `str:text` for a string with its end; `buf:16` for 16 zero bytes. Buffers are shown as the function left them." }),
         #[serde(default)]
@@ -1261,7 +1363,14 @@ fn arg(given: &Given) -> Result<Arg> {
             Some(("hex", bytes)) => Arg::Buffer(hex_bytes(bytes)?),
             Some(("str", text)) => Arg::Buffer(text.bytes().chain([0]).collect()),
             Some(("buf", count)) => Arg::Buffer(vec![0; size(count)?]),
-            _ => Arg::Value(scalar(text)?),
+            _ => Arg::Value(scalar(text).map_err(|error| {
+                let values: Vec<&str> = text.split(',').map(str::trim).collect();
+                if values.len() > 1 && values.iter().all(|value| scalar(value).is_ok()) {
+                    anyhow::anyhow!("`{text}` is {} arguments in one: give each by itself, --args {} from a shell", values.len(), values.join(" --args "))
+                } else {
+                    error
+                }
+            })?),
         },
     })
 }
@@ -1304,159 +1413,15 @@ fn value(reading: &Reading, bits: Option<u32>) -> String {
     text
 }
 
-/// Why a run that reaches `op` stops there, if it does, as the run says it.
-fn stops_on(op: &Op) -> Option<String> {
-    let widest = op.out.iter().chain(&op.inputs).map(|place| place.size).max().unwrap_or(0);
-    match (op.code, &op.userop) {
-        (Code::CallOther, Userop::Other(name)) => Some(userop_stop(name)),
-        // A harmless operation reads none of its operands.
-        (Code::CallOther, Userop::Harmless) => None,
-        (Code::Unimplemented, _) => Some(UNIMPLEMENTED.into()),
-        _ if widest > 16 => Some(too_wide(widest)),
-        _ => None,
-    }
-}
-
-/// Lines of each part of a `coverage` answer, the most frequent first.
-const COVERAGE_LINES: usize = 40;
-
-/// What a run of `function` would stop on, in it and in every function it calls, or in the whole
-/// binary without one: the instructions it cannot run and the imports it has no stand-in for.
-/// Each instruction is lifted once and none is run, so a path that never reaches one of them
-/// still runs. Calls through pointers are not followed, and `skip`, `ticks` and `args` are not
-/// read. Only x86 code is read: decoding a function's whole span on ARM decodes its literal pools
-/// too, which can switch the decoder between ARM and Thumb for the rest of the session.
-fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<String> {
-    let program = &binary.program;
-    ensure!(matches!(program.image.machine, Machine::X86 | Machine::X86_64), "`coverage` reads x86 and x86-64 code only");
-    let mut functions: BTreeSet<u64> = BTreeSet::new();
-    let ranges: Vec<(u64, u64)> = match function {
-        Some(function) => {
-            let addr = resolve_place(binary, function)?;
-            let mut queue = program.owners(addr);
-            if queue.is_empty() {
-                queue.push(addr);
-            }
-            let mut ranges = Vec::new();
-            while let Some(entry) = queue.pop() {
-                if !functions.insert(entry) {
-                    continue;
-                }
-                // The body holds the pieces a compiler split off, such as a `.cold` part.
-                for (start, end) in program.body(entry) {
-                    ranges.push((start, end));
-                    let calls = &program.analysis.calls[program.analysis.calls.partition_point(|call| call.at < start)..program.analysis.calls.partition_point(|call| call.at < end)];
-                    queue.extend(calls.iter().filter_map(|call| match call.target {
-                        CallTarget::Function(target) => Some(target),
-                        CallTarget::Import(_) => None,
-                    }));
-                }
-            }
-            ranges
-        }
-        None => {
-            functions.extend(program.functions().map(|function| function.addr));
-            program.analysis.functions.iter().flat_map(|function| function.ranges.iter().copied()).collect()
-        }
-    };
-    // Functions share exits, so their ranges are merged where they overlap. Ranges that only
-    // touch stay apart, so that no one lift covers the whole of the code.
-    let mut sorted = ranges;
-    sorted.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in sorted {
-        match merged.last_mut() {
-            Some(last) if start < last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    // What a call stops on, from the merged ranges so that a shared exit counts once.
-    let windows = abi(&program.image)?.windows;
-    let mut imports: BTreeMap<(String, String), (usize, u64)> = BTreeMap::new();
-    for &(start, end) in &merged {
-        for call in &program.analysis.calls[program.analysis.calls.partition_point(|call| call.at < start)..program.analysis.calls.partition_point(|call| call.at < end)] {
-            let CallTarget::Import(slot) = call.target else { continue };
-            let Some(name) = program.image.import_slots.get(&slot) else { continue };
-            if let Some(why) = import_stop(name, windows, false) {
-                imports.entry((name.clone(), why)).or_insert((0, call.at)).0 += 1;
-            }
-        }
-    }
-    let mut spaces = Spaces::new();
-    // Mnemonic and why, to how many instructions and the first of them.
-    let mut instructions: BTreeMap<(String, String), (usize, u64)> = BTreeMap::new();
-    let mut lifted = 0usize;
-    let ranges = merged.len();
-    let mut unread = 0;
-    for (index, (start, end)) in merged.into_iter().enumerate() {
-        if binary.out_of_time() {
-            unread = ranges - index;
-            break;
-        }
-        for instruction in binary.lift(start, end)? {
-            let mnemonic = instruction.text.split(' ').next().unwrap_or_default();
-            lifted += 1;
-            let why = if instruction.text == "(bad)" {
-                Some("no instruction decodes here".to_string())
-            } else if x87::Instruction::parse(mnemonic).is_some() {
-                None
-            } else {
-                instruction.pcode.iter().find_map(|line| match parse_op(&mut spaces, line) {
-                    Ok(op) => stops_on(&op),
-                    Err(error) => Some(format!("{error:#}")),
-                })
-            };
-            if let Some(why) = why {
-                instructions.entry((mnemonic.to_string(), why)).or_insert((0, instruction.addr)).0 += 1;
-            }
-        }
-    }
-    let scope = match function {
-        Some(name) if functions.len() == 1 => name.to_string(),
-        Some(name) => format!("{name} and the functions it reaches, {} in all", functions.len()),
-        None => format!("the {} functions of the binary", functions.len()),
-    };
-    let mut out = String::new();
-    if unread > 0 {
-        writeln!(out, "the request ran out of time with {unread} of {ranges} stretches of code unread, so the instructions below are of the others; a longer `timeout` reads more, and `function` reads less")?;
-    }
-    if instructions.is_empty() && imports.is_empty() {
-        writeln!(out, "run executes all {lifted} instructions of {scope}, and every import they call has a stand-in")?;
-        return Ok(out);
-    }
-    // An instruction's line starts with its mnemonic; what a call stops on names the import.
-    let part = |out: &mut String, found: BTreeMap<(String, String), (usize, u64)>, head: String, named: bool| -> Result<()> {
-        if found.is_empty() {
-            return Ok(());
-        }
-        writeln!(out, "{head}")?;
-        let mut found: Vec<_> = found.into_iter().collect();
-        found.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
-        for ((what, why), (count, first)) in found.iter().take(COVERAGE_LINES) {
-            let what = if named { String::new() } else { format!("{what}: ") };
-            writeln!(out, "  {what}{why}, {count} at {first:#x}{}", if *count > 1 { " and elsewhere" } else { "" })?;
-        }
-        if found.len() > COVERAGE_LINES {
-            writeln!(out, "  and {} more", found.len() - COVERAGE_LINES)?;
-        }
-        Ok(())
-    };
-    let stopping: usize = instructions.values().map(|&(count, _)| count).sum();
-    let calls: usize = imports.values().map(|&(count, _)| count).sum();
-    let calls = if calls == 1 { "1 call".to_string() } else { format!("{calls} calls") };
-    let imports_head = if instructions.is_empty() { format!("a run of the {lifted} instructions of {scope} stops on {calls} to imports, if it reaches them:") } else { format!("and on {calls} to imports, if it reaches them:") };
-    part(&mut out, instructions, format!("a run stops on {stopping} of the {lifted} instructions of {scope}, if it reaches them:"), false)?;
-    part(&mut out, imports, imports_head, true)?;
-    Ok(out)
-}
-
 /// The `run` tool.
 pub fn run(binary: &mut Binary, args: Run) -> Result<String> {
     if args.coverage {
         ensure!(args.addr.is_none(), "`coverage` reads whole functions: give it `function`, or neither for the whole binary, and not `addr`");
         time_limits(binary, args.timeout, None)?;
-        return coverage(binary, args.function.as_deref());
+        ensure!(args.limit != Some(0), "`limit` is at least 1");
+        return coverage::coverage(binary, args.function.as_deref(), args.limit);
     }
+    ensure!(args.limit.is_none(), "`limit` is how many lines `coverage` shows, and this run has no `coverage`");
     ensure!(args.bits != Some(0), "`bits` is at least 1");
     let entry = match (&args.function, &args.addr) {
         (Some(function), None) => resolve_code(binary, function)?,

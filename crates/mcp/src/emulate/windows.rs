@@ -17,9 +17,13 @@ const STACK_LIMIT: u64 = 0x8;
 const SELF: u64 = 0x18;
 const PROCESS_ID: u64 = 0x20;
 const THREAD_ID: u64 = 0x24;
+const PROCESS_BLOCK: u64 = 0x30;
 const LAST_ERROR: u64 = 0x34;
 const TLS_SLOTS: u64 = 0xe10;
 const TLS_EXPANSION: u64 = 0xf94;
+
+/// Offset of the heap's handle in the process environment block.
+const PROCESS_HEAP: u64 = 0x18;
 
 /// TLS slots in the block, and more that a block it points to holds.
 const SLOTS: u64 = 64;
@@ -27,6 +31,8 @@ const EXPANSION_SLOTS: u64 = 1024;
 /// The process and thread a fresh block says it is.
 const FRESH_PROCESS: u64 = 0x100;
 const FRESH_THREAD: u64 = 0x104;
+/// The process heap's handle where the thread has no process block to read it from.
+const FRESH_HEAP: u64 = 0x1_0000;
 
 const ERROR_INVALID_PARAMETER: u64 = 87;
 const TLS_OUT_OF_INDEXES: u64 = 0xffff_ffff;
@@ -44,7 +50,7 @@ pub(super) struct Thread {
 
 /// The Windows functions [`Emulator::windows_stand_in`] runs. `GetTickCount` runs only with `ticks`.
 pub(super) const STAND_INS: &[&str] = &[
-    "GetLastError", "SetLastError", "GetCurrentThreadId", "GetTickCount", "TlsAlloc", "TlsGetValue", "TlsSetValue", "HeapAlloc", "HeapFree", "InitializeCriticalSection", "EnterCriticalSection",
+    "GetLastError", "SetLastError", "GetCurrentThreadId", "GetTickCount", "TlsAlloc", "TlsGetValue", "TlsSetValue", "GetProcessHeap", "HeapAlloc", "HeapFree", "InitializeCriticalSection", "EnterCriticalSection",
     "LeaveCriticalSection", "DeleteCriticalSection", "GetModuleHandleA", "GetFileVersionInfoSizeA", "GetFileVersionInfoA", "VerQueryValueA",
 ];
 
@@ -145,6 +151,14 @@ impl Emulator<'_> {
                     }
                 }
                 (2, Some(u64::from(slot.is_some())))
+            }
+            // Whatever heap `HeapAlloc` is given, it allocates from the run's scratch memory.
+            "GetProcessHeap" => {
+                let heap = match self.read_pointer(teb + PROCESS_BLOCK) {
+                    0 => 0,
+                    process => self.read_pointer(process + PROCESS_HEAP),
+                };
+                (0, Some(if heap == 0 { FRESH_HEAP } else { heap }))
             }
             "HeapAlloc" => {
                 let (flags, size) = (self.argument(1, tail)?, self.argument(2, tail)?);
