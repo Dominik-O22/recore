@@ -142,7 +142,7 @@ impl Pairing {
     fn pair_unique<K: std::hash::Hash + Eq>(&mut self, old: impl Iterator<Item = (K, u64)>, new: impl Iterator<Item = (K, u64)>, evidence: Evidence) -> bool {
         /// Each key to its one function, or to `None` when several have it.
         fn unique<K: std::hash::Hash + Eq>(keyed: impl Iterator<Item = (K, u64)>) -> FxHashMap<K, Option<u64>> {
-            let mut by_key = FxHashMap::default();
+            let mut by_key = FxHashMap::with_capacity_and_hasher(keyed.size_hint().0, Default::default());
             for (key, entry) in keyed {
                 by_key.entry(key).and_modify(|seen| *seen = None).or_insert(Some(entry));
             }

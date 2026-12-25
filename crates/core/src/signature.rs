@@ -6,7 +6,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 
 use crate::arch::Decoded;
 use crate::arm::{self, A32, Operand, Reach};
@@ -61,8 +61,8 @@ pub fn fingerprint(image: &Image, pointer_slots: &FxHashMap<u64, u64>, start: u6
     let bytes = image.bytes_from(start)?;
     let bytes = bytes.get(..(end - start) as usize)?;
     match image.machine {
-        Machine::X86 => x86(32, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), true, None),
-        Machine::X86_64 => x86(64, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), true, None),
+        Machine::X86 => x86(32, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), None).map(|(body, _)| body),
+        Machine::X86_64 => x86(64, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), None).map(|(body, _)| body),
         Machine::Aarch64 => aarch64(bytes, start, end, Some(MIN_WORDS), None).map(|(body, _)| body),
         Machine::I8051 | Machine::Thumb | Machine::Arm => None,
     }
@@ -81,12 +81,7 @@ type RangeHash<'a> = dyn Fn(&[u8], u64, u64) -> Option<(u64, u64)> + 'a;
 /// by itself. `None` where the code cannot be read or its machine is not hashed, which is the
 /// 8051's.
 pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)]) -> Option<(u64, u64)> {
-    let x86_range = |bits| {
-        move |bytes: &[u8], start, end| {
-            let hash = |numbers| x86(bits, bytes, pointer_slots, start, end, None, numbers, None);
-            Some((hash(true)?, hash(false)?))
-        }
-    };
+    let x86_range = |bits| move |bytes: &[u8], start, end| x86(bits, bytes, pointer_slots, start, end, None, None);
     let range: &RangeHash = match image.machine {
         Machine::X86 => &x86_range(32),
         Machine::X86_64 => &x86_range(64),
@@ -123,7 +118,7 @@ pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64,
         Machine::X86 | Machine::X86_64 => {
             let bits = if image.machine == Machine::X86 { 32 } else { 64 };
             for (bytes, start, end) in body.iter().filter_map(range) {
-                x86(bits, bytes, pointer_slots, start, end, None, true, Some(&mut keep));
+                x86(bits, bytes, pointer_slots, start, end, None, Some(&mut keep));
             }
         }
         Machine::Aarch64 => {
@@ -143,27 +138,68 @@ fn feed(hash: &mut u64, value: u64) {
     *hash = (hash.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
 }
 
-/// An x86 function: displacements and immediates are blanked where they are relative to the
-/// instruction pointer and leave the function, or where the loader relocates them.
-/// With a least number of instructions the function must have that many and its padding
-/// counts, as the tables of library functions were built; without one, padding is left out.
-/// The numbers kept that `numbers` false would blank go to `found`.
-#[allow(clippy::too_many_arguments)]
-fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64, min_instructions: Option<usize>, numbers: bool, mut found: Option<&mut dyn FnMut(i128)>) -> Option<u64> {
+/// A constant in the bytes of an x86 instruction.
+struct Constant {
+    at: usize,
+    size: usize,
+    kind: Kind,
+}
+
+enum Kind {
+    /// Changes with where the code is linked: relative to the instruction pointer and out of the
+    /// function, or relocated by the loader.
+    Address,
+    Number,
+    /// The offset of a branch that stays inside the function, and where it goes.
+    Inside(u64),
+}
+
+/// Whether an x86 instruction is a call, a jump or a conditional jump to a fixed place.
+fn is_near_branch(instr: &Instruction) -> bool {
+    matches!(instr.op0_kind(), OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64)
+}
+
+/// The displacement and the immediate of the x86 instruction `decoder` decoded last, in the
+/// function `[start, end)`.
+fn x86_constants(decoder: &Decoder, instr: &Instruction, pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64) -> [Option<Constant>; 2] {
+    let offsets = decoder.get_constant_offsets(instr);
+    let relocated = |at: usize| pointer_slots.contains_key(&(instr.ip() + at as u64));
+    let displacement = offsets.has_displacement().then(|| {
+        let at = offsets.displacement_offset();
+        let kind = if instr.is_ip_rel_memory_operand() || relocated(at) { Kind::Address } else { Kind::Number };
+        Constant { at, size: offsets.displacement_size(), kind }
+    });
+    let immediate = offsets.has_immediate().then(|| {
+        let at = offsets.immediate_offset();
+        let is_branch = is_near_branch(instr);
+        let kind = if is_branch && instr.flow_control() != FlowControl::Call && (start..end).contains(&instr.near_branch_target()) {
+            Kind::Inside(instr.near_branch_target())
+        } else if is_branch || relocated(at) {
+            Kind::Address
+        } else {
+            Kind::Number
+        };
+        Constant { at, size: offsets.immediate_size(), kind }
+    });
+    [displacement, immediate]
+}
+
+/// An x86 function: the hash with its numbers and the one without them, which go to `found`.
+/// Addresses are blanked in both, and padding is left out. With a least number of instructions,
+/// as the tables of library functions were built, only the first is made, and the padding and
+/// the offsets of branches inside the function count.
+fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64, min_instructions: Option<usize>, mut found: Option<&mut dyn FnMut(i128)>) -> Option<(u64, u64)> {
     let mut decoder = Decoder::with_ip(bits, bytes, start, DecoderOptions::NONE);
-
-    let mut hash = Hash::new();
+    let mut table = Hash::new();
     let mut instructions = 0;
-    // Without padding, a branch inside the function is told by which instruction it goes to,
-    // counted without the padding, since padding moves everything after it.
-    let unpadded: Vec<u64> = match min_instructions {
-        Some(_) => Vec::new(),
-        None => Decoder::with_ip(bits, bytes, start, DecoderOptions::NONE).into_iter().filter(|instr| !crate::x86::is_padding(instr)).map(|instr| instr.ip()).collect(),
-    };
-
+    let (mut body, mut shape) = (0, 0);
+    // A branch inside the function is told by which instruction it goes to, counted without the
+    // padding, since padding moves everything after it. Hashed last, once all are counted.
+    let (mut unpadded, mut targets) = (Vec::new(), Vec::new());
+    let mut instr = Instruction::default();
     while decoder.can_decode() {
         let offset = decoder.position();
-        let instr = decoder.decode();
+        decoder.decode_out(&mut instr);
         if instr.is_invalid() {
             return None;
         }
@@ -171,54 +207,55 @@ fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64,
             continue;
         }
         instructions += 1;
-        let offsets = decoder.get_constant_offsets(&instr);
-        let raw = &bytes[offset..offset + instr.len()];
-
-        // Which bytes of the instruction hold an address that moves between binaries.
-        let mut blank = [false; 16];
-        let mut mark = |at: usize, size: usize| blank[at..(at + size).min(16)].iter_mut().for_each(|b| *b = true);
-        let leaves = |target: u64| target < start || target >= end;
-        let mut keep = |at: usize, size: usize| {
-            if let Some(found) = found.as_deref_mut() {
-                found(raw[at..at + size].iter().rev().fold(0, |value, &byte| value << 8 | i128::from(byte)));
+        let length = instr.len();
+        let mut raw: [u8; 16] = bytes[offset..].first_chunk().copied().unwrap_or_else(|| std::array::from_fn(|index| bytes.get(offset + index).copied().unwrap_or(0)));
+        // An address takes four bytes, so an instruction of four holds one only in a branch.
+        let may_hold_address = length > 4 || is_near_branch(&instr);
+        let constants = if min_instructions.is_none() || may_hold_address { x86_constants(&decoder, &instr, pointer_slots, start, end) } else { [None, None] };
+        if min_instructions.is_some() {
+            for constant in constants.iter().flatten() {
+                if let Kind::Address = constant.kind {
+                    raw[constant.at..constant.at + constant.size].fill(0);
+                }
             }
-        };
-
-        if offsets.has_displacement() {
-            let at = offsets.displacement_offset();
-            let relocated = pointer_slots.contains_key(&(instr.ip() + at as u64));
-            if instr.is_ip_rel_memory_operand() || relocated || !numbers {
-                mark(at, offsets.displacement_size());
-            } else {
-                keep(at, offsets.displacement_size());
+            raw[..length].iter().for_each(|&byte| table.feed(byte));
+            continue;
+        }
+        unpadded.push(instr.ip());
+        let whole = u128::from_le_bytes(raw) & ((1 << (length * 8)) - 1);
+        let (mut in_body, mut in_shape) = (whole, whole);
+        for &Constant { at, size, ref kind } in constants.iter().flatten() {
+            let field = ((1 << (size * 8)) - 1) << (at * 8);
+            in_shape &= !field;
+            match kind {
+                Kind::Address => in_body &= !field,
+                &Kind::Inside(target) => {
+                    in_body &= !field;
+                    targets.push(target);
+                }
+                Kind::Number => {
+                    if let Some(found) = found.as_deref_mut() {
+                        found(((whole & field) >> (at * 8)) as i128);
+                    }
+                }
             }
         }
-        if offsets.has_immediate() {
-            let at = offsets.immediate_offset();
-            let is_branch = matches!(
-                instr.op0_kind(),
-                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
-            );
-            let relocated = pointer_slots.contains_key(&(instr.ip() + at as u64));
-            // A call or jump to somewhere else in the binary; branches within the function
-            // are relative and identical everywhere.
-            let external = is_branch && (instr.flow_control() == FlowControl::Call || leaves(instr.near_branch_target()));
-            let internal = is_branch && !external && min_instructions.is_none();
-            if relocated || external || internal || !numbers {
-                mark(at, offsets.immediate_size());
-            } else if !is_branch {
-                keep(at, offsets.immediate_size());
+        for (hash, kept) in [(&mut body, in_body), (&mut shape, in_shape)] {
+            feed(hash, kept as u64);
+            if length > 8 {
+                feed(hash, (kept >> 64) as u64);
             }
-            if internal {
-                let ordinal = unpadded.partition_point(|&ip| ip < instr.near_branch_target()) as u32;
-                ordinal.to_le_bytes().into_iter().for_each(|byte| hash.feed(byte));
-            }
-        }
-        for (index, &byte) in raw.iter().enumerate() {
-            hash.feed(if blank[index] { 0 } else { byte });
         }
     }
-    (instructions >= min_instructions.unwrap_or(0)).then_some(hash.0)
+    if let Some(least) = min_instructions {
+        return (instructions >= least).then_some((table.0, 0));
+    }
+    for target in targets {
+        let ordinal = unpadded.partition_point(|&ip| ip < target) as u64;
+        feed(&mut body, ordinal);
+        feed(&mut shape, ordinal);
+    }
+    Some((body, shape))
 }
 
 /// An AArch64 function, a word at a time. Blanked are the offsets of calls and of branches and
