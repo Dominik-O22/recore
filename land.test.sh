@@ -127,7 +127,7 @@ cat >check.sh <<'EOF'
 # What a run does is up to the files the change adds: one named `fails`, one that `costs` time
 # unless that was accepted, one whose name starts with `moves`, whose line says which count, by how
 # much and how much of it was lost, one that `meets` those and moves what its line says only beside
-# one, one that `loses` as many of a count as its
+# one, one that `forgets` to record what the run moved, one that `loses` as many of a count as its
 # first word says, which a line the change adds to bench/accepted-losses.txt may accept, one that
 # `breaks` a binary's analysis, which none accepts, one that `lowers` the budget and one that
 # `raises` it. Once, the owner of the branch named in $HUB/pushes pushes to it while the run is
@@ -204,10 +204,10 @@ moved="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/tar
 mkdir -p "$moved"
 mapfile -t moves < <(git diff --name-only "$against" HEAD -- 'moves*')
 [ ${#moves[@]} -eq 0 ] || ! adds meets || moves+=(meets)
-{
-  printf 'against\t%s\ncompared\t1\n' "$(git rev-parse "$against")"
+adds forgets || {
+  printf 'compared\t1\n'
   [ ${#moves[@]} -eq 0 ] || awk '{ by[$1] += $2; lost[$1] += $3 } END { for (count in by) print "corpus/recore\t" count "\t" by[count] "\t" lost[count] }' "${moves[@]}"
-} >"$moved/$(git rev-parse HEAD)"
+} >"$moved/$(git rev-parse HEAD).$(git rev-parse "$against")"
 passed="passed against ${against:0:12}"
 [ "$accepted" -eq 0 ] || passed+=", accepting 1 named loss"
 echo "$passed"
@@ -244,11 +244,11 @@ names() {
   git commit -qam "Name a loss"
   git push -q origin "change-$pr"
 }
-# scores: the run its author makes of the pull request just made, before it is queued. A quick one
-# leaves no status.
+# scores [base]: the run its author makes of the pull request just made, before it is queued. A
+# quick one leaves no status.
 scores() {
   git checkout -q "change-$pr"
-  ./check.sh --against origin/main >/dev/null
+  ./check.sh --against "${1:-origin/main}" >/dev/null
   rm "$HUB/status/$(git rev-parse HEAD)"
 }
 # A line that accepts the loss of one of `starts found` that a change of `loses` makes.
@@ -274,6 +274,56 @@ trains() { grep -l landing-train "$HUB"/pr/*/branch | wc -l; }
 on_main() { git --git-dir="$work/remote.git" show "main:$1" 2>/dev/null; }
 tried() { echo "ok: $case"; }
 
+case="what a run moved is read out of its reports"
+mkdir "$work/reports"
+cat >"$work/reports/a" <<'EOF'
+starts found   1 of 2, which is no comparison
+target/corpus/corpus/recore against base/corpus/corpus/recore
+  traded  starts found                    180 -> 180 (+0)
+            lost   3 in 2 binaries (a 2, b 1)
+            gained 3 in 1 binaries (c 3)
+            lost where the base read nothing   70 in 1 binaries (d 70)
+            gained where the base read nothing 50 in 1 binaries (d 50)
+  better  noreturn extra, uncorroborated  9 -> 4 (-5)
+            gained 5 in 1 binaries (a 5)
+target/corpus/corpus/recore-noframes against base/corpus/corpus/recore-noframes
+  no count changed
+EOF
+cat >"$work/reports/b" <<'EOF'
+target/corpus/raw/signatures against base/corpus/raw/signatures
+  parameter types compared in 10 functions, global types in 10 uses
+  left out for a timeout or after a lost worker, 1 in the base and 2 here
+  even    return types right             7 -> 7 (+0)
+            by function: 1 better, 1 worse (a 0x10)
+  better  global types right             7 -> 9 (+2)
+            gained 5 in 1 binaries (a 5)
+            lost   3 in 1 binaries (b 3)
+            by use of a global: 5 better, 2 worse (b 0x10, b 0x20)
+target/corpus/raw/signatures against base/corpus/raw/signatures
+30 accesses with a candidate compared, 0 left out in functions that timed out or came after a lost worker
+  right                            20 ->      21 (+1)
+  wrong                             5 ->       5 (+0)
+moved:
+        2 not seen -> right
+        1 right -> wrong
+EOF
+awk -f "$here/bench/moved.awk" "$work/reports/a" "$work/reports/b" >"$work/out"
+is "what it read" "$(tr '\t' '|' <"$work/out")" "compared|4
+corpus/recore|starts found by binary|0|3
+corpus/recore|starts found lost where the base read nothing|70|0
+corpus/recore|starts found gained where the base read nothing|50|0
+corpus/recore|noreturn extra, uncorroborated|-5|0
+raw/signatures|return types right|0|1
+raw/signatures|global types right|2|2
+raw/signatures|global types right by binary|0|3
+raw/signatures|right|1|0
+raw/signatures|not seen -> right|0|2
+raw/signatures|right -> wrong|0|1"
+echo "            mislaid 3 in 1 binaries (b 3)" >>"$work/reports/a"
+is "a line it does not know" "$(awk -f "$here/bench/moved.awk" "$work/reports/a" 2>&1 || echo "status $?")" "bench/moved.awk cannot read a line of corpus/recore-noframes:             mislaid 3 in 1 binaries (b 3)
+status 1"
+tried
+
 case="two changes land as one train, with one run"
 change one && a=$pr
 change two && b=$pr
@@ -289,7 +339,7 @@ tried
 
 case="a train whose run moved what its members moved alone lands, with one run"
 change moves-a "starts 2 1" && scores && a=$pr
-change moves-b "starts -1 1" && scores && b=$pr
+change moves-b "starts -1 1" && scores && scores HEAD && b=$pr
 change still && c=$pr
 before=$(runs)
 land "$a" "$b" "$c"
@@ -311,9 +361,36 @@ is "why" "$(grep -c "starts by +2 and not +0, with no run to go by for #$a " "$w
 is "the parents of the second's head, main merged into it" "$(git --git-dir="$work/remote.git" rev-list --parents -1 "change-$b" | wc -w)" 3
 tried
 
+case="a train whose run left no record lands one at a time"
+change forgets && a=$pr
+change recorded && b=$pr
+before=$(runs)
+land "$a" "$b"
+is "the exit status" "$status" 0
+is "the runs of check.sh" "$(($(runs) - before))" 3
+is "why" "$(grep -c "the run left no record of a comparison" "$work/out")" 1
+tried
+
+case="a train that moves a count lands one at a time when one member holds another's commits"
+change moves-e "starts 0 1" && scores && a=$pr
+change stacked && b=$pr
+git reset -q --hard "change-$a"
+echo stacked >stacked
+git add stacked
+git commit -qm "Add stacked"
+git push -qf origin "change-$b"
+scores
+before=$(runs)
+land "$a" "$b"
+is "the exit status" "$status" 0
+is "the states" "$(state "$a") $(state "$b")" "MERGED MERGED"
+is "the runs of check.sh" "$(($(runs) - before))" 3
+is "why" "$(grep -c "its members share commits" "$work/out")" 1
+tried
+
 # Where a train's members move a count otherwise than alone, and where they lose more of it than
 # alone behind the same total.
-for meets in "starts 1 0:starts by +3 and not +2" "starts 0 1:starts with 1 lost and not 0"; do
+for meets in "starts -1 0:starts by +1 and not +2" "starts 1 0:starts by +3 and not +2" "starts 0 1:starts with 1 lost and not 0"; do
   case="a train whose members together give ${meets#*:} lands one at a time"
   change "moves-${meets//[^0-9]/}" "starts 2 0" && scores && a=$pr
   change meets "${meets%:*}" && scores && b=$pr

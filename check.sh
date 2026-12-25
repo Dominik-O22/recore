@@ -437,37 +437,19 @@ fi
 # how many losses it passed with. A budget this run lowered is left to commit, and land.sh then
 # gives the commit this line as its status.
 passed="passed against ${against:0:12}"
-# What this commit moved, for land.sh, which lands changes together when they move together what each
-# moved alone: the base, how many comparisons there were, and of each count that moved, the run, the
-# count, by how much, and how much of it was lost, which a gain elsewhere can hide in the total.
-if [ -n "$mine" ] && [ -n "$against" ] && [ "$head" = "$(git rev-parse HEAD)" ]; then
+# What this commit moved from this base, for land.sh, which lands changes together when they move
+# together what each moved alone. A change with losses to accept lands alone, so it needs none.
+if [ -n "$mine" ] && [ -n "$against" ] && [ "$accepted" -eq 0 ] && [ "$head" = "$(git rev-parse HEAD)" ]; then
   moved="$(dirname "$shared")/moved"
   mkdir -p "$moved"
   reports=()
   for in in "${all[@]}"; do reports+=("target/corpus/$(basename "$in")"/*.report); done
-  awk -v OFS='\t' -v against="$against" '
-    function put(count, by, lost) { if (!(count in delta)) order[++n] = count; delta[count] += by; gone[count] += lost; said = 1 }
-    # A comparison in which a gain and a loss cancel can print neither.
-    function ended() { if (run != "" && !said) put(run OFS "a count that evened out", 0, 1) }
-    /^target\/corpus\/[^ ]+ against / { ended(); run = $1; sub("^target/corpus/", "", run); said = 0; compared++; next }
-    run == "" || /^[^ ]/ { next }
-    /^  no count changed$/ { said = 1; next }
-    / [0-9]+ -> +[0-9]+ \([+-][0-9]+\)$/ {
-      by = $NF; gsub(/[()+]/, "", by)
-      sub(/ +[0-9]+ -> +[0-9]+ \([^ ]*$/, ""); sub(/^ +/, ""); sub(/^(worse|better|traded|new|even) +/, "")
-      count = run OFS $0; put(count, by, 0); next
-    }
-    # An analysis says it by binary, and signatures by function too, which hides less.
-    run !~ /signatures$/ && /^ +lost +[0-9]+ in / { put(count, 0, $2); next }
-    / better, [0-9]+ worse/ { how = $0; sub(/ worse.*/, "", how); sub(/.* /, "", how); put(count, 0, how); next }
-    # Of the struct members, how many went from right to what else.
-    /^ +[0-9]+ right -> / { how = $1; sub(/^ +[0-9]+ /, ""); put(run OFS $0, 0, how) }
-    END {
-      ended()
-      print "against", against; print "compared", compared + 0
-      for (i = 1; i <= n; i++) if (delta[order[i]] || gone[order[i]]) print order[i], delta[order[i]], gone[order[i]]
-    }' "${reports[@]}" >"$moved/.$head.$$"
-  mv "$moved/.$head.$$" "$moved/$head"
+  if record="$(awk -f bench/moved.awk "${reports[@]}" </dev/null)"; then
+    echo "$record" >"$moved/.$head.$$"
+    mv "$moved/.$head.$$" "$moved/$head.$against"
+  else
+    echo "no record of what this commit moved, so it lands on a run of its own"
+  fi
   find "$moved" -type f -mtime +30 -delete
 fi
 [ "$accepted" -eq 0 ] || passed+=", accepting $accepted named loss$([ "$accepted" -eq 1 ] || echo es)"

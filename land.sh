@@ -206,25 +206,29 @@ green() {
 }
 
 # adds_up <head> <pr>...: whether the run on the train's head moved each count by what the runs on
-# its members' heads moved it by together, and lost no more of any. If not, $why says where. A run
-# says so for its member only against a main that its head holds: against a later one it also shows
-# what main did since. A member without such a run counts as one that moves nothing.
+# its members' heads moved it by together, and lost no more of any. If not, $why says where. A
+# member's run is the one against the main its head holds: another also shows what main did between.
+# A member without that run counts as one that moves nothing.
 adds_up() {
-  local joint="$moved/$1" pr own=() without='' off
+  local joint="$moved/$1.$base" pr own=() tips=() each=0 without='' record off
   shift
-  if [ ! -s "$joint" ] || [ "$(awk '$1 == "compared" { print $2; exit }' "$joint")" -eq 0 ]; then
+  if ! [[ "$(awk '$1 == "compared" { print $2 }' "$joint" 2>/dev/null)" =~ ^[1-9][0-9]*$ ]]; then
     why="the run left no record of a comparison"
     return 1
   fi
   for pr in "$@"; do
-    if [ -s "$moved/${heads[$pr]}" ] && git merge-base --is-ancestor "$(awk '{ print $2; exit }' "$moved/${heads[$pr]}")" "${heads[$pr]}" 2>/dev/null; then
-      own+=("$moved/${heads[$pr]}")
-    else
-      without+=" #$pr"
-    fi
+    record="$moved/${heads[$pr]}.$(git merge-base "$base" "${heads[$pr]}")"
+    if [ -s "$record" ]; then own+=("$record"); else without+=" #$pr"; fi
+    tips+=("${heads[$pr]}")
+    each=$((each + $(git rev-list --count "$base..${heads[$pr]}")))
   done
+  # What a commit in two members moved would count twice.
+  if [ "$(wc -l <"$joint")" -gt 1 ] && [ "$each" -ne "$(git rev-list --count "${tips[@]}" "^$base")" ]; then
+    why="the run moved a count, and its members share commits"
+    return 1
+  fi
   off="$(awk -F '\t' '
-    FNR <= 2 { next }
+    FNR == 1 { next }
     { count = $1 " " $2; seen[count] = 1 }
     FILENAME == ARGV[1] { by[count] = $3; lost[count] = $4; next }
     { sum[count] += $3; gone[count] += $4 }
@@ -233,7 +237,7 @@ adds_up() {
         if (by[count] + 0 != sum[count] + 0) printf "%s by %+d and not %+d\n", count, by[count], sum[count]
         else if (lost[count] + 0 > gone[count] + 0) printf "%s with %d lost and not %d\n", count, lost[count], gone[count]
       }
-    }' "$joint" "${own[@]}" | sort)"
+    }' "$joint" "${own[@]}" | sort)" || off="none that could be read"
   [ -n "$off" ] || return 0
   why="the run moved counts otherwise than its members' own runs do together, $(wc -l <<<"$off") of them, such as $(head -1 <<<"$off")${without:+, with no run to go by for$without}"
   return 1
