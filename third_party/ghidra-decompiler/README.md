@@ -85,7 +85,9 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `/* atomic with its load */` after the store. `ActionMarkExplicit::baseExplicit` in
   `cpp/coreaction.cc` gives the loaded value a variable unless it goes into the store alone:
   printed in place, a comparison of it with an earlier read of the same location would have the
-  same text on both sides. Marked with `recore:` comments.
+  same text on both sides. `Architecture::isAtomicLoadOfGlobal` keeps `RulePropagateCopy` in
+  `cpp/ruleaction.cc` and `Merge::mergeOpcode` and `Merge::mergeAdjacent` in `cpp/merge.cc` from
+  putting a global in the place of what was loaded from it. Marked with `recore:` comments.
 
 - `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
   `AncestorRealistic::enterNode`: a register that an idiom used, such as the status of an

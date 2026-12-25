@@ -337,6 +337,7 @@ void Merge::mergeOpcode(OpCode opc)
     for(iter=bl->beginOp();iter!=bl->endOp();++iter) {
       op = *iter;
       if (op->code() != opc) continue;
+      if (data.getArch()->isAtomicLoadOfGlobal(op)) continue;	// recore
       vn1 = op->getOut();
       if (!mergeTestBasic(vn1)) continue;
       for(int4 j=0;j<op->numInput();++j) {
@@ -1019,6 +1020,7 @@ void Merge::mergeAdjacent(void)
   for(oiter=data.beginOpAlive();oiter!=data.endOpAlive();++oiter) {
     op = *oiter;
     if (op->isCall()) continue;
+    if (data.getArch()->isAtomicLoadOfGlobal(op)) continue;	// recore
     vn1 = op->getOut();
     if (!mergeTestBasic(vn1)) continue;
     high_out = vn1->getHigh();

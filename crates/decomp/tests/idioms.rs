@@ -192,3 +192,9 @@ fn a_hypercall_gives_its_results() {
     let body = ["iVar1 = CallHyperVisor(0);", "uVar2 = smccc_result(1);", "if (iVar1 == 0) {", "return uVar2;", "}", "return 0xffffffffffffffea;", "}"];
     assert_eq!(c[4..], body);
 }
+
+#[test]
+fn what_an_atomic_operation_loads_from_a_global_has_a_variable() {
+    let c = decompiled("lock_global");
+    assert!(says(&c, "iVar1 = users;") && says(&c, "if (iVar1 == 0) {") && says(&c, "wait_for_lock(iVar1,"), "{c:#?}");
+}

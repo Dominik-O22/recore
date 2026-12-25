@@ -408,6 +408,28 @@
 	ret
 	.size hypercall, . - hypercall
 
+	// Like `queued_spin_lock` of a global.
+	function lock_global
+	adrp	x8, users
+	add	x8, x8, :lo12:users
+	mov	w10, wzr
+	mov	w11, #1
+	prfm	pstl1strm, [x8]
+1:	ldaxr	w0, [x8]
+	eor	w9, w0, w10
+	cbnz	w9, 2f
+	stxr	w9, w11, [x8]
+	cbnz	w9, 1b
+2:	cbnz	w0, 3f
+	ret
+3:	b	wait_for_lock
+	.size lock_global, . - lock_global
+
+	function wait_for_lock
+	str	w0, [x1]
+	ret
+	.size wait_for_lock, . - wait_for_lock
+
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps
 	.type cpu_hwcaps, %object
