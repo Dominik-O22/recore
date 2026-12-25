@@ -987,7 +987,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
                 // An entry point known only from layout or from the jump itself.
                 && matches!(
                     discovery.starts[target],
-                    Origin::Frame | Origin::TailCall | Origin::GapAligned | Origin::GapEndbr | Origin::Unreachable
+                    Origin::Frame | Origin::TailCall | Origin::GapAligned | Origin::GapEndbr | Origin::Unreachable | Origin::Symbol
                 )
                 && sources.iter().all(|&source| source == sources[0])
                 && behaves_like_fragment(by_start[target], by_start[&sources[0]])
