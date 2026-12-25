@@ -321,7 +321,7 @@
     "decompile": 1734510477,
     "lookups": 60823615,
     "dataflow": 7770443625,
-    "diff": 4418637
+    "diff": 4371086
   },
   "corpus/bin/fd__fd": {
     "analysis": 644521842,
