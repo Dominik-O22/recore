@@ -64,7 +64,7 @@
   },
   "corpus-armel/bin/deb__coreutils__expr": {
     "analysis": 15480006,
-    "again": 5614394,
+    "again": 5553812,
     "setup": 209539334,
     "decompile": 520197865,
     "lookups": 38849999,
@@ -321,7 +321,7 @@
     "decompile": 1693717882,
     "lookups": 60823615,
     "dataflow": 7770443625,
-    "diff": 4416370
+    "diff": 4370020
   },
   "corpus/bin/fd__fd": {
     "analysis": 644521842,
