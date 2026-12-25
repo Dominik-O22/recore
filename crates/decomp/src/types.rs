@@ -72,7 +72,7 @@ pub enum Type {
 }
 
 /// The kinds of type that have a name of their own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Named {
     Struct,
     Union,
@@ -142,6 +142,11 @@ pub struct Types {
     /// The named types so far, by name, with their kind and size. The engine knows a type by
     /// its name alone, so each name is given out once.
     names: HashMap<String, (TypeId, Named, u64)>,
+    /// The names made up for types whose own was given out, by that name, kind and size. The first
+    /// of a kind is there with size 0 too, for a declaration.
+    made_up: HashMap<(String, Named, u64), String>,
+    /// The number the next name made up from each name ends in.
+    next: HashMap<String, u32>,
 }
 
 /// The entries every table starts with: `void`, and eight bytes of which nothing is known.
@@ -157,7 +162,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, elsewhere: HashSet::new(), nameless: HashSet::new(), pointer, names }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, elsewhere: HashSet::new(), nameless: HashSet::new(), pointer, names, made_up: HashMap::new(), next: HashMap::new() }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
@@ -196,24 +201,31 @@ impl Types {
             };
             return (fresh(self, format!("{prefix}_{}", self.types.len())), true);
         }
-        let mut candidate = name.to_string();
-        for attempt in 2.. {
-            match self.names.get_mut(&candidate) {
-                None => return (fresh(self, candidate), true),
-                Some(&mut (id, found, known)) if found == kind && kind == Named::Typedef && known != TAKEN => return (id, false),
-                Some((id, found, known)) if *found == kind && (*known == size || size == 0) => return (*id, false),
-                Some((id, found, known)) if *found == kind && *known == 0 => {
-                    *known = size;
-                    let id = *id;
-                    if let Type::Composite { size: declared, .. } | Type::Enum { size: declared, .. } = &mut self.types[id as usize] {
-                        *declared = size;
-                    }
-                    return (id, true);
-                }
-                Some(_) => candidate = format!("{name}_{attempt}"),
-            }
+        let fits = |types: &Types, name: &str| types.names.get(name).is_none_or(|&(_, found, known)| found == kind && known != TAKEN && (kind == Named::Typedef || known == size || known == 0 || size == 0));
+        let mut given = name.to_string();
+        if !fits(self, name) {
+            let mut alike = [size, 0].into_iter().filter_map(|size| self.made_up.get(&(name.to_string(), kind, size)));
+            given = alike.find(|&alike| fits(self, alike)).cloned().unwrap_or_else(|| {
+                let next = self.next.entry(name.to_string()).or_insert(2);
+                let untaken = (*next..).find(|number| !self.names.contains_key(&format!("{name}_{number}"))).expect("a file has fewer names");
+                *next = untaken + 1;
+                format!("{name}_{untaken}")
+            });
+            self.made_up.entry((name.to_string(), kind, 0)).or_insert_with(|| given.clone());
+            self.made_up.insert((name.to_string(), kind, size), given.clone());
         }
-        unreachable!("the loop returns")
+        match self.names.get_mut(&given) {
+            None => (fresh(self, given), true),
+            Some((id, _, known)) if *known == 0 && size != 0 && kind != Named::Typedef => {
+                *known = size;
+                let id = *id;
+                if let Type::Composite { size: declared, .. } | Type::Enum { size: declared, .. } = &mut self.types[id as usize] {
+                    *declared = size;
+                }
+                (id, true)
+            }
+            Some((id, ..)) => (*id, false),
+        }
     }
 
     /// Fills in the fields of a struct or union [`Types::named`] handed out.
@@ -328,12 +340,10 @@ impl Types {
     /// next to one of another size this gets a name of its own, as in [`Types::named`].
     fn name(&mut self, id: TypeId, kind: Named, name: String, size: u64) {
         let (same, fresh) = self.named(kind, &name, size);
-        if !fresh {
-            self.types[id as usize] = Type::Alias(same);
-            return;
-        }
         let known = std::mem::replace(&mut self.types[id as usize], Type::Alias(same));
-        if let Type::Composite { fields, .. } = known {
+        if let Type::Composite { fields, .. } = known
+            && fresh
+        {
             self.set_fields(same, fields);
         }
     }

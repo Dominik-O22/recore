@@ -24,6 +24,7 @@ use recore::arguments::{Arguments, Registers, arguments, set_before};
 use recore::image::Machine;
 use recore::report::{Analysis, CallTarget};
 
+use crate::prototypes::{self, Platform};
 use crate::types::{Base, Function, Prototype, Type, TypeId, Types, UNKNOWN};
 
 /// The registers integer and pointer arguments arrive in.
@@ -59,13 +60,24 @@ pub enum Compiled {
 
 /// Has the parameters of a type of the kernel's that the BTF of the arm64 module `image` leaves
 /// open take four bytes, where the type may have eight and of all the functions that take one, some
-/// read it and none reads more than four. That is most often what the type has, since the upper
-/// half of the register is then anything, but code that tests one bit of a 64-bit number reads no
-/// more either. So the type itself stays as large as it may be, for the structs that hold one.
+/// read it and none reads more than four or hands it on to an import that does. That is most often
+/// what the type has, since the upper half of the register is then anything, but code that tests
+/// one bit of a 64-bit number reads no more either. So the type itself stays as large as it may be,
+/// for the structs that hold one.
 pub fn size_parameters(types: &mut Types, image: &Image, analysis: &Analysis) {
     if types.elsewhere.is_empty() || image.machine != Machine::Aarch64 {
         return;
     }
+    let platform = Platform::of(image);
+    // The registers a call passes an import 64 bits in.
+    let read_whole = |site: u64| {
+        let call = analysis.calls.binary_search_by_key(&site, |call| call.at).ok().map(|index| analysis.calls[index].target);
+        let Some(CallTarget::Import(slot)) = call else { return 0 };
+        image.import_slots.get(&slot).map_or(0, |name| {
+            let Some(whole) = prototypes::takes_whole(platform, name) else { return 0 };
+            whole.take(REGISTERS).enumerate().fold(0, |all, (register, is_whole)| all | Registers::from(is_whole) << register)
+        })
+    };
     // Whether a function reads four bytes of it, and whether one reads eight.
     let mut reads: HashMap<TypeId, (bool, bool)> = HashMap::new();
     for described in &types.functions {
@@ -76,13 +88,14 @@ pub fn size_parameters(types: &mut Types, image: &Image, analysis: &Analysis) {
             continue;
         }
         let own = arguments(image, analysis, described.addr, &analysis.functions[index].ranges);
+        let whole = own.handed_on.iter().fold(own.wide, |whole, call| whole | call.registers & read_whole(call.site));
         let mut register = 0;
         for &(_, kind) in &prototype.params {
             let Some(passed) = Passed::of(types, kind).filter(|_| register < REGISTERS) else { break };
             if is_open(kind) {
                 let seen = reads.entry(types.untypedef(kind)).or_default();
                 seen.0 |= own.read >> register & 1 == 1;
-                seen.1 |= own.wide >> register & 1 == 1;
+                seen.1 |= whole >> register & 1 == 1;
             }
             register += passed.registers;
         }
