@@ -23,11 +23,11 @@ use recore::program::parse_addr;
 use recore::report::CallTarget;
 use recore::thumb;
 use recore_machine::ops::{Code, compute, mask, signed};
-use recore_machine::x87;
+use recore_machine::{vex, wide, x87};
 use serde::Deserialize;
 use serde_json::json;
 
-use recore_lift::pcode::{CONST, REGISTER, Semantics, Space, Spaces, UNIQUE, Userop, Varnode};
+use recore_lift::pcode::{CONST, Op, REGISTER, Semantics, Space, Spaces, UNIQUE, Userop, Varnode};
 
 use crate::binary::Binary;
 use crate::tools::{addr_arg, inside, options, resolve_code, resolve_place, schema, seconds_arg, time_limits};
@@ -68,6 +68,11 @@ const UNIMPLEMENTED: &str = "the processor specification gives this instruction 
 /// What stops a run at an operand wider than the interpreter holds.
 fn too_wide(size: usize) -> String {
     format!("an operand of {size} bytes is not run")
+}
+
+/// Whether an operation runs on operands of more than 16 bytes, up to the 64 of a ZMM register.
+fn runs_wide(op: &Op) -> bool {
+    op.widest() <= 64 && (wide::applies(op.code) || matches!(op.code, Code::Load | Code::Store))
 }
 
 /// One instruction: its length and what it does.
@@ -655,6 +660,10 @@ impl<'a> Emulator<'a> {
         while let Some(op) = ops.get(index) {
             let here = index;
             index += 1;
+            if op.widest() > 16 && runs_wide(op) {
+                self.execute_wide(op)?;
+                continue;
+            }
             match op.code {
                 Code::Branch | Code::CBranch => {
                     if op.code == Code::CBranch && self.get(op.inputs[1])? == 0 {
@@ -687,6 +696,9 @@ impl<'a> Emulator<'a> {
                 }
                 Code::CallOther => match &op.userop {
                     Userop::Sse(sse) => {
+                        if sse.approximated() {
+                            self.note_once("the run took an approximate reciprocal or reciprocal square root as the exact one, which a processor's is within 1 part in 2,730 of".into());
+                        }
                         let mut inputs = Vec::with_capacity(op.inputs.len());
                         for &input in &op.inputs {
                             inputs.push(self.get(input)?);
@@ -696,6 +708,7 @@ impl<'a> Emulator<'a> {
                             self.put(out, sse.run(out.size, &inputs))?;
                         }
                     }
+                    &Userop::Vex(vex) => self.execute_vex(op, vex)?,
                     Userop::Harmless => {}
                     Userop::Other(name) => return Err(userop_stop(name)),
                 },
@@ -718,6 +731,64 @@ impl<'a> Emulator<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// A place of up to 64 bytes.
+    fn get_wide(&mut self, place: Varnode) -> wide::Value {
+        let mut value = [0; 64];
+        if place.space == CONST {
+            value[..8].copy_from_slice(&place.offset.to_le_bytes());
+        } else {
+            let bytes = self.memory.peek(&self.binary.program.image, place.space, place.offset, place.size);
+            value[..place.size].copy_from_slice(&bytes);
+        }
+        value
+    }
+
+    fn put_wide(&mut self, space: Space, addr: u64, bytes: &[u8]) {
+        for (index, &byte) in bytes.iter().enumerate() {
+            self.memory.write_byte(&self.binary.program.image, space, addr.wrapping_add(index as u64), byte, true);
+        }
+    }
+
+    /// Runs an operation on operands of more than 16 bytes, one that [`runs_wide`].
+    fn execute_wide(&mut self, op: &Op) -> Result<(), String> {
+        match (op.code, op.out) {
+            (Code::Load, Some(out)) => {
+                let addr = self.get(op.inputs[0])? as u64;
+                for at in (0..out.size).step_by(16) {
+                    let size = (out.size - at).min(16);
+                    let value = self.memory.read(&self.binary.program.image, op.space, addr.wrapping_add(at as u64), size);
+                    self.put(Varnode { offset: out.offset + at as u64, size, ..out }, value)?;
+                }
+            }
+            (Code::Store, _) => {
+                let addr = self.get(op.inputs[0])? as u64;
+                let value = self.get_wide(op.inputs[1]);
+                self.put_wide(op.space, addr, &value[..op.inputs[1].size]);
+            }
+            (code, Some(out)) => {
+                let inputs: Vec<(wide::Value, usize)> = op.inputs.iter().map(|&input| (self.get_wide(input), input.size)).collect();
+                self.put_wide(out.space, out.offset, &wide::compute(code, out.size, &inputs)[..out.size]);
+            }
+            (code, None) => return Err(format!("{code:?} with no output")),
+        }
+        Ok(())
+    }
+
+    /// Runs an AVX operation. One that writes a register clears what lies above it in the ZMM
+    /// register, which the specification leaves out where the shift count is an immediate.
+    fn execute_vex(&mut self, op: &Op, vex: vex::Op) -> Result<(), String> {
+        if op.widest() > 64 {
+            return Err(too_wide(op.widest()));
+        }
+        let inputs: Vec<wide::Value> = op.inputs.iter().map(|&input| self.get_wide(input)).collect();
+        // `Userop::parse` gives an operation of `vex` only where there is an output.
+        if let Some(out) = op.out {
+            let written = if out.space == REGISTER { 64 } else { out.size };
+            self.put_wide(out.space, out.offset, &vex.run(out.size, &inputs)[..written]);
+        }
+        Ok(())
     }
 
     /// The `n`th argument of a call that is about to be made, or of a tail call that has been.

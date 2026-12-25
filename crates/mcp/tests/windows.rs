@@ -127,11 +127,23 @@ fn functions() -> Vec<(&'static str, Vec<u8>)> {
             "mmx",
             vec![0x0f, 0x6f, 0x44, 0x24, 0x04, 0x0f, 0x6f, 0x4c, 0x24, 0x0c, 0x0f, 0xed, 0xc1, 0x0f, 0xe0, 0xc1, 0x0f, 0x70, 0xc0, 0x1b, 0x0f, 0x7e, 0xc0, 0x0f, 0x77, RET],
         ),
+        // MOVD MM0, [ESP+4]; PFRSQRT MM1, MM0; MOVQ MM2, MM1; PFMUL MM1, MM1; PFRSQIT1 MM1, MM0;
+        // PFRCPIT2 MM1, MM2; PFMUL MM0, MM1; MOVD EAX, MM0; FEMMS: a square root, as a game takes
+        // it on an AMD processor.
+        (
+            "amd_sqrt",
+            vec![0x0f, 0x6e, 0x44, 0x24, 0x04, 0x0f, 0x0f, 0xc8, 0x97, 0x0f, 0x6f, 0xd1, 0x0f, 0x0f, 0xc9, 0xb4, 0x0f, 0x0f, 0xc8, 0xa7, 0x0f, 0x0f, 0xca, 0xb6, 0x0f, 0x0f, 0xc1, 0xb4, 0x0f, 0x7e, 0xc0, 0x0f, 0x0e, RET],
+        ),
+        // MOVQ XMM0, [ESP+4]; MOVQ XMM1, [ESP+12]; PALIGNR XMM0, XMM1, 14; MOVD EAX, XMM0.
+        ("align", vec![0xf3, 0x0f, 0x7e, 0x44, 0x24, 0x04, 0xf3, 0x0f, 0x7e, 0x4c, 0x24, 0x0c, 0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x0e, 0x66, 0x0f, 0x7e, 0xc0, RET]),
+        // VPCMPEQD YMM0, YMM0, YMM0; VPSRLD XMM0, XMM0, 31, which clears the upper half of YMM0;
+        // VEXTRACTI128 XMM1, YMM0, 1; VPADDD XMM0, XMM1, XMM0; VMOVD EAX, XMM0.
+        ("upper", vec![0xc5, 0xfd, 0x76, 0xc0, 0xc5, 0xf9, 0x72, 0xd0, 0x1f, 0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x01, 0xc5, 0xf1, 0xfe, 0xc0, 0xc5, 0xf9, 0x7e, 0xc0, RET]),
         // WAIT; NOP; FSTCW [GLOBAL], which begins with the byte of a WAIT; RET.
         ("waits", [&[0x9b, 0x90, 0x9b, 0xd9, 0x3d][..], &le(GLOBAL), &[RET]].concat()),
-        // FEMMS, an AMD instruction the run has no meaning for, and a function that calls it.
-        ("femms", vec![0x0f, 0x0e, RET]),
-        ("calls_femms", vec![0x90, 0xe8, 0xf7, 0xff, 0xff, 0xff, RET]),
+        // RDTSC, which the run has no answer for, and a function that calls it.
+        ("rdtsc", vec![0x0f, 0x31, RET]),
+        ("calls_rdtsc", vec![0x90, 0xe8, 0xf7, 0xff, 0xff, 0xff, RET]),
     ]
 }
 
@@ -431,13 +443,19 @@ fn an_sse_instruction_the_specification_leaves_named_runs() {
     // 0x1336, 0x8000, 0x7fff, 0x7fff, byte averages with the second rounded up, words reversed.
     let mmx = program.run("mmx", json!({ "args": [0x8000_1234u32, 0x7fff_0001u32, 0x8000_0102u32, 0x0001_7fffu32] }));
     assert_eq!(returned(&mmx), "0x7fff4080", "{mmx}");
+    // The low word of the first register, above two bytes of the second.
+    assert_eq!(returned(&program.run("align", json!({ "args": [0x1122_3344, 0, -1, -1] }))), "0x33440000");
+    assert_eq!(returned(&program.run("upper", json!({}))), "0x1");
+    let root = program.run("amd_sqrt", json!({ "args": ["f32:2.25"] }));
+    assert_eq!(returned(&root), format!("{:#x}", 1.5f32.to_bits()));
+    assert!(root.contains("the run took an approximate reciprocal or reciprocal square root as the exact one"), "{root}");
 }
 
 #[test]
 fn coverage_lists_what_a_run_would_stop_on_without_running() {
     let mut program = Program::new();
     let whole = program.client.tool("run", json!({ "path": program.path, "coverage": true })).unwrap();
-    assert!(whole.contains(&format!("  FEMMS: the processor operation FastExitMediaState is not run, 1 at {}\n", program.addr("femms"))), "{whole}");
+    assert!(whole.contains(&format!("  RDTSC: the processor operation rdtsc is not run, 1 at {}\n", program.addr("rdtsc"))), "{whole}");
     let spread = program.run("spread", json!({ "coverage": true }));
     assert_eq!(spread, format!("run executes all 4 instructions of {}, and every import they call has a stand-in\n", program.addr("spread")));
     let waits = program.run("waits", json!({ "coverage": true }));
@@ -445,9 +463,9 @@ fn coverage_lists_what_a_run_would_stop_on_without_running() {
     let files = program.run("system", json!({ "coverage": true }));
     assert_eq!(files, format!("run executes all 29 instructions of {}, and every import they call has a stand-in\n", program.addr("system")));
     // What a function calls is covered too, from an address anywhere in it.
-    let inside = format!("{:#x}", u64::from_str_radix(&program.addr("calls_femms")[2..], 16).unwrap() + 1);
+    let inside = format!("{:#x}", u64::from_str_radix(&program.addr("calls_rdtsc")[2..], 16).unwrap() + 1);
     let called = program.client.tool("run", json!({ "path": program.path, "function": inside, "coverage": true })).unwrap();
-    assert_eq!(called, format!("a run stops on 1 of the 5 instructions of {inside} and the functions it reaches, 2 in all, if it reaches them:\n  FEMMS: the processor operation FastExitMediaState is not run, 1 at {}\n", program.addr("femms")));
+    assert_eq!(called, format!("a run stops on 1 of the 5 instructions of {inside} and the functions it reaches, 2 in all, if it reaches them:\n  RDTSC: the processor operation rdtsc is not run, 1 at {}\n", program.addr("rdtsc")));
     let clock = program.run("clock", json!({ "coverage": true }));
     assert!(clock.contains("  the run called GetTickCount, which answers only with `ticks`, 1 at "), "{clock}");
 }

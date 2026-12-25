@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use recore_machine::ops::Code;
-use recore_machine::{sse, x87};
+use recore_machine::{sse, vex, x87};
 
 /// A place in one of the processor's spaces: the registers, the memory, the temporaries an
 /// instruction's operations pass between them, or the constants operations take.
@@ -56,12 +56,21 @@ pub struct Op {
     pub userop: Userop,
 }
 
+impl Op {
+    /// The size in bytes of its largest operand.
+    pub fn widest(&self) -> usize {
+        self.out.iter().chain(&self.inputs).map(|place| place.size).max().unwrap_or(0)
+    }
+}
+
 /// What a CALLOTHER does, resolved from the name of its processor operation when the instruction
 /// is lifted: what a run does there and what `coverage` reports agree by being read from here.
 #[derive(Clone, Debug)]
 pub enum Userop {
     /// One of the MMX and SSE operations of [`sse`].
     Sse(sse::Op),
+    /// One of the AVX operations of [`vex`].
+    Vex(vex::Op),
     /// Nothing a function can observe: see `HARMLESS`.
     Harmless,
     /// Any other operation, by name: a run stops at it, and the lifter runs a few.
@@ -70,8 +79,9 @@ pub enum Userop {
 
 impl Userop {
     fn parse(name: &str, has_out: bool) -> Userop {
-        match sse::Op::parse(name) {
-            Some(op) if has_out => Userop::Sse(op),
+        match (sse::Op::parse(name), vex::Op::parse(name)) {
+            (Some(op), _) if has_out => Userop::Sse(op),
+            (_, Some(op)) if has_out => Userop::Vex(op),
             _ if HARMLESS.iter().any(|harmless| harmless.eq_ignore_ascii_case(name)) => Userop::Harmless,
             _ => Userop::Other(name.into()),
         }
@@ -80,9 +90,11 @@ impl Userop {
 
 /// Processor operations that change nothing a function can observe, as the specifications name
 /// them, compared without regard to case. `setISAMode` tells a decompiler which instruction set
-/// a branch goes to, and a Cortex-M has one.
+/// a branch goes to, and a Cortex-M has one. `FastExitMediaState` is `FEMMS`, which frees the MMX
+/// registers for the x87.
 const HARMLESS: &[&str] = &[
     "setISAMode", "lock", "unlock", "nop", "sev", "SendEvent", "Yield", "Hint_Prefetch", "DataMemoryBarrier", "DataSynchronizationBarrier", "InstructionSynchronizationBarrier",
+    "FastExitMediaState",
 ];
 
 pub enum Semantics {
@@ -130,7 +142,10 @@ pub fn parse_op(spaces: &mut Spaces, line: &str) -> Result<Op> {
         }
     }
     if code == Code::CallOther {
-        op.userop = Userop::parse(userop, out.is_some());
+        op.userop = match Userop::parse(userop, out.is_some()) {
+            Userop::Sse(sse) => Userop::Sse(sse.reading(op.inputs.get(1).map_or(0, |source| source.size))),
+            other => other,
+        };
     }
     Ok(op)
 }

@@ -12,19 +12,19 @@ use recore_lift::pcode::{Op, Spaces, Userop, parse_op};
 use recore_machine::ops::Code;
 use recore_machine::x87;
 
-use super::{UNIMPLEMENTED, abi, import_stop, too_wide, userop_stop};
+use super::{UNIMPLEMENTED, abi, import_stop, runs_wide, too_wide, userop_stop};
 use crate::binary::Binary;
 use crate::tools::resolve_place;
 
 /// Why a run that reaches `op` stops there, if it does, as the run says it.
 fn stops_on(op: &Op) -> Option<String> {
-    let widest = op.out.iter().chain(&op.inputs).map(|place| place.size).max().unwrap_or(0);
     match (op.code, &op.userop) {
         (Code::CallOther, Userop::Other(name)) => Some(userop_stop(name)),
+        (Code::CallOther, Userop::Vex(_)) if op.widest() <= 64 => None,
         // A harmless operation reads none of its operands.
         (Code::CallOther, Userop::Harmless) => None,
         (Code::Unimplemented, _) => Some(UNIMPLEMENTED.into()),
-        _ if widest > 16 => Some(too_wide(widest)),
+        _ if op.widest() > 16 && !runs_wide(op) => Some(too_wide(op.widest())),
         _ => None,
     }
 }
