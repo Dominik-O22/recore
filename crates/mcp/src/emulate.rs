@@ -163,20 +163,33 @@ fn abi(image: &Image) -> Result<Abi> {
 }
 
 /// The C library functions [`Emulator::stand_in`] runs, by their names without leading underscores
-/// or a `_chk` suffix, and those whose call ends a run.
+/// or a `_chk` suffix, and those that end the program, whose call ends a run. A function that
+/// throws or jumps is not among them, since the program goes on elsewhere.
 const STAND_INS: &[&str] = &["memcpy", "memmove", "memset", "memcmp", "strncmp", "strcmp", "strlen", "strcpy", "abs", "malloc", "calloc", "free"];
-const ENDS_RUN: &[&str] = &["abort", "exit", "Exit", "stack_chk_fail", "assert_fail"];
+const ENDS_RUN: &[&str] = &[
+    "abort", "exit", "Exit", "quick_exit", "stack_chk_fail", "fortify_fail", "chk_fail", "assert_fail", "assert_perror_fail", "assert_rtn", "err", "errx", "verr", "verrx", "cxa_pure_virtual", "ZSt9terminatev",
+    "ZSt21__glibcxx_assert_failPKciS0_S0_", "ExitProcess", "FatalExit", "RaiseFailFastException", "report_gsfailure", "invalid_parameter_noinfo_noreturn",
+];
+
+/// The name of a C library function without leading underscores or a `_chk` suffix.
+fn plain_name(name: &str) -> &str {
+    name.trim_start_matches('_').trim_end_matches("_chk")
+}
+
+/// Whether the import `name` ends the program it is called in.
+fn ends_run(name: &str) -> bool {
+    ENDS_RUN.contains(&plain_name(name))
+}
 
 /// Why a call to the import `name` stops a run, if it does: on Windows, with `ticks` given or not.
 fn import_stop(name: &str, windows: bool, ticks: bool) -> Option<String> {
-    let plain = name.trim_start_matches('_').trim_end_matches("_chk");
-    if ENDS_RUN.contains(&plain) {
+    if ends_run(name) {
         return Some(format!("the run called {name}"));
     }
     if name == "GetTickCount" && windows && !ticks {
         return Some(format!("the run called {name}, which answers only with `ticks`"));
     }
-    if STAND_INS.contains(&plain) || windows && windows::STAND_INS.contains(&name) {
+    if STAND_INS.contains(&plain_name(name)) || windows && windows::STAND_INS.contains(&name) {
         return None;
     }
     Some(format!("the run called {name}, an import with no stand-in"))
@@ -845,7 +858,7 @@ impl<'a> Emulator<'a> {
         if let Some(why) = import_stop(name, self.abi.windows, self.ticks.is_some()) {
             return Err(why);
         }
-        let plain = name.trim_start_matches('_').trim_end_matches("_chk");
+        let plain = plain_name(name);
         let value = match plain {
             "memcpy" | "memmove" => {
                 let (to, from, len) = (self.argument(0, tail)?, self.argument(1, tail)?, self.argument(2, tail)?);
@@ -1256,6 +1269,7 @@ options! {
         addr: Option<String> = schema::addr("Instead of `function`: exactly where the run starts, such as code inside a function that the analysis did not tell apart"),
         #[serde(default)]
         coverage: bool = json!({ "type": "boolean", "description": "Run nothing, and list what a run would stop on: the instructions it cannot run and the calls to imports with no stand-in, in `function` and every function it calls, or in the whole binary without `function`. A path that never reaches them still runs; calls through pointers are not followed, and `skip`, `ticks` and `args` are not read. x86 and x86-64 only." }),
+        limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most lines of each list of `coverage` (default {}).", coverage::LINES) }),
         #[serde(default)]
         args: Vec<Given> = json!({ "type": "array", "items": { "type": ["integer", "string"] }, "description": "The arguments in order, as the platform's calling convention passes them. A number, decimal or hex as 0x1f; `f32:1.5` or `f64:1.5` for a float, passed where the platform passes floats (the stack on x86-32, XMM registers on x86-64, d0 to d7 on AArch64); `hex:4142` for bytes put in memory and passed by their address; `str:text` for a string with its end; `buf:16` for 16 zero bytes. Buffers are shown as the function left them." }),
         #[serde(default)]
@@ -1381,8 +1395,10 @@ pub fn run(binary: &mut Binary, args: Run) -> Result<String> {
     if args.coverage {
         ensure!(args.addr.is_none(), "`coverage` reads whole functions: give it `function`, or neither for the whole binary, and not `addr`");
         time_limits(binary, args.timeout, None)?;
-        return coverage::coverage(binary, args.function.as_deref());
+        ensure!(args.limit != Some(0), "`limit` is at least 1");
+        return coverage::coverage(binary, args.function.as_deref(), args.limit);
     }
+    ensure!(args.limit.is_none(), "`limit` is how many lines `coverage` shows, and this run has no `coverage`");
     ensure!(args.bits != Some(0), "`bits` is at least 1");
     let entry = match (&args.function, &args.addr) {
         (Some(function), None) => resolve_code(binary, function)?,

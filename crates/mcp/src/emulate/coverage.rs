@@ -12,9 +12,9 @@ use recore_lift::pcode::{Op, Spaces, Userop, parse_op};
 use recore_machine::ops::Code;
 use recore_machine::x87;
 
-use super::{UNIMPLEMENTED, abi, import_stop, runs_wide, too_wide, userop_stop};
+use super::{UNIMPLEMENTED, abi, ends_run, import_stop, runs_wide, too_wide, userop_stop};
 use crate::binary::Binary;
-use crate::tools::resolve_place;
+use crate::tools::{cut, resolve_place};
 
 /// Why a run that reaches `op` stops there, if it does, as the run says it.
 fn stops_on(op: &Op) -> Option<String> {
@@ -28,6 +28,9 @@ fn stops_on(op: &Op) -> Option<String> {
         _ => None,
     }
 }
+
+/// What a run stops on and why, to how many times the code has it and the first of them.
+type Found = BTreeMap<(String, String), (usize, u64)>;
 
 /// Instructions that are the same but for their displacement and their wide immediate, which the
 /// processor specification decodes to the same operations.
@@ -97,9 +100,9 @@ impl Encodings {
         Ok(Encoding { len: instruction.len, mnemonic: mnemonic.to_string(), why, count: 0, first: addr })
     }
 
-    /// Mnemonic and why, to how many instructions a run stops on and the first of them.
-    fn stopping(self) -> BTreeMap<(String, String), (usize, u64)> {
-        let mut stopping = BTreeMap::new();
+    /// The instructions a run stops on, by mnemonic.
+    fn stopping(self) -> Found {
+        let mut stopping = Found::new();
         for encoding in self.found {
             let Some(why) = encoding.why else { continue };
             let (count, first) = stopping.entry((encoding.mnemonic, why)).or_insert((0, encoding.first));
@@ -133,8 +136,8 @@ fn encoding(bytes: &[u8], bits: u32) -> Option<(u128, u64)> {
     Some((u128::from_le_bytes(key), len as u64))
 }
 
-/// Lines of each part of a `coverage` answer, the most frequent first.
-const COVERAGE_LINES: usize = 40;
+/// Lines of each part of a `coverage` answer unless the caller sets `limit`, the most frequent first.
+pub(super) const LINES: usize = 40;
 
 /// What a run of `function` would stop on, in it and in every function it calls, or in the whole
 /// binary without one: the instructions it cannot run and the imports it has no stand-in for.
@@ -142,7 +145,7 @@ const COVERAGE_LINES: usize = 40;
 /// still runs. Calls through pointers are not followed, and `skip`, `ticks` and `args` are not
 /// read. Only x86 code is read: decoding a function's whole span on ARM decodes its literal pools
 /// too, which can switch the decoder between ARM and Thumb for the rest of the session.
-pub(super) fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<String> {
+pub(super) fn coverage(binary: &mut Binary, function: Option<&str>, limit: Option<usize>) -> Result<String> {
     let program = &binary.program;
     ensure!(matches!(program.image.machine, Machine::X86 | Machine::X86_64), "`coverage` reads x86 and x86-64 code only");
     let mut functions: BTreeSet<u64> = BTreeSet::new();
@@ -188,13 +191,14 @@ pub(super) fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<St
     }
     // What a call stops on, from the merged ranges so that a shared exit counts once.
     let windows = abi(&program.image)?.windows;
-    let mut imports: BTreeMap<(String, String), (usize, u64)> = BTreeMap::new();
+    let (mut imports, mut ends) = (Found::new(), Found::new());
     for &(start, end) in &merged {
         for call in &program.analysis.calls[program.analysis.calls.partition_point(|call| call.at < start)..program.analysis.calls.partition_point(|call| call.at < end)] {
             let CallTarget::Import(slot) = call.target else { continue };
             let Some(name) = program.image.import_slots.get(&slot) else { continue };
             if let Some(why) = import_stop(name, windows, false) {
-                imports.entry((name.clone(), why)).or_insert((0, call.at)).0 += 1;
+                let found = if ends_run(name) { &mut ends } else { &mut imports };
+                found.entry((name.clone(), why)).or_insert((0, call.at)).0 += 1;
             }
         }
     }
@@ -219,32 +223,31 @@ pub(super) fn coverage(binary: &mut Binary, function: Option<&str>) -> Result<St
     if unread > 0 {
         writeln!(out, "the request ran out of time with {unread} of {ranges} stretches of code unread, so the instructions below are of the others; a longer `timeout` reads more, and `function` reads less")?;
     }
-    if instructions.is_empty() && imports.is_empty() {
-        writeln!(out, "run executes all {lifted} instructions of {scope}, and every import they call has a stand-in")?;
-        return Ok(out);
-    }
-    // An instruction's line starts with its mnemonic; what a call stops on names the import.
-    let part = |out: &mut String, found: BTreeMap<(String, String), (usize, u64)>, head: String, named: bool| -> Result<()> {
-        if found.is_empty() {
-            return Ok(());
-        }
-        writeln!(out, "{head}")?;
-        let mut found: Vec<_> = found.into_iter().collect();
-        found.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
-        for ((what, why), (count, first)) in found.iter().take(COVERAGE_LINES) {
-            let what = if named { String::new() } else { format!("{what}: ") };
-            writeln!(out, "  {what}{why}, {count} at {first:#x}{}", if *count > 1 { " and elsewhere" } else { "" })?;
-        }
-        if found.len() > COVERAGE_LINES {
-            writeln!(out, "  and {} more", found.len() - COVERAGE_LINES)?;
+    let limit = limit.unwrap_or(LINES);
+    // The heading of each part, and its lines, the most frequent first.
+    let part = |out: &mut String, head: String, found: &Found, line: fn(&str, &str) -> String| -> Result<()> {
+        writeln!(out, "{head}{}:", cut(limit.min(found.len()), found.len(), "kinds ", "a larger `limit` shows more"))?;
+        let mut found: Vec<_> = found.iter().collect();
+        found.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
+        for ((what, why), (count, first)) in found.into_iter().take(limit) {
+            writeln!(out, "  {}, {count} at {first:#x}{}", line(what, why), if *count > 1 { " and elsewhere" } else { "" })?;
         }
         Ok(())
     };
-    let stopping: usize = instructions.values().map(|&(count, _)| count).sum();
-    let calls: usize = imports.values().map(|&(count, _)| count).sum();
-    let calls = if calls == 1 { "1 call".to_string() } else { format!("{calls} calls") };
-    let imports_head = if instructions.is_empty() { format!("a run of the {lifted} instructions of {scope} stops on {calls} to imports, if it reaches them:") } else { format!("and on {calls} to imports, if it reaches them:") };
-    part(&mut out, instructions, format!("a run stops on {stopping} of the {lifted} instructions of {scope}, if it reaches them:"), false)?;
-    part(&mut out, imports, imports_head, true)?;
+    let total = |found: &Found| found.values().map(|&(count, _)| count).sum::<usize>();
+    let calls = |found: &Found| if total(found) == 1 { "1 call".to_string() } else { format!("{} calls", total(found)) };
+    if !instructions.is_empty() {
+        part(&mut out, format!("a run stops on {} of the {lifted} instructions of {scope}, if it reaches them", total(&instructions)), &instructions, |mnemonic, why| format!("{mnemonic}: {why}"))?;
+    }
+    if !imports.is_empty() {
+        let lead = if instructions.is_empty() { format!("a run of the {lifted} instructions of {scope} stops") } else { "and".into() };
+        part(&mut out, format!("{lead} on {} to imports with no stand-in, if it reaches them", calls(&imports)), &imports, |_, why| why.to_string())?;
+    }
+    if instructions.is_empty() && imports.is_empty() {
+        writeln!(out, "run executes all {lifted} instructions of {scope}, and every import they call has a stand-in{}", if ends.is_empty() { "" } else { " or ends the program" })?;
+    }
+    if !ends.is_empty() {
+        part(&mut out, format!("{} to imports that end the program, where a run ends too", calls(&ends)), &ends, |name, _| name.to_string())?;
+    }
     Ok(out)
 }

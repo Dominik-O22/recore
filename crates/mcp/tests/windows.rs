@@ -20,7 +20,7 @@ const IMPORTS: [(&str, &[&str]); 2] = [
         "KERNEL32.dll",
         &[
             "GetLastError", "SetLastError", "TlsAlloc", "TlsGetValue", "TlsSetValue", "GetCurrentThreadId", "HeapAlloc", "HeapFree", "InitializeCriticalSection", "EnterCriticalSection",
-            "LeaveCriticalSection", "DeleteCriticalSection", "GetModuleHandleA", "GetTickCount",
+            "LeaveCriticalSection", "DeleteCriticalSection", "GetModuleHandleA", "GetTickCount", "ExitProcess", "Sleep",
         ],
     ),
     ("VERSION.dll", &["GetFileVersionInfoSizeA", "GetFileVersionInfoA", "VerQueryValueA"]),
@@ -112,6 +112,8 @@ fn functions() -> Vec<(&'static str, Vec<u8>)> {
         ("init", [push(NAME), call("GetModuleHandleA"), call("TlsAlloc"), store_eax(SAVED_INDEX), push(0x77), vec![0x50], call("TlsSetValue"), vec![RET]].concat()),
         ("saved", [push_from(SAVED_INDEX), call("TlsGetValue"), vec![RET]].concat()),
         ("clock", [call("GetTickCount"), vec![RET]].concat()),
+        // Two imports with no stand-in, a clock, and the end of the program.
+        ("stops", [push(1), call("Sleep"), push(1), call("Sleep"), call("GetTickCount"), push(0), call("ExitProcess"), vec![RET]].concat()),
         // MOV EAX, 7; PUSH 1; CALL inner, which comes next; RET.
         ("outer", vec![0xb8, 7, 0, 0, 0, 0x6a, 1, 0xe8, 1, 0, 0, 0, RET]),
         // MOV [GLOBAL], 0x99; MOV EAX, 9; RET 4.
@@ -468,4 +470,17 @@ fn coverage_lists_what_a_run_would_stop_on_without_running() {
     assert_eq!(called, format!("a run stops on 1 of the 5 instructions of {inside} and the functions it reaches, 2 in all, if it reaches them:\n  RDTSC: the processor operation rdtsc is not run, 1 at {}\n", program.addr("rdtsc")));
     let clock = program.run("clock", json!({ "coverage": true }));
     assert!(clock.contains("  the run called GetTickCount, which answers only with `ticks`, 1 at "), "{clock}");
+}
+
+#[test]
+fn coverage_shows_as_many_lines_as_asked_and_sets_apart_the_calls_that_end_the_program() {
+    let mut program = Program::new();
+    let stops = program.addr("stops");
+    let at = |offset: u64| format!("{:#x}", u64::from_str_radix(&stops[2..], 16).unwrap() + offset);
+    let ends = format!("1 call to imports that end the program, where a run ends too:\n  ExitProcess, 1 at {}\n", at(33));
+    let head = format!("a run of the 8 instructions of {stops} stops on 3 calls to imports with no stand-in, if it reaches them");
+    let sleep = format!("  the run called Sleep, an import with no stand-in, 2 at {} and elsewhere\n", at(5));
+    let clock = format!("  the run called GetTickCount, which answers only with `ticks`, 1 at {}\n", at(22));
+    assert_eq!(program.run("stops", json!({ "coverage": true })), format!("{head}:\n{sleep}{clock}{ends}"));
+    assert_eq!(program.run("stops", json!({ "coverage": true, "limit": 1 })), format!("{head} (1 of 2 kinds shown; a larger `limit` shows more):\n{sleep}{ends}"));
 }
