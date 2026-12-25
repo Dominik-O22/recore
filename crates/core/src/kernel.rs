@@ -23,7 +23,7 @@ use rustc_hash::FxHashSet;
 use crate::analysis::merge;
 use crate::arch::{Arch, Flow};
 use crate::arm64::{Arm64, Insn, State};
-use crate::image::{Image, Machine, Section};
+use crate::image::{Bug, Image, Machine, Section};
 
 /// `struct jump_entry` with absolute pointers: the label's instruction, where it jumps, its key.
 const JUMP_ENTRY: u64 = 24;
@@ -36,9 +36,11 @@ const RELATIVE_JUMP_ENTRY: usize = 16;
 const ALT_INSTR: usize = 12;
 
 /// The sizes of `struct bug_entry` with relative pointers, as arm64 and x86-64 build it. Each
-/// opens with the offset of the trap from the entry and ends with flags; built with
-/// `CONFIG_DEBUG_BUGVERBOSE`, the file name's offset and the line come between.
-const BUG_ENTRIES: [usize; 2] = [12, 8];
+/// opens with the offset of the trap from the entry, and has flags of 16 bits at the offset given
+/// here; built with `CONFIG_DEBUG_BUGVERBOSE`, the file name's offset and the line come between.
+const BUG_ENTRIES: [(usize, usize); 2] = [(12, 10), (8, 4)];
+/// `BUGFLAG_WARNING`, the flag of a `WARN()`, after whose trap the kernel goes on.
+const WARNING: u8 = 1;
 
 /// Reads the tables an ELF or raw `image` has into what the analysis reads: drops the pointers
 /// `__jump_table` relocates from `relative_targets`, and sets `jump_labels`, `patched_code`,
@@ -128,9 +130,9 @@ fn alternatives(image: &Image) -> (Ranges, Ranges) {
     (merge(originals), replacements)
 }
 
-/// The traps `__bug_table` lists, sorted. Of the layouts, the one where every entry finds a trap
-/// is the table's.
-fn bug_traps(image: &Image) -> Vec<u64> {
+/// The traps `__bug_table` lists and what wrote each, sorted. Of the layouts, the one where every
+/// entry finds a trap is the table's.
+fn bug_traps(image: &Image) -> Vec<(u64, Bug)> {
     let Some(table) = section(image, "__bug_table") else { return Vec::new() };
     let is_trap = |addr: u64| {
         let bytes = image.bytes_from(addr).unwrap_or_default();
@@ -142,12 +144,17 @@ fn bug_traps(image: &Image) -> Vec<u64> {
             _ => false,
         }
     };
-    let read = |size: usize| -> Option<Vec<u64>> {
+    let read = |(size, flags): (usize, usize)| -> Option<Vec<(u64, Bug)>> {
         if !table.data.len().is_multiple_of(size) {
             return None;
         }
         let entries = table.data.chunks_exact(size).enumerate();
-        entries.map(|(index, entry)| Some(pointer(table.addr + (index * size) as u64, entry)).filter(|&trap| is_trap(trap))).collect()
+        entries
+            .map(|(index, entry)| {
+                let trap = pointer(table.addr + (index * size) as u64, entry);
+                is_trap(trap).then_some((trap, if entry[flags] & WARNING != 0 { Bug::Warn } else { Bug::Bug }))
+            })
+            .collect()
     };
     let mut traps = BUG_ENTRIES.into_iter().find_map(read).unwrap_or_default();
     traps.sort_unstable();
@@ -491,7 +498,7 @@ mod tests {
         let entry = |trap: u64, at: u64, flags: u16| [&(trap.wrapping_sub(at) as i32).to_le_bytes()[..], &[0; 6], &flags.to_le_bytes()].concat();
         let table = [entry(warns + 4, TABLE, 1), entry(bugs + 4, TABLE + 12, 0)].concat();
         let image = module(&code, "__bug_table", table, Vec::new());
-        assert_eq!(image.bug_traps, vec![warns + 4, bugs + 4]);
+        assert_eq!(image.bug_traps, vec![(warns + 4, Bug::Warn), (bugs + 4, Bug::Bug)]);
         let noreturn: Vec<u64> = crate::analyze(&image).functions.iter().filter(|f| f.noreturn && [warned, failed, fatal].contains(&f.addr)).map(|f| f.addr).collect();
         assert_eq!(noreturn, vec![fatal]);
     }

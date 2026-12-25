@@ -66,6 +66,23 @@ const uint32_t RD_BAD_DATA = 4;        // flow ran into bytes that do not decode
 const uint32_t RD_UNIMPLEMENTED = 8;  // flow hit an instruction without p-code semantics
 const uint32_t RD_RETURNS_VALUE = 16;
 
+// The kinds of rd_fold.
+enum : uint32_t {
+  RD_FOLD_READS,
+  RD_FOLD_ATOMIC_LOAD,
+  RD_FOLD_ATOMIC_STORE,
+  RD_FOLD_OPENS_USER_ACCESS,
+  RD_FOLD_CLOSES_USER_ACCESS,
+  RD_FOLD_LEFT_OVER,
+  RD_FOLD_STACK_CANARY,
+  RD_FOLD_STACK_CANARY_CHECK,
+  RD_FOLD_BUG,
+  RD_FOLD_WARN,
+  RD_FOLD_CFI_FAILURE,
+  RD_FOLD_TRAP,
+  RD_FOLD_UBSAN_TRAP,
+};
+
 // Pointers stay valid until the next call on the same session.
 struct RdDecompiled {
   const char *c_text;
@@ -216,6 +233,23 @@ class SectionImage : public LoadImage {
   // the others do not: see rd_runs_on.
   bool functions_run_on = false;
   set<uint64_t> runs_on;
+  // Whether any instruction is folded: see rd_fold.
+  bool folds = false;
+  // Instructions of an idiom, each with the word to read in its place.
+  unordered_map<uint64_t, uint32_t> reads_as;
+  // Instructions that read as one of OPERATIONS, and the index the engine knows the first by.
+  unordered_map<uint64_t, pair<uint4, uint32_t>> operations;
+  uint4 first_operation = 0;
+  // The loads and the stores that atomic operations are made of.
+  unordered_set<uint64_t> atomic_loads, atomic_stores;
+  // The registers that instructions of an idiom leave without a value of the program's.
+  unordered_map<uint64_t, uint32_t> left_over;
+  // The loads of the canary and the checks of it, each with the register that holds it.
+  unordered_map<uint64_t, uint32_t> canary_loads, canary_checks;
+  // The addresses that `reads_as` is decoded at: those of its instructions with this bit turned
+  // over, where no image has code. The engine keeps what it decoded by address, and the listing
+  // shows the instruction that is there.
+  static constexpr uint64_t ASIDE = (uint64_t)1 << 62;
 
   SectionImage(const string &lang, const RdSection *secs, size_t count)
       : LoadImage("recore"), language(lang) {
@@ -276,6 +310,14 @@ class SectionImage : public LoadImage {
   void loadFill(uint1 *ptr, int4 size, const Address &addr) override {
     uintb cur = addr.getOffset();
     int4 done = 0;
+    if (!reads_as.empty()) {
+      auto word = reads_as.find(cur ^ ASIDE);
+      if (word != reads_as.end() && find(cur) == nullptr) {
+        memset(ptr, 0, size);
+        for (int4 i = 0; i < min(size, 4); ++i) ptr[i] = (uint1)(word->second >> 8 * i);
+        return;
+      }
+    }
     while (done < size && addr.getSpace() == space) {
       uintb room;
       uintb from = kept(cur, room);
@@ -340,6 +382,27 @@ class Retargeted : public PcodeEmit {
   }
 };
 
+// Hands on the p-code of an instruction decoded elsewhere as that of the one at `at`.
+class Placed : public PcodeEmit {
+  PcodeEmit &out;
+  const Address &at;
+
+ public:
+  Placed(PcodeEmit &o, const Address &a) : out(o), at(a) {}
+  void dump(const Address &from, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+    // A branch goes as far from here as it does from there.
+    if (opc == CPUI_BRANCH && vars[0].space == at.getSpace()) vars[0].offset += at.getOffset() - from.getOffset();
+    out.dump(at, opc, outvar, vars, isize);
+  }
+};
+
+// The operations an idiom can read as, which come after the processor's own. The last two are
+// not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
+// The other sets a register that an idiom leaves without a value of the program's: see
+// AncestorRealistic::enterNode.
+static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "BUG", "WARN", "cfi_failure", "__builtin_trap", "__builtin_ubsantrap", "atomic_load", "left_over"};
+enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, BUG, WARN, CFI_FAILURE, TRAP, UBSAN_TRAP, ATOMIC_LOAD, LEFT_OVER };
+
 // The translator, which decodes what the image lets the function being decompiled see.
 class SectionSleigh : public Sleigh {
   const SectionImage &image;
@@ -347,9 +410,45 @@ class SectionSleigh : public Sleigh {
  public:
   SectionSleigh(SectionImage *img, ContextDatabase *context) : Sleigh(img, context), image(*img) {}
 
+  void getUserOpNames(vector<string> &names) const override {
+    Sleigh::getUserOpNames(names);
+    names.insert(names.end(), begin(OPERATIONS), end(OPERATIONS));
+  }
+
   int4 oneInstruction(PcodeEmit &emit, const Address &addr) const override {
     uintb at = addr.getOffset();
     if (image.hidden(at)) throw BadDataError("The instruction is the entry of another function");
+    if (image.folds && image.current != ~(uint64_t)0) {
+      auto operation = image.operations.find(at);
+      if (operation != image.operations.end()) {
+        uint4 index = operation->second.first;
+        VarnodeData in[] = {{getConstantSpace(), image.first_operation + index, 4}, {getConstantSpace(), operation->second.second, 4}};
+        emit.dump(addr, CPUI_CALLOTHER, nullptr, in, index == UBSAN_TRAP ? 2 : 1);
+        if (index != ATOMIC_LOAD) return 4;
+      }
+      // One of OPERATIONS that gives a register its value.
+      auto gives = [&](uint4 operation, uint32_t reg) {
+        VarnodeData value = getRegister("x" + to_string(reg));
+        VarnodeData index = {getConstantSpace(), image.first_operation + operation, 4};
+        emit.dump(addr, CPUI_CALLOTHER, &value, &index, 1);
+        return 4;
+      };
+      auto left = image.left_over.find(at);
+      if (left != image.left_over.end()) return gives(LEFT_OVER, left->second);
+      auto canary = image.canary_loads.find(at);
+      if (canary != image.canary_loads.end()) return gives(STACK_CANARY, canary->second);
+      auto check = image.canary_checks.find(at);
+      if (check != image.canary_checks.end()) {
+        VarnodeData in[] = {{getConstantSpace(), image.first_operation + STACK_CANARY_CHECK, 4}, getRegister("x" + to_string(check->second))};
+        emit.dump(addr, CPUI_CALLOTHER, nullptr, in, 2);
+        // What the slot held is no argument of the next call and no result.
+        return check->second < 8 ? gives(LEFT_OVER, check->second) : 4;
+      }
+      if (image.reads_as.count(at) != 0) {
+        Placed placed(emit, addr);
+        return Sleigh::oneInstruction(placed, Address(addr.getSpace(), at ^ SectionImage::ASIDE));
+      }
+    }
     bool runs_on = image.functions_run_on || image.runs_on.count(image.current) != 0;
     if (image.mirrors.empty() && image.redirects.empty() && image.switch_calls.empty() && image.data_after.empty() && !runs_on)
       return Sleigh::oneInstruction(emit, addr);
@@ -569,6 +668,134 @@ static bool names_once(const Datatype *type, set<string> &names, UnnamedWalk &le
   return true;
 }
 
+// The address of bytes that `vn` always holds, or none. `reader` may put it in memory whose type
+// nothing tells: then it is one in `strings`, where Go keeps only text.
+static Address constant_bytes(const Architecture *arch, const Varnode *vn, const PcodeOp *reader, const pair<uintb, uintb> &strings) {
+  while (vn->isWritten() && (vn->getDef()->code() == CPUI_COPY || vn->getDef()->code() == CPUI_CAST)) vn = vn->getDef()->getIn(0);
+  if (vn->getType()->getMetatype() == TYPE_UNKNOWN) {
+    const bool text = vn->isConstant() && vn->getOffset() >= strings.first && vn->getOffset() < strings.second;
+    if (!text || reader == nullptr || reader->code() != CPUI_STORE) return Address();
+  } else {
+    if (vn->getType()->getMetatype() != TYPE_PTR) return Address();
+    const Datatype *bytes = ((const TypePointer *)vn->getType())->getPtrTo();
+    if (bytes->getMetatype() == TYPE_ARRAY) bytes = ((const TypeArray *)bytes)->getBase();
+    if (bytes->getSize() != 1) return Address();
+  }
+  // The address of a symbol is a place past the start of its space.
+  if (vn->isWritten() && vn->getDef()->code() == CPUI_PTRSUB && vn->getDef()->getIn(0)->isConstant()) vn = vn->getDef()->getIn(1);
+  return vn->isConstant() ? Address(arch->getDefaultDataSpace(), vn->getOffset()) : Address();
+}
+
+// Whether two values are computed the same way, as the same element of an array is found again for each
+// of its members. The engine's `functionalEquality` looks at one operation only.
+static bool same_value(const Varnode *one, const Varnode *other, int depth) {
+  if (one == other) return true;
+  if (one->isConstant() && other->isConstant()) return one->getOffset() == other->getOffset();
+  if (depth == 0 || !one->isWritten() || !other->isWritten()) return false;
+  const PcodeOp *made = one->getDef(), *again = other->getDef();
+  if (made->code() != again->code() || made->isMarker() || made->isCall() || made->code() == CPUI_LOAD || made->numInput() != again->numInput()) return false;
+  for (int4 i = 0; i < made->numInput(); ++i)
+    if (!same_value(made->getIn(i), again->getIn(i), depth - 1)) return false;
+  return true;
+}
+
+// The constant that goes to the word after the one `op` puts `vn` in: in memory, in a struct or among
+// the arguments of a call. Or 0.
+static uintb set_beside(const PcodeOp *op, const Varnode *vn) {
+  if (op->isCall()) {
+    // `memequal` takes two pointers before the length.
+    for (int4 next = op->getSlot(vn) + 1; next < op->numInput(); ++next)
+      if (op->getIn(next)->isConstant()) return op->getIn(next)->getOffset();
+    return 0;
+  }
+  const int4 value = op->code() == CPUI_STORE ? 2 : 0;
+  if ((op->code() != CPUI_STORE && op->code() != CPUI_COPY) || op->getIn(value) != vn) return 0;
+  // A pointer without the constants added to it, and their sum.
+  auto place = [](const Varnode *at) {
+    uintb offset = 0;
+    while (const PcodeOp *def = at->getDef()) {
+      if ((def->code() == CPUI_INT_ADD || def->code() == CPUI_PTRSUB) && def->getIn(1)->isConstant()) offset += def->getIn(1)->getOffset();
+      else if (def->code() == CPUI_PTRADD && def->getIn(1)->isConstant()) offset += def->getIn(1)->getOffset() * def->getIn(2)->getOffset();
+      else if (def->code() != CPUI_COPY && def->code() != CPUI_CAST) break;
+      at = def->getIn(0);
+    }
+    return make_pair(at, offset);
+  };
+  const uintb word = vn->getSize();
+  auto after = [&](const PcodeOp *other) {
+    if (other->code() != op->code() || !other->getIn(value)->isConstant()) return false;
+    if (value == 2) {
+      auto here = place(op->getIn(1)), there = place(other->getIn(1));
+      return there.second == here.second + word && same_value(here.first, there.first, 4);
+    }
+    // Registers lie side by side too, whatever they hold.
+    const Varnode *out = op->getOut();
+    return (out->isAddrTied() || out->isProtoPartial()) && other->getOut()->getAddr() == out->getAddr() + word;
+  };
+  // The last one before `op`, or else the first one after it. A write barrier may lie between. The
+  // two are near each other, and a function that fills a table has blocks of thousands of operations.
+  const int near = 200;
+  const auto last_before = [&](const BlockBasic *block, list<PcodeOp *>::const_iterator at) -> uintb {
+    for (int left = near; left > 0 && at != block->beginOp(); --left)
+      if (after(*--at)) return (*at)->getIn(value)->getOffset();
+    return 0;
+  };
+  const BlockBasic *block = op->getParent();
+  if (uintb length = last_before(block, op->getBasicIter())) return length;
+  list<PcodeOp *>::const_iterator at = op->getBasicIter();
+  for (int left = near; left > 0 && at != block->endOp(); --left, ++at)
+    if (after(*at)) return (*at)->getIn(value)->getOffset();
+  const FlowBlock *before = block->getImmedDom();
+  if (before == nullptr || before->getType() != FlowBlock::t_basic) return 0;
+  return last_before((const BlockBasic *)before, ((const BlockBasic *)before)->endOp());
+}
+
+static bool has_go_convention(const Funcdata *fd) {
+  return fd->getFuncProto().hasModel() && fd->getFuncProto().getModelName() == "golang";
+}
+
+// Finds the bytes of a string constant that has no end but its length: `vn` is a struct of both, or
+// the pointer, with the length beside it where `reader` puts it.
+static bool counted_string(const Architecture *arch, const Varnode *vn, const PcodeOp *reader, const pair<uintb, uintb> &strings, Address &at, int4 &size) {
+  const PcodeOp *def = vn->getDef();
+  // Code of C in the program has strings that end in zero.
+  const PcodeOp *user = reader != nullptr ? reader : def;
+  if (user == nullptr) return false;
+  if (!has_go_convention(user->getParent()->getFuncdata())) return false;
+  const bool joined = def != nullptr && (def->code() == CPUI_PIECE || def->code() == CPUI_INT_ZEXT);
+  uintb length = 0;
+  if (joined) {
+    const Datatype *type = vn->getType();
+    if (type->getMetatype() != TYPE_STRUCT || type->numDepend() != 2 || !def->getIn(0)->isConstant()) return false;
+    const Datatype *pointer = type->getDepend(0);
+    if (pointer->getMetatype() != TYPE_PTR || ((const TypePointer *)pointer)->getPtrTo()->getSize() != 1 || type->getSize() != 2 * pointer->getSize()) return false;
+    length = def->getIn(0)->getOffset();
+    // Both halves of the empty string are zero.
+    vn = def->getIn(def->numInput() - 1);
+    if (length == 0 && vn->isConstant() && vn->getOffset() == 0) {
+      size = 0;
+      return true;
+    }
+  } else if (reader == nullptr || (!vn->isConstant() && !vn->isImplied()) || vn->getSize() != (int4)arch->getDefaultDataSpace()->getAddrSize()) {
+    return false;
+  }
+  at = constant_bytes(arch, vn, reader, strings);
+  if (at.isInvalid() || !arch->symboltab->getGlobalScope()->isReadOnly(at, 1, Address())) return false;
+  if (!joined) length = set_beside(reader, vn);
+  // As long as the engine prints a string that ends in zero.
+  if (length == 0 || length > 2048) return false;
+  size = length;
+  vector<uint1> bytes(size);
+  try {
+    arch->loader->loadFill(bytes.data(), size, at);
+  } catch (const DataUnavailError &) {
+    return false;
+  }
+  for (int4 i = 0, skip = 1; i < size; i += skip)
+    if (StringManager::getCodepoint(bytes.data() + i, size - i, 1, false, skip) < 0) return false;
+  return true;
+}
+
 class SectionArchitecture : public SleighArchitecture {
   SectionImage *image;  // owned by Architecture::loader once buildLoader has run
 
@@ -593,6 +820,11 @@ class SectionArchitecture : public SleighArchitecture {
     Architecture::postSpecFile();
     image->space = getDefaultCodeSpace();
     image->constant = translate->getConstantSpace();
+    image->first_operation = userops.getOp(OPERATIONS[0])->getIndex();
+    // A number, as what the function loaded was: without a type, more arrays take the slot in.
+    Datatype *canary = types->getBase(8, TYPE_UINT);
+    userops.registerOp(new DatatypeUserOp(OPERATIONS[STACK_CANARY], this, image->first_operation + STACK_CANARY, canary));
+    userops.registerOp(new DatatypeUserOp(OPERATIONS[STACK_CANARY_CHECK], this, image->first_operation + STACK_CANARY_CHECK, types->getTypeVoid(), canary));
     image->assist_place = {translate->getUniqueSpace(), translate->getUniqueStart(Translate::RUNTIME_RETURN_LOCATION), image->space->getAddrSize()};
   }
 
@@ -600,13 +832,45 @@ class SectionArchitecture : public SleighArchitecture {
   SectionArchitecture(SectionImage *img, ostream *errs)
       : SleighArchitecture("recore", img->language, errs), image(img) {}
 
+  // Adds the prototypes of a <specextensions> document, which the engine itself reads only along with
+  // the compiler spec.
+  void add_prototypes(const Element *extensions) {
+    XmlDecode decoder(this, extensions);
+    uint4 id = decoder.openElement(ELEM_SPECEXTENSIONS);
+    while (decoder.peekElement() != 0) decodeProto(decoder);
+    decoder.closeElement(id);
+  }
+
   // ~SleighArchitecture forgets the translator instead of freeing it, so the session does.
   const Translate *translator() const { return translate; }
+
+  // The addresses of the text of Go's strings, from the first to the one after the last.
+  pair<uintb, uintb> go_strings;
 
   // What the session does when the engine starts typing a function: see `recover_structs`.
   std::function<void(Funcdata &)> start_types;
   void startTypes(Funcdata &data) override {
     if (start_types) start_types(data);
+  }
+
+  bool isAtomicLoad(const PcodeOp *op) const override {
+    return image->folds && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
+  }
+  bool runsOtherCode(const PcodeOp *op) const override {
+    uintb operation = op->getIn(0)->getOffset() - image->first_operation;
+    return image->folds && operation >= STACK_CANARY_CHECK && operation <= UBSAN_TRAP;
+  }
+  bool neverReturns(const PcodeOp *op) const override {
+    uintb operation = op->getIn(0)->getOffset() - image->first_operation;
+    return image->folds && (operation == BUG || operation == TRAP || operation == UBSAN_TRAP);
+  }
+  bool isLeftOver(const PcodeOp *op) const override {
+    return image->folds && op->getIn(0)->getOffset() == image->first_operation + LEFT_OVER;
+  }
+  bool isAtomicStore(const PcodeOp *op) const override {
+    if (!image->folds || image->atomic_stores.count(op->getAddr().getOffset()) == 0) return false;
+    // A copy into a register that the engine placed here is no store.
+    return op->code() == CPUI_STORE || (op->getOut() != nullptr && op->getOut()->isAddrTied());
   }
 
   // What the session does when a function's own code shows no value returned: see
@@ -644,6 +908,7 @@ class SectionArchitecture : public SleighArchitecture {
 
   // The names to print in front of a call's arguments: see `argument_names`.
   std::function<vector<string>(const FuncCallSpecs &)> argument_names;
+  bool countedString(const Varnode *vn, const PcodeOp *reader, Address &at, int4 &size) override { return counted_string(this, vn, reader, go_strings, at, size); }
   vector<string> argumentNames(const FuncCallSpecs &call) override {
     return argument_names ? argument_names(call) : vector<string>();
   }
@@ -1070,6 +1335,44 @@ static bool takes_float(const vector<Datatype *> &arguments) {
   return any_of(arguments.begin(), arguments.end(), [](Datatype *type) { return type->getMetatype() == TYPE_FLOAT; });
 }
 
+// Gives the slot of the canary a variable of its own where the engine made it an element of an array
+// or a member of a structure below it. Returns whether it did, which shows once the function is
+// decompiled again.
+static bool part_canary(const SectionImage &image, Funcdata *fd) {
+  if (!image.folds || image.canary_loads.empty()) return false;
+  ScopeLocal *scope = fd->getScopeLocal();
+  bool changed = false;
+  for (auto it = fd->beginOp(CPUI_CALLOTHER); it != fd->endOp(CPUI_CALLOTHER); ++it) {
+    const Varnode *canary = (*it)->getOut();
+    if ((*it)->isDead() || canary == nullptr || (*it)->getIn(0)->getOffset() != image.first_operation + STACK_CANARY) continue;
+    // The variable it is stored in, which a cast can come before.
+    HighVariable *high = canary->getHigh();
+    const PcodeOp *use = canary->loneDescend();
+    if (use != nullptr && (use->code() == CPUI_CAST || use->code() == CPUI_COPY)) high = use->getOut()->getHigh();
+    for (int4 i = 0; i < high->numInstances(); ++i) {
+      Address at = high->getInstance(i)->getAddr();
+      if (at.getSpace() != scope->getSpaceId()) continue;
+      SymbolEntry *entry = scope->findContainer(at, 1, Address());
+      if (entry == nullptr || entry->getSize() == canary->getSize() || entry->getSymbol()->isTypeLocked()) continue;
+      scope->removeSymbol(entry->getSymbol());
+      entry = scope->addSymbol("", fd->getArch()->types->getBase(8, TYPE_UINT), at, Address());
+      scope->setAttribute(entry->getSymbol(), Varnode::typelock);
+      changed = true;
+      break;
+    }
+  }
+  return changed;
+}
+
+// Whether the function uses what an idiom left in a register, which is no value of the program's: it
+// can return that on one way out and on another what a function it ends with a jump to returns.
+static bool uses_left_over(const SectionImage &image, Funcdata *fd) {
+  if (!image.folds || image.left_over.empty()) return false;
+  return any_of(fd->beginOp(CPUI_CALLOTHER), fd->endOp(CPUI_CALLOTHER), [&](const PcodeOp *op) {
+    return !op->isDead() && op->getOut() != nullptr && op->getIn(0)->getOffset() == image.first_operation + LEFT_OVER && !op->getOut()->hasNoDescend();
+  });
+}
+
 // Gives each call that passes a printf format to a function taking a variable number of
 // arguments the arguments its format asks for, where the call was recovered with another
 // number. The engine decides what a call passes from the registers and stack around it, and
@@ -1352,6 +1655,21 @@ static Symbol *local_at(Funcdata *fd, const string &place) {
   return symbol != nullptr && symbol->getScope() == scope ? symbol : nullptr;
 }
 
+// Keeps what stands in for an idiom without being part of the program out of the C: the marks
+// before atomic loads, and what an idiom leaves in a register, whose variable gets no name, so that
+// the printer declares none.
+static void hide_folded(const SectionImage &image, Funcdata *fd) {
+  if (!image.folds) return;
+  for (auto it = fd->beginOp(CPUI_CALLOTHER); it != fd->endOp(CPUI_CALLOTHER); ++it) {
+    PcodeOp *op = *it;
+    uintb operation = op->getIn(0)->getOffset();
+    if (operation != image.first_operation + ATOMIC_LOAD && operation != image.first_operation + LEFT_OVER) continue;
+    fd->opMarkNonPrinting(op);
+    HighVariable *left = op->getOut() == nullptr ? nullptr : op->getOut()->getHigh();
+    if (left != nullptr && left->numInstances() == 1 && left->getSymbol() != nullptr) fd->getScopeLocal()->renameSymbol(left->getSymbol(), "");
+  }
+}
+
 // Gives the variables of a decompiled function the names rd_name_local recorded, then lists
 // every variable under the name it now has.
 static string name_locals(RdSession *session, uint64_t addr, Funcdata *fd) {
@@ -1367,7 +1685,7 @@ static string name_locals(RdSession *session, uint64_t addr, Funcdata *fd) {
   for (MapIterator it = scope->begin(); it != scope->end(); ++it) {
     const MapEntry *entry = *it;
     const Symbol *symbol = entry->getSymbol();
-    if (is_variable(symbol) && symbol->getFirstWholeMap() == entry)
+    if (is_variable(symbol) && !symbol->getName().empty() && symbol->getFirstWholeMap() == entry)
       out << symbol->getName() << '\t' << local_place(entry) << '\n';
   }
   return out.str();
@@ -1853,6 +2171,53 @@ void rd_functions_run_on(RdSession *session, int on) { session->image->functions
 // Says the same of the function at `function` alone: it comes back from a call into the start
 // of the next function, as hand-written x86 code such as MSVC's `cos` does.
 void rd_runs_on(RdSession *session, uint64_t function) { session->image->runs_on.insert(function); }
+
+// Says what stands in for the instruction at `addr` in the C: `word` in its place,
+// or by `kind` one of OPERATIONS. The listing shows the instruction that is there.
+void rd_fold(RdSession *session, uint64_t addr, uint32_t kind, uint32_t word) {
+  SectionImage &image = *session->image;
+  image.folds = true;
+  switch (kind) {
+    case RD_FOLD_ATOMIC_LOAD:
+      image.atomic_loads.insert(addr);
+      image.operations[addr] = {ATOMIC_LOAD, 0};
+      return;
+    case RD_FOLD_OPENS_USER_ACCESS:
+      image.operations[addr] = {OPENS_USER_ACCESS, 0};
+      return;
+    case RD_FOLD_CLOSES_USER_ACCESS:
+      image.operations[addr] = {CLOSES_USER_ACCESS, 0};
+      return;
+    case RD_FOLD_ATOMIC_STORE:
+      image.atomic_stores.insert(addr);
+      break;
+    case RD_FOLD_LEFT_OVER:
+      image.left_over[addr] = word;
+      return;
+    case RD_FOLD_STACK_CANARY:
+      image.canary_loads[addr] = word;
+      return;
+    case RD_FOLD_STACK_CANARY_CHECK:
+      image.canary_checks[addr] = word;
+      return;
+    case RD_FOLD_BUG:
+      image.operations[addr] = {BUG, 0};
+      return;
+    case RD_FOLD_WARN:
+      image.operations[addr] = {WARN, 0};
+      return;
+    case RD_FOLD_CFI_FAILURE:
+      image.operations[addr] = {CFI_FAILURE, 0};
+      return;
+    case RD_FOLD_TRAP:
+      image.operations[addr] = {TRAP, 0};
+      return;
+    case RD_FOLD_UBSAN_TRAP:
+      image.operations[addr] = {UBSAN_TRAP, word};
+      return;
+  }
+  image.reads_as[addr] = word;
+}
 
 // Says that the convention returns a result in the register it passes the first argument in.
 void rd_result_in_first_argument(RdSession *session, int shared) { session->result_in_first_argument = shared != 0; }
@@ -2983,6 +3348,20 @@ void rd_pushes_scratch_register(RdSession *session, int on) { session->pushes_sc
 // `int` at one call, a stale register is split from its other uses.
 void rd_variadic_on_stack(RdSession *session, int on) { session->variadic_on_stack = on != 0; }
 
+// Says that Go's compiler built the program. Its strings are a pointer and a length, with no zero at
+// their end: see `counted_string`. `conventions` is the file of its calling conventions, which only
+// such a session pays to read, or null for a processor that has none.
+int rd_set_go(RdSession *session, const char *conventions, char *err, size_t errlen) {
+  lock_guard<mutex> guard(xml_lock);
+  return guarded(err, errlen, [&] {
+    session->arch->counts_strings = true;
+    if (conventions == nullptr) return;
+    session->arch->add_prototypes(session->store.openDocument(conventions)->getRoot());
+    // Every function of the program has it.
+    session->arch->getModel("golang")->setPrintInDecl(false);
+  });
+}
+
 // Puts a note on an instruction of `function`. The C of the function prints it as a comment
 // where that instruction's code is, if the instruction has any left after simplification.
 int rd_add_comment(RdSession *session, uint64_t function, uint64_t addr, const char *text, char *err,
@@ -3206,6 +3585,7 @@ static Datatype *decode_type(Architecture *arch, const Element *element) {
 static void decode_prototype(Architecture *arch, const Element *element, PrototypePieces &pieces) {
   string model = attribute(element, "model");
   pieces.model = model.empty() ? arch->defaultfp : arch->getModel(model);
+  if (pieces.model == nullptr) throw LowlevelError("no calling convention " + model);
   const List &children = element->getChildren();
   if (children.empty()) throw LowlevelError("prototype without a return type");
   for (size_t i = 0; i < children.size(); ++i) {
@@ -3229,9 +3609,10 @@ static void decode_prototype(Architecture *arch, const Element *element, Prototy
 //                          something; the type of a <p> with `open` may be smaller than given,
 //                          and is one type for all with the same number there
 //   <global addr name>     a global variable; its one child is its type
+//   <gostrings addr end>   where the text of Go's strings is
 // A child the engine rejects costs only itself: the answer lists those, one line each.
 static string add_types(RdSession *session, const char *xml) {
-  Architecture *arch = session->arch;
+  SectionArchitecture *arch = session->arch;
   Scope *global = arch->symboltab->getGlobalScope();
   unique_ptr<Document> document;
   {
@@ -3249,12 +3630,22 @@ static string add_types(RdSession *session, const char *xml) {
         PrototypePieces pieces;
         decode_prototype(arch, element, pieces);
         arch->types->getTypedef(arch->types->getTypeCode(pieces), name, stoull(attribute(element, "id")), 0);
+      } else if (tag == "function" && element->getChildren().empty()) {
+        ProtoModel *model = arch->getModel(attribute(element, "model"));
+        if (model == nullptr) throw LowlevelError("no calling convention " + attribute(element, "model"));
+        Funcdata *fd = session->function(stoull(attribute(element, "addr"), nullptr, 16));
+        FuncProto &prototype = fd->getFuncProto();
+        prototype.setModel(model);
+        prototype.setModelLock(true);
+        // How much of the stack is the function's depends on the convention.
+        arch->clearAnalysis(fd);
       } else if (tag == "function") {
         PrototypePieces pieces;
         decode_prototype(arch, element, pieces);
-        // A parameter the convention has no place for would be stored at no address at all.
+        // A parameter the convention has no place for would be stored at no address at all. A result
+        // of Go's that finds none is on the stack, where no prototype can say it is.
         vector<ParameterPieces> storage;
-        pieces.model->assignParameterStorage(pieces, storage, true);
+        pieces.model->assignParameterStorage(pieces, storage, pieces.model != arch->getModel("golang"));
         for (size_t i = 1; i < storage.size(); ++i)
           if (storage[i].addr.isInvalid()) throw LowlevelError("the calling convention has no place for a parameter");
         Funcdata *fd = session->function(stoull(attribute(element, "addr"), nullptr, 16));
@@ -3271,6 +3662,8 @@ static string add_types(RdSession *session, const char *xml) {
           fd->getFuncProto().setOutputLock(false);
           session->returns_value.insert(session->offset(fd->getAddress()));
         }
+      } else if (tag == "gostrings") {
+        arch->go_strings = {stoull(attribute(element, "addr"), nullptr, 16), stoull(attribute(element, "end"), nullptr, 16)};
       } else if (tag == "global") {
         Address where = session->address(stoull(attribute(element, "addr"), nullptr, 16));
         Datatype *type = decode_type(arch, element->getChildren().at(0));
@@ -3967,7 +4360,8 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       // Recover the prototype afresh instead of replaying the one kept from an earlier run, its
       // convention too: keeping the parameters locked it, and a function decompiled for a
       // caller's sake before its own callees were known may have taken the wrong one.
-      fd->getFuncProto().setModelLock(false);
+      // Go's was declared, and is never a guess.
+      fd->getFuncProto().setModelLock(has_go_convention(fd));
       fd->getFuncProto().setInputLock(false);
       fd->getFuncProto().setDotdotdot(false);
       arch->clearAnalysis(fd);
@@ -4000,6 +4394,25 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       arch->clearAnalysis(fd);
       fd->getFuncProto().setPieces(aligned);
       fd->getFuncProto().setOutputLock(false);
+      root->reset(*fd);
+      if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
+    }
+
+    // Once more with nothing folded in it, until its C is printed.
+    struct Unfold {
+      SectionImage &image;
+      bool folds;
+      ~Unfold() { image.folds = folds; }
+    } unfold = {*session->image, session->image->folds};
+    if (uses_left_over(*session->image, fd)) {
+      session->image->folds = false;
+      arch->clearAnalysis(fd);
+      root->reset(*fd);
+      if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
+    }
+
+    if (part_canary(*session->image, fd)) {
+      arch->clearAnalysis(fd);
       root->reset(*fd);
       if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
     }
@@ -4056,6 +4469,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       for (const string &name : wraps) names += (names.empty() ? "" : ", ") + name;
       fd->warningHeader("Decompiled again without recovered structs the code reaches past the end of: " + names);
     }
+    hide_folded(*session->image, fd);
     session->locals = name_locals(session, addr, fd);
     arch->unambiguous.clear();
     ostringstream text;
