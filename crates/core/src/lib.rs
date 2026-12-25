@@ -39,6 +39,7 @@ pub mod rtti;
 pub mod score;
 pub mod sectionless;
 pub mod signature;
+mod sorted;
 pub mod strings;
 pub mod structs;
 pub mod sweep;

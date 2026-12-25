@@ -64,7 +64,6 @@ pub struct RdDecompiled {
     pub globals: *const RdGlobal,
     pub global_count: usize,
     pub members: *const c_char,
-    pub prototypes: *const c_char,
 }
 
 /// One object of [`RdEvidence`]: the lowest and highest offset a member points to, and flags
@@ -185,6 +184,8 @@ unsafe extern "C" {
     pub fn rd_add_import(session: *mut RdSession, slot: u64, name: *const c_char, noreturn: i32, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_set_import_stdcall_words(session: *mut RdSession, slot: u64, count: usize, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_pops_its_arguments(session: *mut RdSession, name: *const c_char, err: *mut c_char, errlen: usize) -> i32;
+    pub fn rd_name_arguments(session: *mut RdSession, on: i32);
+    pub fn rd_leave_unexplained(session: *mut RdSession, name: *const c_char);
     pub fn rd_open_return(session: *mut RdSession, name: *const c_char, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_override_jump_table(
         session: *mut RdSession,

@@ -81,6 +81,27 @@ impl Insn {
         usize::from(self.hw1 & 15)
     }
 
+    /// Whether the encoding is of a group that holds instructions that transfer control. Asked
+    /// first, since most are of none and need not be held against each form.
+    #[inline(always)]
+    pub(crate) fn may_transfer(self) -> bool {
+        match self.hw1 >> 12 {
+            // The forms that name a high register, among them BX and BLX.
+            0x4 => self.hw1 & 0x0C00 == 0x0400,
+            // CBZ and POP, B<c> and UDF.
+            0xB | 0xD => true,
+            // B. The 32-bit branches, and the loads that may write PC, have the top bit set in
+            // the second halfword.
+            0xE | 0xF => !self.wide() || self.hw2 & 0x8000 != 0,
+            _ => false,
+        }
+    }
+
+    /// Whether it is an `IT` that makes others conditional, or one of those.
+    pub(crate) fn in_conditional_block(self) -> bool {
+        self.conditional || !self.wide() && self.hw1 & 0xFF00 == 0xBF00 && self.hw1 & 15 != 0
+    }
+
     /// The target of a direct branch, and whether it calls: `B`, `B<c>`, `CBZ`, `CBNZ` and `BL`.
     pub(crate) fn direct(self) -> Option<(u64, Transfer)> {
         let next = self.addr + 4;
@@ -192,6 +213,13 @@ impl Insn {
         (self.hw1 & 0xFF7F == 0xF85F).then(|| self.rt())
     }
 
+    /// The constant of a 32-bit data-processing instruction: a modified immediate, or the twelve
+    /// bits of `ADDW` and `SUBW`.
+    pub(crate) fn immediate(self) -> u32 {
+        let imm12 = u32::from(self.hw1 >> 10 & 1) << 11 | u32::from(self.hw2 >> 12 & 7) << 8 | u32::from(self.hw2 & 0xFF);
+        if self.hw1 & 0x0200 == 0 { expand_immediate(imm12) } else { imm12 }
+    }
+
     /// `ADR` and `ADR.W`: the register and the address it gets.
     pub(crate) fn adr(self) -> Option<(usize, u64)> {
         let pc = aligned_pc(self.addr);
@@ -219,6 +247,37 @@ impl Insn {
         let (hw1, hw2) = (u32::from(self.hw1), u32::from(self.hw2));
         let value = (hw1 & 15) << 12 | (hw1 >> 10 & 1) << 11 | (hw2 >> 12 & 7) << 8 | hw2 & 0xFF;
         Some((self.rd(), value, top))
+    }
+
+    /// `MOVS`, `MOV.W`, `MVN` and `MOVW` of a constant: the register and the constant it gets.
+    pub(crate) fn constant(self) -> Option<(usize, u32)> {
+        if !self.wide() {
+            return (self.hw1 >> 11 == 0b00100).then(|| (self.low_register(8), u32::from(self.hw1 & 0xFF)));
+        }
+        match self.hw1 & 0xFBEF {
+            0xF04F if self.hw2 & 0x8000 == 0 => Some((self.rd(), self.immediate())),
+            0xF06F if self.hw2 & 0x8000 == 0 => Some((self.rd(), !self.immediate())),
+            _ => self.move_half().filter(|&(.., top)| !top).map(|(register, value, _)| (register, value)),
+        }
+    }
+
+    /// The registers of an `ADD` of two, or of a load of a word from the sum of two, and whether
+    /// it is the load.
+    pub(crate) fn sum(self) -> Option<(usize, usize, bool)> {
+        let (hw1, hw2) = (self.hw1, self.hw2);
+        if !self.wide() {
+            return match self.high() {
+                Some((0, rd, rm)) => Some((rd, rm, false)),
+                _ if matches!(hw1 >> 9, 0b0001100 | 0b0101100) => Some((self.low_register(3), self.low_register(6), hw1 >> 14 != 0)),
+                _ => None,
+            };
+        }
+        let rm = usize::from(hw2 & 15);
+        match hw1 & 0xFFF0 {
+            0xEB00 if hw2 & 0x70F0 == 0 => Some((self.rn(), rm, false)),
+            0xF850 if hw2 & 0x0FF0 == 0 && self.rn() != PC => Some((self.rn(), rm, true)),
+            _ => None,
+        }
     }
 
     /// `TBB [Rn, Rm]` or `TBH [Rn, Rm, LSL #1]`: `(Rn, Rm, entry size)`.
@@ -263,8 +322,7 @@ impl Insn {
                 _ => None,
             };
         }
-        let imm12 = u32::from(self.hw1 >> 10 & 1) << 11 | u32::from(self.hw2 >> 12 & 7) << 8 | u32::from(self.hw2 & 0xFF);
-        (self.hw1 & 0xFBF0 == 0xF1B0 && self.hw2 & 0x8F00 == 0x0F00).then(|| (self.rn(), expand_immediate(imm12)))
+        (self.hw1 & 0xFBF0 == 0xF1B0 && self.hw2 & 0x8F00 == 0x0F00).then(|| (self.rn(), self.immediate()))
     }
 
     /// Whether the instruction may set the condition flags. Those that cannot are loads and
@@ -390,27 +448,6 @@ impl State {
     }
 
     pub(crate) fn apply(&mut self, insn: Insn) {
-        if let Some(register) = insn.literal_word_register() {
-            self.set(register, insn.literal.map_or(Value::Unknown, Value::Const));
-            return;
-        }
-        if let Some((register, address)) = insn.adr() {
-            self.set(register, Value::Const(address as u32));
-            return;
-        }
-        if let Some((register, half, top)) = insn.move_half() {
-            let value = match (top, self.registers[register]) {
-                (false, _) => Value::Const(half),
-                (true, Value::Const(low)) => Value::Const(half << 16 | low & 0xFFFF),
-                (true, _) => Value::Unknown,
-            };
-            self.set(register, value);
-            return;
-        }
-        if let Some((_, Transfer::Call)) = insn.direct() {
-            self.clobber(CALLER_SAVED);
-            return;
-        }
         if insn.wide() { self.step_wide(insn) } else { self.step_narrow(insn) }
     }
 
@@ -426,6 +463,9 @@ impl State {
             0b00001..=0b00011 => self.set(rd, Value::Unknown),
             0b00100 => self.set(insn.low_register(8), Value::Const(u32::from(hw1 & 0xFF))),
             0b00110 | 0b00111 => self.set(insn.low_register(8), Value::Unknown),
+            // LDR from a literal, ADR.
+            0b01001 => self.set(insn.low_register(8), insn.literal.map_or(Value::Unknown, Value::Const)),
+            0b10100 => self.set(insn.low_register(8), insn.adr().map_or(Value::Unknown, |(_, address)| Value::Const(address as u32))),
             0b01000 => {
                 if let Some((operation, rd, rm)) = insn.high() {
                     match operation {
@@ -534,21 +574,37 @@ impl State {
             0b1110110 | 0b1110111 | 0b1111110 | 0b1111111 => self.clobber(1 << insn.rt() | 1 << rn),
             // Data processing with an immediate.
             0b1111000..=0b1111011 if hw2 & 0x8000 == 0 => {
+                if let Some((register, address)) = insn.adr() {
+                    self.set(register, Value::Const(address as u32));
+                    return;
+                }
+                if let Some((register, half, top)) = insn.move_half() {
+                    let value = match (top, self.registers[register]) {
+                        (false, _) => Value::Const(half),
+                        (true, Value::Const(low)) => Value::Const(half << 16 | low & 0xFFFF),
+                        (true, _) => Value::Unknown,
+                    };
+                    self.set(register, value);
+                    return;
+                }
                 let modified = hw1 & 0x0200 == 0;
                 let (operation, flags) = (hw1 >> 5 & 15, hw1 & 0x10 != 0);
                 if modified && flags && insn.rd() == PC && matches!(operation, 0b0000 | 0b0100 | 0b1000 | 0b1101) {
                     return;
                 }
-                let imm12 = u32::from(hw1 >> 10 & 1) << 11 | u32::from(hw2 >> 12 & 7) << 8 | u32::from(hw2 & 0xFF);
-                let value = if modified && operation == 0b0010 && rn == PC { Value::Const(expand_immediate(imm12)) } else { Value::Unknown };
+                let value = if modified && operation == 0b0010 && rn == PC { Value::Const(insn.immediate()) } else { Value::Unknown };
                 self.set(insn.rd(), value);
             }
-            // Branches and other control: of these only MRS writes a register.
+            // Branches and other control: of these only a call and MRS write a register.
             0b1111000..=0b1111011 => {
-                if hw1 & 0xFFE0 == 0xF3E0 && hw2 & 0xD000 == 0x8000 {
+                if let Some((_, Transfer::Call)) = insn.direct() {
+                    self.clobber(CALLER_SAVED);
+                } else if hw1 & 0xFFE0 == 0xF3E0 && hw2 & 0xD000 == 0x8000 {
                     self.set(insn.rd(), Value::Unknown);
                 }
             }
+            // LDR from a literal.
+            0b1111100 if hw1 & 0xFF7F == 0xF85F => self.set(insn.rt(), insn.literal.map_or(Value::Unknown, Value::Const)),
             // Loads and stores of one register.
             0b1111100 => {
                 // Only the form with an 8-bit offset can write the base back.
@@ -649,6 +705,10 @@ impl CaseHelper {
     /// The helper whose code is at `addr`, if any.
     fn at(image: &Image, addr: u64) -> Option<&'static CaseHelper> {
         let bytes = image.bytes_from(addr)?;
+        // Each opens with a PUSH of R1, or of R0 and R1. Every call asks, and few go to one.
+        if !matches!(bytes, [0x02 | 0x03, 0xB4, ..]) {
+            return None;
+        }
         let is = |helper: &CaseHelper| bytes.len() >= 2 * helper.code.len() && helper.code.iter().zip(bytes.as_chunks::<2>().0.iter()).all(|(&half, bytes)| half.to_le_bytes() == *bytes);
         Self::ALL.iter().find(|helper| is(helper))
     }
@@ -931,6 +991,9 @@ impl Arch for Thumb {
     }
 
     fn flow(insn: &Insn, state: &State, image: &Image) -> Option<Flow> {
+        if !insn.may_transfer() {
+            return None;
+        }
         let constant = |register: usize| match state.registers[register] {
             Value::Const(value) if value & 1 != 0 => Some(u64::from(value & !1)),
             _ => None,
@@ -984,6 +1047,10 @@ impl Arch for Thumb {
             return None;
         };
         (!insn.conditional).then_some(leaves)
+    }
+
+    fn in_conditional_block(insn: &Insn) -> bool {
+        insn.in_conditional_block()
     }
 
     /// A pointer to code: one with the Thumb bit.
