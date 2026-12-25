@@ -1,9 +1,10 @@
 //! Struct recovery inside the decompiler. When the engine starts typing a function, the shim
-//! hands over the objects the function's parameters point to, each as the set of values the
-//! engine will give one type, with the accesses made through them and the calls they are
-//! handed to. [`Registry::plan`] decides which struct, if any, each object gets: a named one
-//! that a holder says the object is and that fits it, or one recovered from the accesses. The
-//! shim defines the structs and locks them on the parameters, and the engine's own
+//! hands over the objects the function's parameters point to, and those the `void *` members of
+//! declared structs do, each as the set of values the engine will give one type, with the
+//! accesses made through them and the calls they are handed to. [`Registry::plan`] decides
+//! which struct, if any, each object gets: a named one that a holder says the object is and
+//! that fits it, or one recovered from the accesses. The shim defines the structs and locks
+//! them on the parameters and on what is loaded from such a member, and the engine's own
 //! propagation prints the fields.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,7 +29,7 @@ pub(crate) struct Access {
 /// One object: every value the engine will give one pointer type, as one function uses it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Object {
-    /// The parameters that point to it, each with its offset from the base.
+    /// The parameters and `void *` members that point to it, each with its offset from the base.
     pub roots: Vec<(Slot, i64)>,
     /// The lowest and highest offset any member points to, accessed or not.
     pub span: (i64, i64),

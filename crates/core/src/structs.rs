@@ -85,7 +85,7 @@ pub enum Refusal {
     Global,
     /// The code uses a member as a number: an index, or a count.
     Number,
-    /// Reached from no parameter, and from no field of a recovered struct.
+    /// Reached from no parameter, no `void *` member and no field of a recovered struct.
     NoRoot,
     /// Its struct wrapped in the output once this session.
     Wrapped,
@@ -108,7 +108,7 @@ impl Refusal {
             Refusal::Locked => "a value of it has a declared type or one from debug information",
             Refusal::Global => "a value of it lives in global memory",
             Refusal::Number => "the code uses it as a number: compared with a constant or added to a table's address",
-            Refusal::NoRoot => "no parameter and no field of a recovered struct points to it",
+            Refusal::NoRoot => "no parameter, no void * member of a known struct and no field of a recovered one points to it",
             Refusal::Wrapped => "its struct came out too small once this session",
             Refusal::NamedConflict => "two different named structs reach it",
             Refusal::Bytes => "every read is one byte near its start, as of a string",
@@ -238,7 +238,8 @@ impl Layout {
 }
 
 /// Where a function is passed a value: a register, or the stack at an offset from the stack
-/// pointer on entry. Written `RDI` or `stack4`, which is also how the edits file keys it.
+/// pointer on entry. Written `RDI` or `stack4`, which is also how the edits file keys it. Or where
+/// it finds one: `x0_98` is the member at 0x98 of the declared struct that `x0` points to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Slot {
     Register(String),

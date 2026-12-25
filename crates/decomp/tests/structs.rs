@@ -8,8 +8,8 @@ use std::path::Path;
 
 use recore::edits::Edits;
 use recore::structs::Slot;
-use recore_decomp::{Converged, Session};
 use recore_decomp::types::{self, Type};
+use recore_decomp::{Converged, Section, Session, Target, vendored_spec_dir};
 
 // The functions of the two builds, which are stripped.
 const ELF_TOUCH: u64 = 0x401000;
@@ -63,6 +63,65 @@ fn a_parameter_declared_to_point_to_a_struct_with_no_layout_shows_its_fields_und
     assert!(c_text.contains("(conn *param_1,int4 param_2)"), "{c_text}");
     assert!(c_text.contains("if (param_1->field_0x10 < param_2)"), "{c_text}");
     assert!(c_text.contains("param_1->field_0x8->field_0x4 = param_2;"), "{c_text}");
+}
+
+/// `struct state { uint4 id, count; }` and `struct device { uint8 id; void *driver_data; }`, and
+/// two functions that take a device and read 4 bytes at 4 of its driver data. The second first
+/// hands that to `reset`, which takes a `state`.
+fn driver() -> Session {
+    let words: [u32; 9] = [
+        0xf940_0408, // 0x1000: ldr x8, [x0, #0x8]
+        0xb940_0500, // ldr w0, [x8, #0x4]
+        0xd65f_03c0, // ret
+        0xa9bf_7bfd, // 0x100c: stp x29, x30, [sp, #-0x10]!
+        0xf940_0400, // ldr x0, [x0, #0x8]
+        0xb940_0401, // ldr w1, [x0, #0x4]
+        0x9400_0003, // bl 0x1024
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #0x10
+        0xd65f_03c0, // ret
+    ];
+    let mut types = types::Types::new(8);
+    let field = |name: &str, offset, kind| types::Field { name: name.into(), offset, kind, bits: None };
+    let word = types.add(Type::Base { base: types::Base::Uint, size: 4 });
+    let long = types.add(Type::Base { base: types::Base::Uint, size: 8 });
+    let state = types.named(types::Named::Struct, "state", 8).0;
+    types.set_fields(state, vec![field("id", 0, word), field("count", 4, word)]);
+    let device = types.named(types::Named::Struct, "device", 16).0;
+    let anything = types.add(Type::Pointer(types::VOID));
+    types.set_fields(device, vec![field("id", 0, long), field("driver_data", 8, anything)]);
+    let mut writer = types::Writer::new(&types);
+    writer.named(state);
+    writer.named(device);
+
+    let code: Vec<u8> = words.iter().chain(&[0xd65f_03c0]).flat_map(|word| word.to_le_bytes()).collect();
+    let section = Section { addr: 0x1000, data: &code, readonly: true, code: true };
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::Aarch64, &[section]).unwrap();
+    assert_eq!(session.add_types(&writer.take().unwrap()).unwrap(), Vec::<String>::new());
+    for (addr, name, prototype) in [
+        (0x1000, "count", "extern uint4 count(device *dev);"),
+        (0x100c, "restart", "extern void restart(device *dev);"),
+        (0x1024, "reset", "extern void reset(state *old, uint4 count);"),
+    ] {
+        session.name_function(addr, name).unwrap();
+        session.declare(prototype).unwrap();
+    }
+    session
+}
+
+#[test]
+fn what_a_void_pointer_member_points_to_shows_its_fields() {
+    let mut session = driver();
+    let c_text = session.decompile(0x1000).unwrap().c_text;
+    assert!(c_text.contains("return ((S_1000_x0_8 *)dev->driver_data)->field_0x4;"), "{c_text}");
+    assert_eq!(session.type_layout("S_1000_x0_8").unwrap(), "struct S_1000_x0_8, 8 bytes, alignment 4\n  +0x4 undefined4 field_0x4 (4 bytes)\n");
+}
+
+/// The struct a callee is declared to take is known, so none is recovered in its place.
+#[test]
+fn a_void_pointer_member_handed_to_a_callee_keeps_the_type_that_takes() {
+    let c_text = driver().decompile(0x100c).unwrap().c_text;
+    assert!(c_text.contains("->count"), "{c_text}");
+    assert!(!c_text.contains("S_"), "{c_text}");
 }
 
 /// DWARF can give a struct a size and no field the reader keeps. That size is a layout of sorts,
