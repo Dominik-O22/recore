@@ -57,8 +57,8 @@ fn a_whole_run_takes_the_split_functions_a_sample_leaves_out() {
     }
 }
 
-/// land.sh tells a change that moved nothing by the words `no count changed`, so they are not
-/// printed where functions dropped out of the comparison.
+/// check.sh tells a comparison in which nothing moved by the words `no count changed`, so they are
+/// not printed where functions dropped out of it.
 #[test]
 fn a_comparison_fails_when_functions_drop_out_of_it() {
     let store = Store::new("held.o");

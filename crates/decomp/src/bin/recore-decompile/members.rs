@@ -515,7 +515,7 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
     let mut moves: Vec<(usize, &str, &str)> = CLASSES.iter().flat_map(|&(from, before)| CLASSES.iter().filter(move |(to, _)| *to != from).map(move |&(to, after)| (from, to, before, after))).map(|(from, to, before, after)| (moved[from as usize][to as usize], before, after)).collect();
     moves.sort_by_key(|&(count, ..)| std::cmp::Reverse(count));
     moves.retain(|&(count, ..)| count > 0);
-    // The words land.sh knows a comparison by in which nothing moved.
+    // The words check.sh knows a comparison by in which nothing moved.
     println!("{}", if moves.is_empty() { "  no count changed" } else { "moved:" });
     for (count, before, after) in moves {
         println!("  {count:>7} {before} -> {after}");

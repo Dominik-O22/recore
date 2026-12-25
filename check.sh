@@ -437,6 +437,21 @@ fi
 # how many losses it passed with. A budget this run lowered is left to commit, and land.sh then
 # gives the commit this line as its status.
 passed="passed against ${against:0:12}"
+# What this commit moved from this base, for land.sh, which lands changes together when they move
+# together what each moved alone. A change with losses to accept lands alone, so it needs none.
+if [ -n "$mine" ] && [ -n "$against" ] && [ "$accepted" -eq 0 ] && [ "$head" = "$(git rev-parse HEAD)" ]; then
+  moved="$(dirname "$shared")/moved"
+  mkdir -p "$moved"
+  reports=()
+  for in in "${all[@]}"; do reports+=("target/corpus/$(basename "$in")"/*.report); done
+  if record="$(awk -f bench/moved.awk "${reports[@]}" </dev/null)"; then
+    echo "$record" >"$moved/.$head.$$"
+    mv "$moved/.$head.$$" "$moved/$head.$against"
+  else
+    echo "no record of what this commit moved, so land.sh takes it for one that moves nothing"
+  fi
+  find "$moved" -type f -mtime +30 -delete || true
+fi
 [ "$accepted" -eq 0 ] || passed+=", accepting $accepted named loss$([ "$accepted" -eq 1 ] || echo es)"
 [ -z "$against" ] || echo "$passed"
 if [ -n "$quick" ]; then

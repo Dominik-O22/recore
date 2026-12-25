@@ -16,10 +16,12 @@
 #     are green.
 #   - Two or more: they are merged together onto main as a train, which is opened as a pull
 #     request of its own, and one run of check.sh answers for all of them. Merging the train
-#     merges them. A train lands only if its run moved no count, since what one change gained
-#     would hide what another lost, and a change that moves a count has to say which. When the
-#     run moved one or failed, and when a member conflicts, they land one at a time instead, each
-#     checked on top of the last.
+#     merges them. A train lands only if its run passed and moved each count by what its members
+#     moved it by in their own runs, together, and lost no more of any: else what one change gained
+#     would hide what another lost. A member's own run is the one that passed on its head before it
+#     was queued, `--quick` or full, of which check.sh leaves a record in target/moved. When the
+#     run moved a count otherwise or failed, when it moved one and members share commits, and when a
+#     member conflicts, they land one at a time instead, each checked on top of the last.
 #   - A pull request whose description has a `Budget:` line, or that was queued with
 #     `--accept-cost` (its check then runs with RECORE_COST_ACCEPTED=1), lands alone, so that what
 #     it was let past is not let past for another.
@@ -51,7 +53,7 @@ if [ $# -eq 0 ]; then
 fi
 # What every worktree of this repository shares is under the main checkout's target/.
 state="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/target/landing"
-queue="$state/queue" answers="$state/answer" logs="$state/log" tree="$state/tree"
+queue="$state/queue" answers="$state/answer" logs="$state/log" tree="$state/tree" moved="$(dirname "$state")/moved"
 lock="${RECORE_CHECK_LOCK:-$HOME/.cache/recore-check.lock}"
 # How many seconds GitHub gets to answer with the checks main requires.
 patience="${RECORE_LAND_PATIENCE:-2700}"
@@ -203,11 +205,50 @@ green() {
   done
 }
 
+# adds_up <head> <pr>...: whether the run on the train's head moved each count by what the runs on
+# its members' heads moved it by together, and lost no more of any. If not, $why says where. A
+# member's run is the one against the main its head holds: another also shows what main did between,
+# or a change it was stacked on that landed since, and then git names two bases and no run matches.
+# A member without that run counts as one that moves nothing.
+adds_up() {
+  local joint="$moved/$1.$base" pr own=() tips=() each=0 without='' record off
+  shift
+  if ! [[ "$(awk '$1 == "compared" { print $2 }' "$joint" 2>/dev/null)" =~ ^[1-9][0-9]*$ ]]; then
+    why="the run left no record of a comparison"
+    return 1
+  fi
+  for pr in "$@"; do
+    record="$moved/${heads[$pr]}.$(git merge-base --all "$base" "${heads[$pr]}")"
+    if [ -s "$record" ]; then own+=("$record"); else without+=" #$pr"; fi
+    tips+=("${heads[$pr]}")
+    each=$((each + $(git rev-list --count "$base..${heads[$pr]}")))
+  done
+  # What a commit in two members moved would count twice.
+  if [ "$(wc -l <"$joint")" -gt 1 ] && [ "$each" -ne "$(git rev-list --count "${tips[@]}" "^$base")" ]; then
+    why="the run moved a count, and its members share commits"
+    return 1
+  fi
+  off="$(awk -F '\t' '
+    FNR == 1 { next }
+    { count = $1 " " $2; seen[count] = 1 }
+    FILENAME == ARGV[1] { by[count] = $3; lost[count] = $4; next }
+    { sum[count] += $3; gone[count] += $4 }
+    END {
+      for (count in seen) {
+        if (by[count] + 0 != sum[count] + 0) printf "%s by %+d and not %+d\n", count, by[count], sum[count]
+        else if (lost[count] + 0 > gone[count] + 0) printf "%s with %d lost and not %d\n", count, lost[count], gone[count]
+      }
+    }' "$joint" "${own[@]}" | sort)" || off="none that could be read"
+  [ -n "$off" ] || return 0
+  why="the run moved counts otherwise than its members' own runs do together, $(wc -l <<<"$off") of them, such as $(head -1 <<<"$off")${without:+, with no run to go by for$without}"
+  return 1
+}
+
 # settle <pr> <its branch> <its flags> [train]: checks and merges the pull request whose head the
 # landing checkout is at, a head that holds main. Fails, and says why in $why, when it did not
-# merge. A train's run also fails when it moved a count.
+# merge. A train's run, whose members are ${aboard[@]}, also has to add up.
 settle() {
-  local pr="$1" branch="$2" cost='' log="$logs/$1.log" head dirty grew compared passed accepted='' message='' title tries=0
+  local pr="$1" branch="$2" cost='' log="$logs/$1.log" head dirty grew passed accepted='' message='' title tries=0
   [[ "$3" != *cost* ]] || cost=1
   head="$(git -C "$tree" rev-parse HEAD)"
   if reads "$head"; then
@@ -216,11 +257,8 @@ settle() {
       why="check.sh failed on ${head:0:12} against ${base:0:12}: $(quoted "$(grep '^worse' "$log" | tail -1 || true)") ($log)"
       return 1
     fi
-    # Every comparison check.sh makes is headed `<this run> against <the base's>`, and says
-    # `no count changed` when none did. A run with no comparison to count is not one to trust.
-    compared="$(grep -Ec '^target/corpus/[^ ]+ against ' "$log" || true)"
-    if [ -n "${4:-}" ] && { [ "$compared" -eq 0 ] || [ "$compared" != "$(grep -c '^  no count changed' "$log" || true)" ]; }; then
-      why="the run moved a count ($log)"
+    if [ -n "${4:-}" ] && ! adds_up "$head" "${aboard[@]}"; then
+      why+=" ($log)"
       return 1
     fi
     # Each loss the run accepted, with the reason of the line that did and what its run left out,
