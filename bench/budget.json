@@ -64,7 +64,7 @@
   },
   "corpus-armel/bin/deb__coreutils__expr": {
     "analysis": 15480006,
-    "again": 5501702,
+    "again": 5558806,
     "setup": 209539334,
     "decompile": 520197865,
     "lookups": 38849999,
