@@ -194,6 +194,13 @@ pub trait Arch: 'static {
     /// an address at all.
     fn address_taken(insn: &Self::Insn, state: &Self::State, image: &Image) -> Option<u64>;
 
+    /// The addresses the code seems to form, sorted, from a look at its bytes alone, before any is
+    /// known to be code: about those that [`Self::address_taken`] will find, and for guessing only.
+    /// None where no such look tells enough.
+    fn formed_addresses(_: &Image) -> Vec<u64> {
+        Vec::new()
+    }
+
     /// The address of the data that `insn` reads or writes through a register whose value the
     /// state knows, counted from the register alone.
     fn data_address(_insn: &Self::Insn, _state: &Self::State) -> Option<u64> {

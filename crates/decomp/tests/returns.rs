@@ -1,4 +1,5 @@
-//! Whether a function returns a value, where only the code that calls it shows that it does.
+//! Whether a function returns a value, where only the code that calls it shows that it does, and
+//! which register it returns a double in.
 
 use std::path::Path;
 use std::process::Command;
@@ -6,15 +7,30 @@ use std::time::Duration;
 
 use recore::program::Program;
 use recore_decomp::isolate::{Options, Status, Worker, returning_callers};
-use recore_decomp::{Section, Session, Target, vendored_spec_dir};
+use recore_decomp::{Decompiled, Kind, Section, Session, Shape, Target, vendored_spec_dir};
 
 /// Whether the worker takes the function at 0x1010 of `code`, raw x86-64 code at 0x1000, for one
 /// that returns a value. Execution starts at 0x1000.
 fn returns_value(name: &str, code: &[u8]) -> bool {
+    decompiled_by_worker(name, code).0
+}
+
+/// Whether the function at 0x1010 of `code`, raw x86-64 code at 0x1000 where execution starts,
+/// returns a value as a worker decompiles it, and its C.
+fn decompiled_by_worker(name: &str, code: &[u8]) -> (bool, String) {
+    decompiled_with_data(name, code, b"")
+}
+
+/// The same with `data` at 0x2000.
+fn decompiled_with_data(name: &str, code: &[u8], data: &[u8]) -> (bool, String) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("code.bin"), code).unwrap();
-    let layout = format!("machine = \"x86-64\"\nentry = [0x1000]\n[[region]]\nfile = \"code.bin\"\noffset = 0\nlength = {}\naddress = 0x1000\nexecutable = true\n", code.len());
+    let mut layout = format!("machine = \"x86-64\"\nentry = [0x1000]\n[[region]]\nfile = \"code.bin\"\noffset = 0\nlength = {}\naddress = 0x1000\nexecutable = true\n", code.len());
+    if !data.is_empty() {
+        std::fs::write(dir.join("data.bin"), data).unwrap();
+        layout += &format!("[[region]]\nfile = \"data.bin\"\noffset = 0\nlength = {}\naddress = 0x2000\nwritable = true\n", data.len());
+    }
     std::fs::write(dir.join("image.toml"), layout).unwrap();
     let command = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_recore-decompile"));
@@ -26,8 +42,9 @@ fn returns_value(name: &str, code: &[u8]) -> bool {
     worker.callers(0x1010, || returning_callers(&program, 0x1010));
     let (record, c_text) = worker.decompile(0x1010, Duration::from_secs(60));
     assert_eq!(record.status, Status::Ok, "{:?}", record.message);
-    println!("{}", c_text.unwrap_or_default());
-    record.returns_value
+    let c_text = c_text.unwrap_or_default();
+    println!("{c_text}");
+    (record.returns_value, c_text)
 }
 
 /// The code at 0x1000 calls the function at 0x1010, which ends by calling through a pointer and
@@ -194,4 +211,147 @@ fn a_value_passed_to_a_call_that_never_comes_back_is_not_returned() {
     // A variadic function counts as declared, though the engine still looks for the arguments
     // past `fmt`.
     assert!(!returns_before_a_call_that_never_comes_back(Target::Aarch64, &code, Some(("panic", "extern void panic(char *fmt, ...);"))));
+}
+
+/// The function at 0x1000 of `code`, alone.
+fn alone(target: Target, code: &[u8]) -> Decompiled {
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), target, &[Section { addr: 0x1000, data: code, readonly: true, code: true }]).unwrap();
+    session.decompile(0x1000).unwrap()
+}
+
+const DOUBLE: Shape = Shape { kind: Kind::Float, size: 8 };
+
+/// `push rax; cvtss2sd xmm0, [rdi+4]; pop rax; ret`: `rax` is pushed to align the stack, and the
+/// function comes back with it as it was.
+#[test]
+fn a_double_is_returned_and_not_the_register_that_was_pushed_to_align_the_stack() {
+    let function = alone(Target::X86_64Gcc, &[0x50, 0xf3, 0x0f, 0x5a, 0x47, 0x04, 0x58, 0xc3]);
+    assert!(!function.c_text.contains("in_RAX"), "{}", function.c_text);
+    assert_eq!(function.return_shape, DOUBLE, "{}", function.c_text);
+}
+
+/// `push rax; mov rdi, rsp; call 0x1010; mov rax, [rsp]; pop rcx; ret` pushes `rax` to make room for
+/// a value that the function it calls fills in.
+#[test]
+fn a_value_a_callee_writes_where_the_register_was_pushed_is_returned() {
+    let mut code = vec![0x50, 0x48, 0x89, 0xe7, 0xe8, 0x07, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x04, 0x24, 0x59, 0xc3, 0x90];
+    // 0x1010: mov qword [rdi], 5; ret
+    code.extend([0x48, 0xc7, 0x07, 0x05, 0x00, 0x00, 0x00, 0xc3]);
+    let function = alone(Target::X86_64Gcc, &code);
+    assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+}
+
+/// Nothing in these calculates with the value, so only the register says it is a double.
+#[test]
+fn a_double_that_is_loaded_or_a_constant_is_returned_as_one() {
+    // movsd xmm0, [rip+1]; ret; and the constant after it.
+    let mut constant = vec![0xf2, 0x0f, 0x10, 0x05, 0x01, 0x00, 0x00, 0x00, 0xc3];
+    constant.extend(504f64.to_le_bytes());
+    let function = alone(Target::X86_64Gcc, &constant);
+    assert!(function.c_text.contains("return 504.0;"), "{}", function.c_text);
+    // ldr d0, [x0, #8]; ret, which clears the upper half of q0.
+    let function = alone(Target::Aarch64, &arm64(&[0xfd40_0400, 0xd65f_03c0]));
+    assert_eq!(function.return_shape, DOUBLE, "{}", function.c_text);
+    // vldr d0, [r0, #8]; bx lr, where d0 is s0 and s1.
+    let function = alone(Target::Arm, &arm64(&[0xed90_0b02, 0xe12f_ff1e]));
+    assert_eq!(function.return_shape, DOUBLE, "{}", function.c_text);
+}
+
+/// `mulsd xmm0, xmm0; movsd [rdi], xmm0; ret` also stores what it returns, which its caller
+/// shows with `addsd xmm0, xmm0`. One that sets `xmm0` first with `xorps xmm0, xmm0` does not.
+#[test]
+fn a_double_the_function_also_stores_is_returned_where_a_caller_reads_it() {
+    let stores = [0xf2, 0x0f, 0x59, 0xc0, 0xf2, 0x0f, 0x11, 0x07, 0xc3];
+    assert!(one_decompilation_returns(&calling(&[0xf2, 0x0f, 0x58, 0xc0, 0xc3], &stores), &[0x1000]));
+    assert!(!one_decompilation_returns(&calling(&[0x0f, 0x57, 0xc0, 0xc3], &stores), &[0x1000]));
+}
+
+/// Code built with `-fzero-call-used-regs` clears `x1`, and `x0` where it returns nothing.
+#[test]
+fn a_register_cleared_before_the_return_is_no_half_of_a_result() {
+    // str w1, [x0]; mov x0, #0; mov x1, #0; ret
+    let function = alone(Target::Aarch64, &arm64(&[0xb900_0001, 0xd280_0000, 0xd280_0001, 0xd65f_03c0]));
+    assert!(!function.returns_value, "{}", function.c_text);
+    // stp x29, x30, [sp, #-16]!; mov x0, #0; mov x1, #0; ldp x29, x30, [sp], #16; ret, which has
+    // nothing else to do than to return them
+    let function = alone(Target::Aarch64, &arm64(&[0xa9bf_7bfd, 0xd280_0000, 0xd280_0001, 0xa8c1_7bfd, 0xd65f_03c0]));
+    assert_eq!(function.return_shape.size, 16, "{}", function.c_text);
+    // ldr x0, [x0]; mov x1, #0; ret
+    let function = alone(Target::Aarch64, &arm64(&[0xf940_0000, 0xd280_0001, 0xd65f_03c0]));
+    assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+    // str w2, [x0]; mov x1, #0; mov w0, #0; ret, as gcc has it where it checks the stack canary in x1
+    let function = alone(Target::Aarch64, &arm64(&[0xb900_0002, 0xd280_0001, 0x5280_0000, 0xd65f_03c0]));
+    assert!(function.c_text.contains("return 0;"), "{}", function.c_text);
+    // Clears x1 on one path, and passes on the result of the function at 0x1020 on the other:
+    // stp x29, x30, [sp, #-16]!; cbz w0, 0x1010; bl 0x1020; b 0x1018; ldr x0, [x1]; mov x1, #0;
+    // ldp x29, x30, [sp], #16; ret; and ldr x0, [x0]; ret
+    let code = [0xa9bf_7bfd, 0x3400_0060, 0x9400_0006, 0x1400_0003, 0xf940_0020, 0xd280_0001, 0xa8c1_7bfd, 0xd65f_03c0, 0xf940_0000, 0xd65f_03c0];
+    let function = alone(Target::Aarch64, &arm64(&code));
+    assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+}
+
+/// `mov [rdi], esi; xor eax, eax; xor edx, edx; ret` returns zero to a caller that goes on with
+/// `add ebx, eax`, and nothing to one that goes on with `xor eax, eax`.
+#[test]
+fn a_function_that_clears_both_result_registers_returns_zero_where_a_caller_reads_it() {
+    let clears = [0x89, 0x37, 0x31, 0xc0, 0x31, 0xd2, 0xc3];
+    assert!(one_decompilation_returns(&calling(&[0x01, 0xc3, 0xc3], &clears), &[0x1000]));
+    assert!(!one_decompilation_returns(&calling(&[0x31, 0xc0, 0xc3], &clears), &[0x1000]));
+}
+
+/// A write to `eax` clears the upper half of `rax`, so `mov eax, 1; ret` returns four bytes, and
+/// `mov rax, rdi; ret` eight. So does `mov eax, 0x1000; ret`, where that is an address of the
+/// program, be it one of its uninitialized variables or the end of them.
+#[test]
+fn a_function_that_sets_the_lower_half_of_the_result_register_returns_that() {
+    let function = alone(Target::X86_64Gcc, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    assert_eq!(function.return_shape.size, 4, "{}", function.c_text);
+    let copy: &[u8] = &[0x48, 0x89, 0xf8, 0xc3];
+    let address: &[u8] = &[0xb8, 0x00, 0x10, 0x00, 0x00, 0xc3];
+    for code in [copy, address] {
+        let function = alone(Target::X86_64Gcc, code);
+        assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+    }
+    for address in [0x2000u32, 0x3000] {
+        let code = [&[0xb8][..], &address.to_le_bytes(), &[0xc3]].concat();
+        let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::X86_64Gcc, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
+        session.zero_filled(0x2000, 0x3000);
+        let function = session.decompile(0x1000).unwrap();
+        assert_eq!(function.return_shape.size, 8, "{}", function.c_text);
+    }
+}
+
+/// The function at 0x1010 clears `edx` and `xmm0` after its call, as code built with
+/// `-fzero-call-used-regs` does. It leaves `eax`, so it returns what the call did and not 0.0:
+/// `lea rax, [rsp+8]; push rax; call [rdi]; xor edx, edx; pxor xmm0, xmm0; pop rbx; ret`.
+#[test]
+fn the_register_left_when_the_others_are_cleared_holds_the_result() {
+    let kept = [0x48, 0x8d, 0x44, 0x24, 0x08, 0x50, 0xff, 0x17, 0x31, 0xd2, 0x66, 0x0f, 0xef, 0xc0, 0x5b, 0xc3];
+    let (returns, c_text) = decompiled_by_worker("clears-float", &calling(&[0x31, 0xc0, 0xc3], &kept));
+    assert!(returns && !c_text.contains("return 0.0"), "{c_text}");
+}
+
+/// `cmp qword [rax], 0; je 0x101a; mov rax, [rax]; nop; ret` returns its argument or what that
+/// points to in Go, which passes the first argument in `rax`. No C function does.
+#[test]
+fn a_go_function_may_return_its_first_argument() {
+    let code = calling(&[0xc3], &[0x48, 0x83, 0x38, 0x00, 0x74, 0x04, 0x48, 0x8b, 0x00, 0xc3, 0xc3]);
+    let (returns, c_text) = decompiled_with_data("go", &code, b"\xff Go buildinf:\x08\x02");
+    assert!(returns, "{c_text}");
+    let (returns, c_text) = decompiled_with_data("not-go", &code, b" \xff Go buildinf:\x08\x02");
+    assert!(!returns, "{c_text}");
+}
+
+/// The function at 0x1010 jumps to `xor ecx, ecx; cmp [rdi], 0; sete cl; mov eax, ecx; ret` at
+/// 0x1020. The value comes back in `eax`, whatever register it was copied from.
+#[test]
+fn a_function_that_jumps_to_one_that_copies_its_result_returns_the_call() {
+    // call 0x1010; call 0x1020; ret
+    let mut code = vec![0xe8, 0x0b, 0x00, 0x00, 0x00, 0xe8, 0x16, 0x00, 0x00, 0x00, 0xc3];
+    code.resize(0x10, 0xcc);
+    code.extend([0xeb, 0x0e]);
+    code.resize(0x20, 0xcc);
+    code.extend([0x31, 0xc9, 0x83, 0x3f, 0x00, 0x0f, 0x94, 0xc1, 0x89, 0xc8, 0xc3]);
+    let (_, c_text) = decompiled_by_worker("jumps-to-copy", &code);
+    assert!(c_text.contains("bVar1 = (bool)func_0x00001020(param_1);\n  return bVar1;"), "{c_text}");
 }

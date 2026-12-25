@@ -912,6 +912,36 @@ fn a_member_of_what_turns_out_to_be_a_function_pointer_is_bytes() {
     assert!(c_text.contains("+ 8)"), "{c_text}");
 }
 
+/// Two unsigned numbers converted to `double`, each by its sign as gcc does it, with the second
+/// sign tested on both sides of the first. The engine makes one cast of each conversion, which
+/// leaves two empty blocks on the sides of the second test.
+#[test]
+fn two_unsigned_numbers_are_converted_to_doubles_and_divided() {
+    #[rustfmt::skip]
+    let code = [
+        0x48, 0x89, 0xf1, 0x48, 0x89, 0xfa,                   // mov rcx, rsi; mov rdx, rdi
+        0x48, 0x85, 0xc9, 0x74, 0x31,                         // test rcx, rcx; je 0x103c
+        0x48, 0x39, 0xd1, 0x72, 0x2c,                         // cmp rcx, rdx; jb 0x103c
+        0x48, 0x85, 0xd2, 0x78, 0x2c,                         // test rdx, rdx; js 0x1041
+        0x66, 0x0f, 0xef, 0xc0, 0xf2, 0x48, 0x0f, 0x2a, 0xc2, // pxor xmm0, xmm0; cvtsi2sd xmm0, rdx
+        0x48, 0x85, 0xc9, 0x78, 0x3c,                         // test rcx, rcx; js 0x105f
+        0x66, 0x0f, 0xef, 0xc9, 0xf2, 0x48, 0x0f, 0x2a, 0xc9, // pxor xmm1, xmm1; cvtsi2sd xmm1, rcx
+        0xf2, 0x0f, 0x5e, 0xc1, 0xf2, 0x41, 0x0f, 0x11, 0x00, // divsd xmm0, xmm1; movsd [r8], xmm0
+        0x4c, 0x89, 0xc0, 0x49, 0x89, 0x01, 0xc3,             // mov rax, r8; mov [r9], rax; ret
+        0x4c, 0x89, 0xc8, 0xeb, 0xf7,                         // mov rax, r9; jmp 0x1038
+        0x48, 0x89, 0xd0, 0x83, 0xe2, 0x01,                   // mov rax, rdx; and edx, 1
+        0x66, 0x0f, 0xef, 0xc0, 0x48, 0xd1, 0xe8,             // pxor xmm0, xmm0; shr rax, 1
+        0x48, 0x09, 0xd0, 0xf2, 0x48, 0x0f, 0x2a, 0xc0,       // or rax, rdx; cvtsi2sd xmm0, rax
+        0xf2, 0x0f, 0x58, 0xc0, 0x48, 0x85, 0xc9, 0x79, 0xc4, // addsd xmm0, xmm0; test rcx, rcx; jns 0x1023
+        0x48, 0x89, 0xc8, 0x83, 0xe1, 0x01,                   // mov rax, rcx; and ecx, 1
+        0x66, 0x0f, 0xef, 0xc9, 0x48, 0xd1, 0xe8,             // pxor xmm1, xmm1; shr rax, 1
+        0x48, 0x09, 0xc8, 0xf2, 0x48, 0x0f, 0x2a, 0xc8,       // or rax, rcx; cvtsi2sd xmm1, rax
+        0xf2, 0x0f, 0x58, 0xc9, 0xeb, 0xb2,                   // addsd xmm1, xmm1; jmp 0x102c
+    ];
+    let c_text = session(&code).decompile(0x1000).unwrap().c_text;
+    assert!(c_text.contains(" / (float8)param_2"), "{c_text}");
+}
+
 /// A damaged file can say that a struct holds itself, or that structs hold thousands of each other
 /// with nothing in any. The engine would follow the first until its stack ends, and the second
 /// takes 8000^3 looks to tell that it is empty.

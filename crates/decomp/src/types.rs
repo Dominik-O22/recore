@@ -129,6 +129,10 @@ pub struct Types {
     /// Whether a function with a name has the prototype the source gives that name, as BTF lists
     /// them, which need not be what the function at the address was compiled to take.
     pub functions_by_name: bool,
+    /// The functions a kernel's `TRACE_EVENT` writes, by address, with the struct of the event's
+    /// record, and the struct `current` points to: see [`crate::macros`].
+    pub records: HashMap<u64, TypeId>,
+    pub current: Option<TypeId>,
     /// The entries that stand for a type another file holds, a kernel where this is one of its
     /// modules, and the pointers to one. Of such a type an entry says at most how large it is, until
     /// something else tells which it is: see [`Types::learn`].
@@ -162,12 +166,17 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, elsewhere: HashSet::new(), nameless: HashSet::new(), pointer, names, made_up: HashMap::new(), next: HashMap::new() }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, records: HashMap::new(), current: None, elsewhere: HashSet::new(), nameless: HashSet::new(), pointer, names, made_up: HashMap::new(), next: HashMap::new() }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
     pub fn is_taken(&self, name: &str) -> bool {
         self.names.get(name).is_some_and(|known| known.2 == TAKEN)
+    }
+
+    /// The struct or union that goes by `name`, if it is defined.
+    pub fn composite(&self, name: &str) -> Option<TypeId> {
+        self.names.get(name).filter(|(_, kind, size)| matches!(kind, Named::Struct | Named::Union) && !matches!(*size, 0 | TAKEN)).map(|known| known.0)
     }
 
     /// Adds a type that has no name of its own.
@@ -900,11 +909,13 @@ pub struct Importer<'a> {
     given: HashSet<u64>,
     /// The globals handed over, by index into [`Types::globals`].
     given_globals: HashSet<usize>,
+    /// Whether the session knows what `current` points to.
+    given_current: bool,
 }
 
 impl<'a> Importer<'a> {
     pub fn new(types: &'a Types, stubs: HashMap<u64, u64>) -> Importer<'a> {
-        Importer { types, writer: Writer::new(types), compiler: None, stubs, given: HashSet::new(), given_globals: HashSet::new() }
+        Importer { types, writer: Writer::new(types), compiler: None, stubs, given: HashSet::new(), given_globals: HashSet::new(), given_current: false }
     }
 
     /// Has each prototype that is a function's by its name alone checked against the function's
@@ -967,13 +978,25 @@ impl<'a> Importer<'a> {
         given
     }
 
+    /// The name of the struct `id`, handed over with the types it is built from.
+    fn composite(&mut self, session: &mut crate::Session, id: TypeId) -> Option<&'a str> {
+        let Type::Composite { name, .. } = self.types.get(id) else { return None };
+        self.writer.named(id);
+        self.flush(session);
+        Some(name)
+    }
+
     /// Gives `session` the prototypes of the functions at `addrs` that have one and were not
-    /// given before. Call it with a function and the functions it calls before decompiling it.
+    /// given before, and what [`crate::macros`] says of values in them. Call it with a function and
+    /// the functions it calls before decompiling it.
     pub fn functions(&mut self, session: &mut crate::Session, addrs: impl IntoIterator<Item = u64>) {
+        let refused = |result: anyhow::Result<()>| result.unwrap_or_else(|error| eprintln!("debug information: {error}"));
+        let mut records = Vec::new();
         for addr in addrs {
             if let Some(function) = self.describes(addr)
                 && self.given.insert(addr)
             {
+                records.extend(self.types.records.get(&addr).map(|&record| (addr, record)));
                 let compiled = self.compiler.as_mut().map_or(Compiled::AsDeclared, |compiler| compiler.prototype(self.types, function));
                 match (compiled, self.types.get(function.prototype)) {
                     (Compiled::AsDeclared, Type::Function(prototype)) => self.writer.function(addr, prototype),
@@ -983,6 +1006,16 @@ impl<'a> Importer<'a> {
             }
         }
         self.flush(session);
+        for (addr, record) in records {
+            if let Some(name) = self.composite(session, record) {
+                refused(session.set_record(addr, name));
+            }
+        }
+        if let Some(task) = self.types.current.filter(|_| !std::mem::replace(&mut self.given_current, true))
+            && let Some(name) = self.composite(session, task)
+        {
+            refused(session.set_current(name));
+        }
     }
 
     /// Gives `session` the types that `text` names: a type name as a whole, or the words of a
@@ -1061,6 +1094,7 @@ fn kernel(path: &Path, image: &Image) -> Option<Types> {
     let btf = if image.kernel_module { crate::btf::module_types(path, image) } else { crate::btf::types(image) };
     let Some(mut types) = btf else { return crate::kcfi::types(image).map(|(_, types)| types) };
     crate::kcfi::add(image, &mut types);
+    crate::macros::add(image, &mut types);
     // A module's function of a type that only its kernel has, and no hash told.
     let mut functions = std::mem::take(&mut types.functions);
     functions.retain(|function| matches!(types.get(function.prototype), Type::Function(_)));
