@@ -30,6 +30,10 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `undefined1` to `undefined8`, as Ghidra's interface names them, where upstream's standalone
   default is `xunknown1` to `xunknown8`. Marked with a `recore:` comment.
 
+- `cpp/xml.y` and `cpp/xml.cc`, `XmlScan::getxmlchar`: takes each character from the stream's
+  buffer. Upstream calls `istream::get`, which was a third of the time it took to read the types
+  of a kernel module. Marked with a `recore:` comment.
+
 - `cpp/unionresolve.cc`: two guards for unions, which programs with debug information for C++
   library types reach. `ResolvedUnion::ResolvedUnion` takes a field number that the data-type it
   comes with does not have to mean the data-type as a whole, where upstream reads past the end

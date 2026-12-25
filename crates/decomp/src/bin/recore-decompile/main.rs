@@ -213,7 +213,8 @@ enum Command {
         list: usize,
     },
     /// Prints how many functions of the arm64 kernels and modules in a directory have a kCFI hash
-    /// before them, how many take a prototype from it, and how many binaries hash in each spelling.
+    /// before them, how many take a prototype from it, how many take one from the hashes and the BTF
+    /// of the file together, and how many binaries hash in each spelling.
     Kcfi { bin_dir: PathBuf },
     /// Reads a binary's debug information and gives its types to a decompiler session, printing
     /// what was found and how long each step took, and how long a child takes to be ready with

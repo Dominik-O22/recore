@@ -814,6 +814,8 @@ struct RdSession {
   map<uint64_t, vector<pair<string, string>>> local_names;
   // Where and as what each function decompiled so far returns its value, if it returns one.
   map<uint64_t, ParameterPieces> outputs;
+  // Functions the debug information says return a value and not of what size.
+  set<uint64_t> returns_value;
   // Functions whose result rd_returns_like settled, until they are next decompiled.
   set<uint64_t> returns_like;
   // The function rd_callers named and the calls to it it gave, for its next decompilation.
@@ -1230,6 +1232,18 @@ static bool follow_formats(RdSession *session, Funcdata *fd) {
   return changed;
 }
 
+// Whether all the function does with the pointer in x18 is to save its return address there, as
+// arm64 code built with the shadow call stack does. The platform passes that pointer from function to
+// function, so it is no parameter.
+static bool saves_to_shadow_stack(const Funcdata *fd, const MapEntry *x18) {
+  const Varnode *pointer = fd->findVarnodeInput(x18->getSize(), x18->getAddr());
+  if (pointer == nullptr) return false;
+  const VarnodeData &link = fd->getArch()->translate->getRegister("x30");
+  return all_of(pointer->beginDescend(), pointer->endDescend(), [&](const PcodeOp *op) {
+    return op->code() == CPUI_STORE && op->getIn(1) == pointer && op->getIn(2)->isInput() && op->getIn(2)->getAddr() == link.getAddr();
+  });
+}
+
 // Whether the function reads a register that its recovered prototype does not account for. Such
 // a prototype is incomplete, and Ghidra's parameter analysis does not pass it on to callers either.
 static bool reads_unexplained_register(Funcdata *fd) {
@@ -1239,8 +1253,9 @@ static bool reads_unexplained_register(Funcdata *fd) {
     const string &name = entry->getSymbol()->getName();
     if (name.compare(0, 3, "in_") != 0 || name == "in_FS_OFFSET") continue;
     if (entry->isDynamic()) continue;
-    const Address &addr = static_cast<const MapEntry *>(entry)->getAddr();
-    if (addr.getSpace()->getType() != IPTR_SPACEBASE) return true;
+    const MapEntry *mapped = static_cast<const MapEntry *>(entry);
+    if (name == "in_x18" && saves_to_shadow_stack(fd, mapped)) continue;
+    if (mapped->getAddr().getSpace()->getType() != IPTR_SPACEBASE) return true;
   }
   return false;
 }
@@ -2693,10 +2708,11 @@ static bool leaves_as_found(Funcdata &fd, ParamActive &active, int4 index) {
 }
 
 // Called where the engine found no value returned in the code of `fd`. If a caller reads the
-// result register after a call to it, makes that register the output: as wide as the widest read,
-// or the whole register where it also passes an argument, and no wider than the part of it the
-// function's code holds. It marks the register's trial in `active` and says it did. Where no
-// return could pass the value, it sets the output of the prototype instead.
+// result register after a call to it, or the debug information says that there is a value, makes
+// that register the output: as wide as the widest read, or the whole register where it also passes
+// an argument, and no wider than the part of it the function's code holds. It marks the register's
+// trial in `active` and says it did. Where no return could pass the value, it sets the output of
+// the prototype instead.
 static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamActive &active) {
   Architecture *arch = session->arch;
   VarnodeData result;
@@ -2715,8 +2731,11 @@ static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamAct
   // does with it after the call: a compiler that sees the callee knows that, and keeps using its
   // own value. Where the register also passes an argument, this takes a function that returns
   // that argument unchanged, as memcpy does, for one that returns nothing.
-  if (returns && leaves_as_found(fd, active, index)) return false;
-  int4 bytes = bytes_callers_read(session, session->offset(fd.getAddress()), result, whole ? 1 : (int4)result.size);
+  uint64_t entry = session->offset(fd.getAddress());
+  bool declared = session->returns_value.count(entry) != 0;
+  if (returns && !declared && leaves_as_found(fd, active, index)) return false;
+  int4 bytes = bytes_callers_read(session, entry, result, whole ? 1 : (int4)result.size);
+  if (bytes == 0 && declared) bytes = result.size;
   if (bytes == 0) return false;
   if (whole) bytes = result.size;
   Address low(result.space, big ? result.offset + result.size - bytes : result.offset);
@@ -3044,7 +3063,9 @@ static void decode_prototype(Architecture *arch, const Element *element, Prototy
 // `xml`, in order:
 //   <type>, <def>          a data type in the engine's own format, with exact field offsets
 //   <functype name id>     a named function type, for pointers to it; children as below
-//   <function addr>        the prototype of the function at `addr` (hex), from <p> children
+//   <function addr returns> the prototype of the function at `addr` (hex), from <p> children;
+//                          with `returns` "unknown", what it returns is left to find, and is
+//                          something
 //   <global addr name>     a global variable; its one child is its type
 // A child the engine rejects costs only itself: the answer lists those, one line each.
 static string add_types(RdSession *session, const char *xml) {
@@ -3077,6 +3098,10 @@ static string add_types(RdSession *session, const char *xml) {
         Funcdata *fd = session->function(stoull(attribute(element, "addr"), nullptr, 16));
         pieces.name = fd->getName();
         fd->getFuncProto().setPieces(pieces);
+        if (attribute(element, "returns") == "unknown") {
+          fd->getFuncProto().setOutputLock(false);
+          session->returns_value.insert(session->offset(fd->getAddress()));
+        }
       } else if (tag == "global") {
         Address where = session->address(stoull(attribute(element, "addr"), nullptr, 16));
         Datatype *type = decode_type(arch, element->getChildren().at(0));
@@ -3249,6 +3274,14 @@ static const Datatype *declared_struct(const Varnode *vn) {
   if (!vn->isInput() || vn->getType()->getMetatype() != TYPE_PTR) return nullptr;
   const Datatype *to = static_cast<const TypePointer *>(vn->getType())->getPtrTo();
   return to->getMetatype() == TYPE_STRUCT && to->isIncomplete() && to->getSize() == 0 ? to : nullptr;
+}
+
+// Whether a parameter is declared to point to bytes, which says no more than that it is a pointer:
+// struct recovery may give it a struct.
+static bool declared_bytes(const Varnode *vn) {
+  if (!vn->isInput() || vn->getType()->getMetatype() != TYPE_PTR) return false;
+  const Datatype *to = static_cast<const TypePointer *>(vn->getType())->getPtrTo();
+  return to->getMetatype() == TYPE_UNKNOWN && to->getSize() == 1;
 }
 
 // Whether a value can hold one of the pointers struct recovery follows.
@@ -3448,7 +3481,7 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
     int64_t offset = at.second - bases[found->second];
     object.low = min(object.low, offset);
     object.high = max(object.high, offset);
-    if (vn->isTypeLock()) {
+    if (vn->isTypeLock() && !declared_bytes(vn)) {
       const Datatype *to = declared_struct(vn);
       const Datatype *&held = declared[found->second];
       if (to == nullptr || (held != nullptr && held != to))
@@ -3542,7 +3575,7 @@ static void recover_structs(RdSession *session, Funcdata &fd) {
     if (type == nullptr) continue;
     Datatype *pointer = arch->types->getTypePointer(data->getAddrSize(), type, data->getWordSize());
     for (Varnode *root : gathered.root_nodes[i])
-      if (!root->isTypeLock() || declared_struct(root) != nullptr) root->updateType(pointer, true, true);
+      if (!root->isTypeLock() || declared_struct(root) != nullptr || declared_bytes(root)) root->updateType(pointer, true, true);
   }
 }
 
