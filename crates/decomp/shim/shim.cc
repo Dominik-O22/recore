@@ -2806,15 +2806,19 @@ static void dump_members(const RdSession *session, const Funcdata *fd, ostream &
   sort(ops.begin(), ops.end(), [](const PcodeOp *a, const PcodeOp *b) { return a->getTime() < b->getTime(); });
   CollectPcode lifted;
   for (const PcodeOp *op : ops) {
-    // A load keeps the place its instruction leaves the value in.
+    // A load keeps the place its instruction leaves the value in, or hands it to the cast of what
+    // it loads.
     int4 part = -1;
     if (op->code() == CPUI_LOAD) {
+      const Varnode *loaded = op->getOut();
+      const PcodeOp *use = loaded->loneDescend();
+      if (use != nullptr && use->code() == CPUI_CAST) loaded = use->getOut();
       lifted.clear();
       session->arch->translate->oneInstruction(lifted, op->getAddr());
       int4 loads = 0;
       for (const CollectPcode::Op &raw : lifted.ops) {
         if (raw.code != CPUI_LOAD) continue;
-        if (raw.output.getAddr() == op->getOut()->getAddr()) part = loads;
+        if (raw.output.getAddr() == op->getOut()->getAddr() || raw.output.getAddr() == loaded->getAddr()) part = loads;
         loads += 1;
       }
     }
@@ -3997,8 +4001,41 @@ static const Varnode *accessed(const PcodeOp *op, AddrSpace *data, const Varnode
   return op->getIn(1);
 }
 
-// The evidence for one function, with the tables it points into and the parameters of each
-// object, which a plan's lock goes on.
+// The member of `type`, or of a struct in it, that starts at `offset` and is `size` bytes: one for
+// each alternative of a union, and none where nothing starts there.
+static vector<Datatype *> members_at(Datatype *type, int8 offset, int4 size) {
+  while (type != nullptr && type->getSize() >= size) {
+    if (type->getMetatype() == TYPE_UNION) {
+      vector<Datatype *> all;
+      for (int4 i = 0; i < type->numDepend(); ++i)
+        for (Datatype *member : members_at(type->getDepend(i), offset, size)) all.push_back(member);
+      return all;
+    }
+    if (type->getMetatype() != TYPE_STRUCT && type->getMetatype() != TYPE_ARRAY) {
+      if (offset == 0 && type->getSize() == size) return {type};
+      break;
+    }
+    type = type->getSubType(offset, &offset);
+  }
+  return {};
+}
+
+// The struct or union `type` points to, or null.
+static Datatype *struct_behind(const Datatype *type) {
+  if (type->getMetatype() != TYPE_PTR) return nullptr;
+  Datatype *to = static_cast<const TypePointer *>(type)->getPtrTo();
+  return to->getMetatype() == TYPE_STRUCT || to->getMetatype() == TYPE_UNION ? to : nullptr;
+}
+
+// Whether `type` says nothing of what a pointer of it points to.
+static bool points_to_anything(const Datatype *type) {
+  if (type->getMetatype() != TYPE_PTR) return type->getMetatype() == TYPE_UNKNOWN;
+  type_metatype to = static_cast<const TypePointer *>(type)->getPtrTo()->getMetatype();
+  return to == TYPE_VOID || to == TYPE_UNKNOWN;
+}
+
+// The evidence for one function, with the tables it points into and the values of each object
+// that a plan's lock goes on: its parameters, and what comes from a `void *` member.
 struct Gathered {
   RdEvidence evidence;
   vector<RdObject> objects;
@@ -4033,6 +4070,7 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
   if (roots.empty()) return;
   // Values the code uses as numbers, not pointers: an object they belong to is no struct.
   vector<const Varnode *> numeric;
+  vector<pair<const Varnode *, const Varnode *>> compared;
   const int64_t far = 0x10000;
   for (auto it = fd.beginOpAlive(); it != fd.endOpAlive(); ++it) {
     const PcodeOp *op = *it;
@@ -4048,6 +4086,7 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
         for (int4 slot = 0; slot < 2; ++slot)
           if (input(slot)->isConstant() && input(slot)->getOffset() != 0 && pointer_value(input(1 - slot), word))
             numeric.push_back(input(1 - slot));
+        if ((op->code() == CPUI_INT_EQUAL || op->code() == CPUI_INT_NOTEQUAL) && pointer_value(input(0), word) && pointer_value(input(1), word)) compared.push_back({input(0), input(1)});
         continue;
       default:
         break;
@@ -4154,6 +4193,125 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
   }
   out.objects.assign(classes.size(), RdObject{INT64_MAX, INT64_MIN, 0, 0, 0, nullptr});
   out.root_nodes.assign(classes.size(), {});
+  // A `void *` member says nothing of its object, such as the struct a driver keeps in its device's
+  // `driver_data`. So the object gets one as that of a parameter without a type does, unless a
+  // declared type says elsewhere what it is, or the code calculates with it as with a number.
+  struct Known {
+    int cls;
+    Datatype *type;
+    int64_t start;  // where in the class the struct starts
+  };
+  vector<Known> known;
+  set<int> typed;
+  auto declare = [&](const Varnode *vn, const Datatype *type) {
+    if (vn == nullptr || points_to_anything(type) || !objects.has(vn)) return;
+    pair<int, int64_t> at = objects.find(vn);
+    auto found = numbers.find(at.first);
+    if (found == numbers.end() || at.second == bases[found->second]) typed.insert(at.first);
+    Datatype *to = struct_behind(type);
+    if (to == nullptr || to->isIncomplete()) return;
+    if (none_of(known.begin(), known.end(), [&](const Known &other) { return other.cls == at.first && other.type == to && other.start == at.second; }))
+      known.push_back({at.first, to, at.second});
+  };
+  auto takes = [&](const PcodeOp *call, const FuncProto &callee) {
+    for (int4 i = 0; i < callee.numParams() && i + 1 < call->numInput(); ++i) {
+      const Varnode *vn = call->getIn(i + 1);
+      const Datatype *type = callee.getParam(i)->getType();
+      declare(vn, type);
+      // The address of a struct on the stack says what its members hold.
+      const PcodeOp *def = vn->isWritten() ? vn->getDef() : nullptr;
+      Datatype *to = struct_behind(type);
+      if (to == nullptr || def == nullptr || (def->code() != CPUI_INT_ADD && def->code() != CPUI_PTRSUB) || !def->getIn(0)->isSpacebase() || !def->getIn(1)->isConstant()) continue;
+      for (const Varnode *held : objects.nodes) {
+        if (held->getSpace() != stack) continue;
+        uintb offset = stack->wrapOffset(held->getOffset() - def->getIn(1)->getOffset());
+        if (offset >= (uintb)to->getSize()) continue;
+        for (Datatype *member : members_at(to, (int8)offset, word)) declare(held, member);
+      }
+    }
+  };
+  for (const Varnode *vn : objects.nodes)
+    if (vn->isTypeLock()) declare(vn, vn->getType());
+  for (int4 i = 0; i < fd.numCalls(); ++i) {
+    const FuncCallSpecs *fc = fd.getCallSpecs(i);
+    if (fc->isOutputLocked()) declare(fc->getOp()->getOut(), fc->getOutputType());
+    if (fc->isInputLocked()) takes(fc->getOp(), *fc);
+  }
+  if (proto.isOutputLocked())
+    for (auto it = fd.beginOp(CPUI_RETURN); it != fd.endOp(CPUI_RETURN); ++it)
+      if (!(*it)->isDead() && (*it)->numInput() > 1) declare((*it)->getIn(1), proto.getOutputType());
+  for (size_t i = 0; i < known.size(); ++i) {
+    const Known at = known[i];
+    for (const auto &field : pointed[at.cls]) {
+      if (field.first < at.start) continue;
+      for (const Datatype *type : members_at(at.type, field.first - at.start, word)) {
+        declare(field.second, type);
+        // A member that points to a function says what a call through it takes.
+        const Datatype *to = type->getMetatype() == TYPE_PTR ? static_cast<const TypePointer *>(type)->getPtrTo() : type;
+        const FuncProto *callee = to->getMetatype() == TYPE_CODE ? static_cast<const TypeCode *>(to)->getPrototype() : nullptr;
+        for (int4 call = 0; callee != nullptr && call < fd.numCalls(); ++call) {
+          const PcodeOp *op = fd.getCallSpecs(call)->getOp();
+          if (op->code() == CPUI_CALLIND && objects.has(op->getIn(0)) && objects.find(op->getIn(0)) == objects.find(field.second)) takes(op, *callee);
+        }
+      }
+    }
+    // A pointer compared with one to a struct points to that struct too.
+    for (const pair<const Varnode *, const Varnode *> &two : compared)
+      for (const auto &sides : {two, make_pair(two.second, two.first)})
+        if (objects.find(sides.first) == make_pair(at.cls, at.start)) declare(sides.second, arch->types->getTypePointer(word, at.type, data->getWordSize()));
+  }
+  for (const Varnode *vn : objects.nodes) {
+    if (!vn->isWritten()) continue;
+    switch (vn->getDef()->code()) {
+      case CPUI_INT_LEFT:
+      case CPUI_INT_RIGHT:
+      case CPUI_INT_SRIGHT:
+      case CPUI_INT_MULT:
+      case CPUI_INT_DIV:
+      case CPUI_INT_REM:
+      case CPUI_INT_ZEXT:
+      case CPUI_INT_SEXT:
+        typed.insert(objects.find(vn).first);
+      default:
+        break;
+    }
+  }
+  // The name of such an object's slot is the parameter's with the offsets of the members that lead
+  // to the object, each from the first struct declared in the class it is a member of.
+  map<int, int64_t> first;
+  for (const Known &at : known) {
+    auto found = first.emplace(at.cls, at.start).first;
+    found->second = min(found->second, at.start);
+  }
+  map<int, string> slots;
+  vector<int> reached;
+  for (const Varnode *root : roots) {
+    ostringstream slot;
+    if (root->getSpace() == stack)
+      slot << "stack" << hex << root->getOffset();
+    else
+      slot << arch->translate->getRegisterName(root->getSpace(), root->getOffset(), root->getSize());
+    if (root->isTypeLock() && slots.emplace(objects.find(root).first, slot.str()).second) reached.push_back(objects.find(root).first);
+  }
+  map<int, string> starts;
+  for (size_t i = 0; i < reached.size(); ++i) {
+    for (const Known &at : known) {
+      if (at.cls != reached[i]) continue;
+      for (const auto &field : pointed[at.cls]) {
+        if (field.first < at.start) continue;
+        vector<Datatype *> types = members_at(at.type, field.first - at.start, word);
+        if (types.empty()) continue;
+        pair<int, int64_t> child = objects.find(field.second);
+        ostringstream slot;
+        slot << slots[at.cls] << '_' << hex << field.first - first[at.cls];
+        if (!all_of(types.begin(), types.end(), points_to_anything)) {
+          if (slots.emplace(child.first, slot.str()).second) reached.push_back(child.first);
+        } else if (typed.count(child.first) == 0 && first.count(child.first) == 0 && child.second == bases[numbers[child.first]]) {
+          starts.emplace(child.first, slot.str());
+        }
+      }
+    }
+  }
   vector<const Datatype *> declared(classes.size(), nullptr);
   for (const Varnode *vn : objects.nodes) {
     pair<int, int64_t> at = objects.find(vn);
@@ -4217,6 +4375,37 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
       out.registers.push_back(reg);
       out.passed.push_back({found->second, session->offset(fc->getEntryAddress()), on_stack ? nullptr : out.registers.back().c_str(),
                             on_stack ? where.getOffset() : 0, at.second - bases[found->second]});
+    }
+  }
+  // No type reaches these objects from the member, so each value that is one is locked.
+  set<int> below;
+  vector<int> next;
+  for (const auto &start : starts) {
+    uint32_t object = numbers[start.first];
+    out.registers.push_back(start.second);
+    out.roots.push_back({object, out.registers.back().c_str(), 0, 0});
+    for (const Varnode *vn : objects.nodes) {
+      OpCode code = vn->isWritten() ? vn->getDef()->code() : CPUI_COPY;
+      if ((code == CPUI_LOAD || code == CPUI_CALL || code == CPUI_CALLIND) && objects.find(vn) == make_pair(start.first, bases[object]))
+        out.root_nodes[object].push_back(const_cast<Varnode *>(vn));
+    }
+    below.insert(start.first);
+    next.push_back(start.first);
+  }
+  // Nor does a struct below one of them replace a declared type. One without a layout is no type to
+  // replace: a recovered struct prints under its name.
+  while (!next.empty()) {
+    int cls = next.back();
+    next.pop_back();
+    for (const auto &field : pointed[cls]) {
+      int child = objects.find(field.second).first;
+      if (!below.insert(child).second) continue;
+      RdObject &object = out.objects[numbers[child]];
+      if (object.label != nullptr) continue;
+      if (typed.count(child) != 0 || first.count(child) != 0)
+        object.locked = 1;
+      else
+        next.push_back(child);
     }
   }
   for (const auto &steps : objects.strides) {

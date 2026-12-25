@@ -8,8 +8,8 @@ use std::path::Path;
 
 use recore::edits::Edits;
 use recore::structs::Slot;
-use recore_decomp::{Converged, Session};
 use recore_decomp::types::{self, Type};
+use recore_decomp::{Converged, Section, Session, Target, vendored_spec_dir};
 
 // The functions of the two builds, which are stripped.
 const ELF_TOUCH: u64 = 0x401000;
@@ -63,6 +63,86 @@ fn a_parameter_declared_to_point_to_a_struct_with_no_layout_shows_its_fields_und
     assert!(c_text.contains("(conn *param_1,int4 param_2)"), "{c_text}");
     assert!(c_text.contains("if (param_1->field_0x10 < param_2)"), "{c_text}");
     assert!(c_text.contains("param_1->field_0x8->field_0x4 = param_2;"), "{c_text}");
+}
+
+/// `struct state { uint4 id, count; }`, `struct request { state *of; }` and `struct device { uint8
+/// id; void *driver_data; }`, and three functions that take a device and read 4 bytes at 4 of its
+/// driver data. The second hands that to `reset`, which takes a `state`, and the third puts it in
+/// a `request` on the stack, which it hands to `submit`.
+fn driver() -> Session {
+    let words: [u32; 21] = [
+        0xf940_0408, // 0x1000: ldr x8, [x0, #0x8]
+        0xb940_0500, // ldr w0, [x8, #0x4]
+        0xd65f_03c0, // ret
+        0xa9bf_7bfd, // 0x100c: stp x29, x30, [sp, #-0x10]!
+        0xf940_0400, // ldr x0, [x0, #0x8]
+        0xb940_0401, // ldr w1, [x0, #0x4]
+        0x9400_0003, // bl 0x1024
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #0x10
+        0xd65f_03c0, // ret
+        0xd65f_03c0, // 0x1024: ret
+        0xd100_83ff, // 0x1028: sub sp, sp, #0x20
+        0xa901_7bfd, // stp x29, x30, [sp, #0x10]
+        0xf940_0408, // ldr x8, [x0, #0x8]
+        0xb940_0501, // ldr w1, [x8, #0x4]
+        0xf900_07e8, // str x8, [sp, #0x8]
+        0x9100_23e0, // add x0, sp, #0x8
+        0x9400_0004, // bl 0x1050
+        0xa941_7bfd, // ldp x29, x30, [sp, #0x10]
+        0x9100_83ff, // add sp, sp, #0x20
+        0xd65f_03c0, // ret
+        0xd65f_03c0, // 0x1050: ret
+    ];
+    let mut types = types::Types::new(8);
+    let field = |name: &str, offset, kind| types::Field { name: name.into(), offset, kind, bits: None };
+    let word = types.add(Type::Base { base: types::Base::Uint, size: 4 });
+    let long = types.add(Type::Base { base: types::Base::Uint, size: 8 });
+    let state = types.named(types::Named::Struct, "state", 8).0;
+    types.set_fields(state, vec![field("id", 0, word), field("count", 4, word)]);
+    let request = types.named(types::Named::Struct, "request", 8).0;
+    let of = types.add(Type::Pointer(state));
+    types.set_fields(request, vec![field("of", 0, of)]);
+    let device = types.named(types::Named::Struct, "device", 16).0;
+    let anything = types.add(Type::Pointer(types::VOID));
+    types.set_fields(device, vec![field("id", 0, long), field("driver_data", 8, anything)]);
+    let mut writer = types::Writer::new(&types);
+    writer.named(request);
+    writer.named(device);
+
+    let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let section = Section { addr: 0x1000, data: &code, readonly: true, code: true };
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::Aarch64, &[section]).unwrap();
+    assert_eq!(session.add_types(&writer.take().unwrap()).unwrap(), Vec::<String>::new());
+    for (addr, name, prototype) in [
+        (0x1000, "count", "extern uint4 count(device *dev);"),
+        (0x100c, "restart", "extern void restart(device *dev);"),
+        (0x1024, "reset", "extern void reset(state *old, uint4 count);"),
+        (0x1028, "send", "extern void send(device *dev);"),
+        (0x1050, "submit", "extern void submit(request *one, uint4 count);"),
+    ] {
+        session.name_function(addr, name).unwrap();
+        session.declare(prototype).unwrap();
+    }
+    session
+}
+
+#[test]
+fn what_a_void_pointer_member_points_to_shows_its_fields() {
+    let mut session = driver();
+    let c_text = session.decompile(0x1000).unwrap().c_text;
+    assert!(c_text.contains("return ((S_1000_x0_8 *)dev->driver_data)->field_0x4;"), "{c_text}");
+    assert_eq!(session.type_layout("S_1000_x0_8").unwrap(), "struct S_1000_x0_8, 8 bytes, alignment 4\n  +0x4 undefined4 field_0x4 (4 bytes)\n");
+}
+
+/// The struct a callee is declared to take is known, and so is what a member of one on the stack
+/// points to. None is recovered in its place.
+#[test]
+fn what_a_void_pointer_member_points_to_keeps_the_type_declared_elsewhere() {
+    for function in [0x100c, 0x1028] {
+        let c_text = driver().decompile(function).unwrap().c_text;
+        assert!(c_text.contains("->count"), "{c_text}");
+        assert!(!c_text.contains("S_"), "{c_text}");
+    }
 }
 
 /// DWARF can give a struct a size and no field the reader keeps. That size is a layout of sorts,
