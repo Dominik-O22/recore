@@ -345,16 +345,27 @@ pub struct JumpTable {
     pub targets: Vec<u64>,
 }
 
-/// A variable of a decompiled function: a parameter, a stack variable or a temporary.
 /// What calls a function, for what its callers do with its result: see [`Session::callers`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Callers {
     /// Calls to it from other functions that come back.
     pub calls: Vec<u64>,
-    /// Whether nothing else calls it, so that a result none of `calls` reads is read by no one.
-    pub all: bool,
+    pub others: Others,
 }
 
+/// The calls to a function that are not among [`Callers::calls`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum Others {
+    /// There are none, so a result that none of the calls given reads is read by no one.
+    #[default]
+    None,
+    /// Code in which recore sees no call may call it.
+    Unseen,
+    /// recore sees calls it leaves out.
+    Seen,
+}
+
+/// A variable of a decompiled function: a parameter, a stack variable or a temporary.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Local {
     /// As the C spells it.
@@ -851,7 +862,7 @@ impl Session {
     /// [`Session::returns_like`] says, returns nothing if nothing reads that. The session reads each
     /// function's callers once.
     pub fn callers(&mut self, function: u64, callers: &Callers) {
-        unsafe { ffi::rd_callers(self.raw.as_ptr(), function, callers.calls.as_ptr(), callers.calls.len(), callers.all.into()) }
+        unsafe { ffi::rd_callers(self.raw.as_ptr(), function, callers.calls.as_ptr(), callers.calls.len(), callers.others as i32) }
     }
 
     /// Whether the code after one of the calls in `callers`, given as for
