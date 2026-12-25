@@ -97,7 +97,7 @@ An ELF file that is not stripped names its own functions and data, and recore ta
 
 In the C a variable has the size its symbol gives, where that is 2, 4 or 8 bytes, and one that shares its name with another or with a function has its address after it, as in `calls_00403048`.
 
-A function symbol with a size starts a function that nothing else led to, unless the code before it runs on or jumps into it, or it is only padding. It gives the function no size, so a symbol table that lies costs the names and splits no function that recore can see is one. In 18 programs that gcc, clang, cargo, go and zig built, recore starts a function at 12,289 of the 12,312 addresses `nm` lists one at.
+A function symbol with a size starts a function that nothing else led to, unless the code before it runs on or jumps into it, or it is only padding. It gives the function no size, and a symbol table that lies costs the names and rarely splits a function: of 9,650 false symbols put inside the functions of a Go program, 13 did. In 18 programs that gcc, clang, cargo, go and zig built, recore starts a function at 12,289 of the 12,312 addresses `nm` lists one at.
 
 ## Fast is not sloppy
 

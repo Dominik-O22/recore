@@ -48,12 +48,12 @@ fn a_symbol_table_that_lies_splits_no_function() {
     }
 }
 
-/// The functions found in `code`, whose first byte is the entry, with `claim` in the symbol table.
-fn found(code: &[u8], claim: (u64, u64)) -> Vec<u64> {
+/// The functions found in `code`, whose first byte is the entry, with `claims` in the symbol table.
+fn found(code: &[u8], claims: &[(u64, u64)]) -> Vec<u64> {
     const BASE: u64 = 0x401000;
     let text = Section { name: ".text".into(), addr: BASE, data: code.to_vec(), file_offset: None, executable: true, writable: false };
     let mut image = Image::bare("claims".into(), Format::Elf, Machine::X86_64, BASE, vec![text]);
-    image.claimed_functions = vec![(BASE + claim.0, BASE + claim.1)];
+    image.claimed_functions = claims.iter().map(|&(start, end)| (BASE + start, BASE + end)).collect();
     recore::analyze(&image).functions.iter().map(|function| function.addr - BASE).collect()
 }
 
@@ -61,14 +61,17 @@ fn found(code: &[u8], claim: (u64, u64)) -> Vec<u64> {
 fn what_leads_to_the_code_tells_a_function_from_a_block() {
     // Nothing leads to the code after the return.
     let apart = [0x31, 0xc0, 0xc3, 0xb8, 1, 0, 0, 0, 0xc3];
-    assert_eq!(found(&apart, (3, 9)), [0, 3]);
+    assert_eq!(found(&apart, &[(3, 9)]), [0, 3]);
     // test edi, edi; je 7; xor eax, eax; ret; mov eax, 1; ret
     let block = [0x85, 0xff, 0x74, 3, 0x31, 0xc0, 0xc3, 0xb8, 1, 0, 0, 0, 0xc3];
-    assert_eq!(found(&block, (7, 13)), [0]);
+    assert_eq!(found(&block, &[(7, 13)]), [0]);
+    // je 7; je 8; xor eax, eax; ret; ret; ret: the second is a block once the first is one.
+    let blocks = [0x74, 5, 0x74, 4, 0x31, 0xc0, 0xc3, 0xc3, 0xc3];
+    assert_eq!(found(&blocks, &[(7, 8), (8, 9)]), [0]);
     // xor eax, eax; jmp 8, past padding: a tail call. No compiler jumps to its own next block.
     let tail_call = [0x31, 0xc0, 0xeb, 4, 0xcc, 0xcc, 0xcc, 0xcc, 0xb8, 1, 0, 0, 0, 0xc3];
-    assert_eq!(found(&tail_call, (8, 14)), [0, 8]);
+    assert_eq!(found(&tail_call, &[(8, 14)]), [0, 8]);
     // Go marks where its code ends with a function symbol at padding.
     let mark = [0x31, 0xc0, 0xc3, 0xcc, 0xcc, 0xcc];
-    assert_eq!(found(&mark, (4, 5)), [0]);
+    assert_eq!(found(&mark, &[(4, 5)]), [0]);
 }

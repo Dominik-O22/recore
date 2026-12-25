@@ -1039,19 +1039,21 @@ impl<'a, A: Arch> Explorer<'a, A> {
 
     /// Removes the entry points that only a symbol speaks for where the function before turns out to
     /// go on there: its code runs on into the address or jumps to it. Not where the jump only steps
-    /// over padding. No compiler jumps from one block to the next, so that is a tail call. Returns
-    /// whether it removed any, which may show another to be such a block.
-    fn demote_claimed_blocks(&mut self) -> bool {
+    /// over padding. No compiler jumps from one block to the next, so that is a tail call. In order
+    /// of address, as removing one may show the next to be such a block.
+    fn demote_claimed_blocks(&mut self) {
         let claims: Vec<u64> = self.starts.iter().filter(|&(&addr, &origin)| origin == Origin::Symbol && !self.is_referenced(addr)).map(|(&addr, _)| addr).collect();
-        if claims.is_empty() {
-            return false;
-        }
         let is_claim = AddrSet::new(claims.iter().copied());
-        let mut blocks: BTreeSet<u64> = claims.into_iter().filter(|&addr| self.falls_into(addr)).collect();
-        let into = self.jumps.iter().filter(|&&(from, to)| from < to && is_claim.contains(to) && self.starts.range(from + 1..to).next().is_none());
-        blocks.extend(into.filter(|&&(from, to)| !self.only_padding_between(from, to)).map(|&(_, to)| to));
-        self.starts.retain(|addr, _| !blocks.contains(addr));
-        !blocks.is_empty()
+        // The jumps forwards to each claim, by where they land.
+        let mut jumps: Vec<(u64, u64)> = self.jumps.iter().filter(|&&(from, to)| from < to && is_claim.contains(to)).map(|&(from, to)| (to, from)).collect();
+        jumps.sort_unstable();
+        for addr in claims {
+            let function = self.starts.range(..addr).next_back().map_or(0, |(&start, _)| start);
+            let within = &jumps[jumps.partition_point(|&jump| jump < (addr, function))..jumps.partition_point(|&(to, _)| to <= addr)];
+            if self.falls_into(addr) || within.iter().any(|&(_, from)| !self.only_padding_between(from, addr)) {
+                self.starts.remove(&addr);
+            }
+        }
     }
 
     /// Whether only padding lies between the instruction at `from` and `to`.
@@ -1984,7 +1986,7 @@ fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a
         return explorer;
     }
     let _phase = phase::scope("discover/demote");
-    while explorer.demote_claimed_blocks() {}
+    explorer.demote_claimed_blocks();
     explorer.demote_table_addresses();
     explorer.demote_case_targets();
     while explorer.demote_crossed_starts() {}
