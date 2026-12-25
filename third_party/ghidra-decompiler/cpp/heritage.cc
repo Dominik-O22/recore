@@ -2190,7 +2190,8 @@ void Heritage::splitJoinWrite(Varnode *vn,JoinRecord *joinrec)
 	op = split;		// Keep -op- as the latest op in the split construction
       }
       if (!leasthalf->isConstant()) {
-	PcodeOp *split = fd->newOp(2,op->getAddr());
+	// recore: nothing was split off yet where the most significant piece is padding
+	PcodeOp *split = fd->newOp(2,(op == (PcodeOp *)0) ? bb->getStart() : op->getAddr());
 	fd->opSetOpcode(split,CPUI_SUBPIECE);
 	fd->opSetOutput(split,leasthalf);
 	fd->opSetInput(split,curvn,0);

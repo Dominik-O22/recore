@@ -19,9 +19,11 @@ fn decompiled(name: &str, function: &str, layout: &str) -> (String, String) {
     let analysis = recore::analyze(&image);
     let debug = types::load(&path, &image).expect("the fixture has debug information");
     let mut session = Session::from_image(&image, &analysis).unwrap();
+    session.add_strings(&image, &analysis).unwrap();
     let mut importer = Importer::new(&debug, Default::default());
     importer.globals(&mut session);
-    let addr = debug.functions.iter().find(|found| found.name == function).expect("the function is described").addr;
+    let described = debug.functions.iter().find(|found| found.name == function).map(|found| found.addr);
+    let addr = described.or_else(|| image.symbol_names.iter().find(|named| named.1 == function).map(|named| *named.0)).expect("the function is in the file");
     let called = analysis.calls.iter().filter_map(|call| if let CallTarget::Function(to) = call.target { Some(to) } else { None });
     importer.functions(&mut session, std::iter::once(addr).chain(called));
     (session.decompile(addr).unwrap().c_text, session.type_layout(layout).unwrap())
@@ -273,6 +275,32 @@ fn a_go_function_takes_and_returns_what_its_source_says() {
     // Of a function in assembly, the debug information says only where it is.
     let same = c_of("main.same");
     assert!(same.contains("(a,b,n)"), "{same}");
+    // A struct may end in padding, and a function called through a value may take and return one.
+    let pads = c_of("main.pads");
+    assert!(pads.contains("p->n = v.n;") && pads.contains("p->b = v.b;"), "{pads}");
+    let calls = c_of("main.calls");
+    assert!(calls.contains(".b = v.b;") && calls.contains("(**f)(") && calls.contains(".r0;"), "{calls}");
+    let imaginary = c_of("main.imaginary");
+    assert!(imaginary.contains("return c.imag;"), "{imaginary}");
+    // Past the registers, two bytes lie side by side on the stack.
+    let packed = c_of("main.packed");
+    assert!(packed.contains("return x + y;") || packed.contains("return y + x;"), "{packed}");
+}
+
+/// What only looks like a string is none, and what is not called as Go's functions are has no
+/// prototype that says it is.
+#[test]
+fn a_go_program_shows_no_string_or_prototype_it_does_not_have() {
+    let c_of = |function: &str| decompiled("regabi.elf", function, "int8").0;
+    // The bytes of an address, which would read `A!@`.
+    let boxes = c_of("main.boxes");
+    assert!(boxes.contains("p->data = ") && !boxes.contains('"'), "{boxes}");
+    // Its argument is on the stack.
+    let wrapped = c_of("main.wrapped.abi0");
+    assert!(!wrapped.contains("int8 n"), "{wrapped}");
+    // The number after a string of C is not its length.
+    let reports = c_of("reports");
+    assert!(reports.contains("\"the disk is nearly full\""), "{reports}");
 }
 
 /// No compiler writes these, but a file can hold them: the type of `*table` is made `const` itself,

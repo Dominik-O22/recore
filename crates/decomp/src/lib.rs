@@ -724,9 +724,11 @@ impl Session {
         Ok(())
     }
 
-    /// Declares the strings recore found, so that references to them print as literals.
-    pub fn add_strings(&mut self, analysis: &Analysis) -> Result<()> {
-        for string in &analysis.strings {
+    /// Declares the strings recore found, so that references to them print as literals. Not those
+    /// among Go's constants, which are other strings run together, or the bytes of an address.
+    pub fn add_strings(&mut self, image: &Image, analysis: &Analysis) -> Result<()> {
+        let constants = image.go_constants();
+        for string in analysis.strings.iter().filter(|string| !constants.iter().any(|range| range.contains(&string.addr))) {
             // Named in Ghidra's style: a readable prefix of the text, then the address.
             let prefix: String = string.text.chars().take(16).map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             let chars = if string.wide { string.text.encode_utf16().count() } else { string.text.len() };

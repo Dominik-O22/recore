@@ -305,7 +305,10 @@ fn unpack_sections<'d>(file: &object::File<'d>, needed: &[gimli::SectionId]) -> 
 fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Result<Located> {
     with_reader(path, machine, locations, roots, |_, _| (), |mut reader, surveys, file| {
         // The compiler's copies of a function that take other parameters than the source says.
-        let clones: HashSet<u64> = file.symbols().filter(|symbol| symbol.name().is_ok_and(|name| [".isra.", ".constprop.", ".part."].iter().any(|mark| name.contains(mark)))).map(|symbol| symbol.address()).collect();
+        // And the wrappers Go's linker calls `.abi0`, which find their arguments on the stack, whatever
+        // else its compiler does. `morestack` takes none.
+        let other = |name: &str| [".isra.", ".constprop.", ".part."].iter().any(|mark| name.contains(mark)) || name.ends_with(".abi0") && !name.starts_with("runtime.morestack");
+        let unlike_source: HashSet<u64> = file.symbols().filter(|symbol| symbol.name().is_ok_and(other)).map(|symbol| symbol.address()).collect();
         let (mut functions, mut globals) = (Vec::new(), Vec::new());
         for (index, (survey, ())) in surveys.into_iter().enumerate() {
             let prototypes = reader.calls[index] != Calls::AsOldGo;
@@ -318,7 +321,7 @@ fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Re
                 let found = reader.parameters(die, addr);
                 parameters.insert(addr, found);
             }
-            if prototype && !clones.contains(&addr) {
+            if prototype && !unlike_source.contains(&addr) {
                 reader.function(die, addr);
             }
         }
@@ -616,6 +619,16 @@ impl<'a> Reader<'a> {
         self.seen.insert(die, VOID);
         let number = |name| entry.attr(name).and_then(|attr| attr.udata_value());
         let id = match entry.tag() {
+            // Go passes the two floats each in a register.
+            gimli::DW_TAG_base_type if self.calls[die.0] != Calls::AsC && entry.attr_value(gimli::DW_AT_encoding) == Some(gimli::AttributeValue::Encoding(gimli::DW_ATE_complex_float)) => {
+                let size = number(gimli::DW_AT_byte_size).unwrap_or(16);
+                let (id, fill) = self.types.named(Named::Struct, &self.qualified(die), size);
+                if fill {
+                    let kind = self.types.add(Type::Base { base: Base::Float, size: size / 2 });
+                    self.types.set_fields(id, ["real", "imag"].into_iter().zip([0, size / 2]).map(|(name, offset)| Field { name: name.into(), offset, kind, bits: None }).collect());
+                }
+                id
+            }
             gimli::DW_TAG_base_type => {
                 let base = match entry.attr_value(gimli::DW_AT_encoding) {
                     Some(gimli::AttributeValue::Encoding(gimli::DW_ATE_float)) => Base::Float,
@@ -952,16 +965,22 @@ impl<'a> Reader<'a> {
         let mut prototype = self.prototype(die);
         // Of a function in assembly Go's linker says where it is and not what it takes.
         if self.calls[die.0] != Calls::AsC && self.is_assembly(die) {
-            if name.starts_with("runtime.gcWriteBarrier") {
-                let pointer = self.types.add(Type::Pointer(VOID));
-                prototype.returns = self.types.add(Type::Pointer(pointer));
-                prototype.convention = Some("golang_write_barrier");
-            } else if !name.starts_with("runtime.morestack") {
-                // One called `.abi0` finds its arguments on the stack.
-                if !name.ends_with(".abi0") {
-                    self.types.conventions.insert(addr, "golang");
+            match name.strip_prefix("runtime.gcWriteBarrier") {
+                Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8") => {
+                    let pointer = self.types.add(Type::Pointer(VOID));
+                    prototype.returns = self.types.add(Type::Pointer(pointer));
+                    prototype.convention = Some("golang_write_barrier");
                 }
-                return;
+                // Before Go 1.21 they took a value and stored it, in registers of their own.
+                Some(_) => return,
+                None if name.starts_with("runtime.morestack") => {}
+                None => {
+                    // One without a package, as `_cgo_topofstack`, is called from C or in its own way.
+                    if name.contains('.') {
+                        self.types.conventions.insert(addr, "golang");
+                    }
+                    return;
+                }
             }
         }
         let prototype = self.types.add(Type::Function(prototype));

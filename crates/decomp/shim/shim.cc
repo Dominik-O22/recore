@@ -641,6 +641,11 @@ static uintb set_beside(const PcodeOp *op, const Varnode *vn) {
 // the pointer, with the length beside it where `reader` puts it.
 static bool counted_string(const Architecture *arch, const Varnode *vn, const PcodeOp *reader, Address &at, int4 &size) {
   const PcodeOp *def = vn->getDef();
+  // Code of C in the program has strings that end in zero.
+  const PcodeOp *user = reader != nullptr ? reader : def;
+  if (user == nullptr) return false;
+  const Funcdata *fd = user->getParent()->getFuncdata();
+  if (!fd->getFuncProto().hasModel() || fd->getFuncProto().getModelName() != "golang") return false;
   const bool joined = def != nullptr && (def->code() == CPUI_PIECE || def->code() == CPUI_INT_ZEXT);
   uintb length = 0;
   if (joined) {

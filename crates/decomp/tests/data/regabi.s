@@ -6,11 +6,24 @@
 #   func keep(p **uint8, v *uint8) { *p = v }
 #   func name(p *string) { *p = "some" }
 #   func same(n int, a, b *uint8) bool { return memequal(a, b, n) }
+#   type tail struct { n int; b uint8 }
+#   func pads(p *tail, v tail) { *p = v }
+#   func calls(f func(tail) (int, bool), v tail) int { n, _ := f(v); return n }
+#   func imaginary(c complex128) float64 { return imag(c) }
+#   func packed(a, b, c, d, e, f, g, h, i int, x, y uint8) uint8 { return x + y }
+#   func boxes(p *any) { *p = "none" }
+#   func wrapped(n int) int { return n }
+# called with its argument on the stack, and `reports`, of C, which calls
+#   func log(b *_Ctype_char, n int) {}
 # with the debug information it writes for them.
 #   as -o regabi.o regabi.s && ld --build-id=none -e first -o regabi.elf regabi.o
     .intel_syntax noprefix
     .text
     .globl first
+    .type main.wrapped.abi0, @function
+    .type reports, @function
+    .type runtime.rodata, @object
+    .type runtime.erodata, @object
 pick:
     cmp rbx, rdi
     jbe 1f
@@ -81,6 +94,54 @@ name:
     mov [rax], rcx
     ret
 name_end:
+pads:
+    mov [rax], rbx
+    mov [rax + 8], cl
+    ret
+pads_end:
+calls:
+    push rbp
+    mov rbp, rsp
+    mov rdx, rax
+    mov rsi, [rax]
+    mov rax, rbx
+    mov ebx, ecx
+    call rsi
+    pop rbp
+    ret
+calls_end:
+imaginary:
+    movaps xmm0, xmm1
+    ret
+imaginary_end:
+packed:
+    movzx eax, byte ptr [rsp + 8]
+    add al, [rsp + 9]
+    ret
+packed_end:
+boxes:
+    lea rcx, word_type[rip]
+    mov [rax], rcx
+    lea rcx, header[rip]
+    mov [rax + 8], rcx
+    ret
+boxes_end:
+main.wrapped.abi0:
+wrapped:
+    mov rax, [rsp + 8]
+    mov [rsp + 16], rax
+    ret
+wrapped_end:
+log:
+    ret
+log_end:
+reports:
+    sub rsp, 8
+    lea rax, full[rip]
+    mov ebx, 3
+    call log
+    add rsp, 8
+    ret
     .file 1 "asm_amd64.s"
 wrote:
     .loc 1 1
@@ -97,12 +158,22 @@ equal_end:
 barrier: .zero 8
 buffer: .zero 16
     .section .rodata
+runtime.rodata:
+word_type:
+    .quad 0
+header:
+    .quad none, 4
+    # The address of `none` is `A!@` and zeros.
+    .org 0x141
 none:
     .ascii "none"
 some:
     .ascii "some of the strings that follow"
     .balign 8
-    .quad apply, table, keep, same, name
+    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, wrapped, reports
+runtime.erodata:
+full:
+    .asciz "the disk is nearly full"
     .section .gopclntab, "a"
     .quad 0
 
@@ -128,6 +199,7 @@ some:
     abbrev 12, 0x2e, 1, 0x31, 0x13, 0x11, 1, 0x12, 7
     abbrev 13, 0x05, 0, 0x31, 0x13
     abbrev 14, 0x2e, 0, 3, 8, 0x11, 1, 0x12, 7, 0x3a, 11
+    abbrev 15, 0x0f, 0, 3, 8
     .byte 0
 
     .section .debug_line, "", @progbits
@@ -209,6 +281,45 @@ pair:
     .uleb128 10
     .byte 2
     .byte 0
+tail:
+    named 4, "main.tail"
+    .byte 16
+    member "n", int, 0
+    member "b", uint8, 8
+    .byte 0
+tails:
+    named 3, "*main.tail"
+    .4byte tail - info
+splitter:
+    named 6, "func(main.tail) (int, bool)"
+    .byte 8
+    parameter "", 0, tail
+    parameter "", 1, int
+    parameter "", 1, bool
+    .byte 0
+float64:
+    named 2, "float64"
+    .byte 8, 4
+complex128:
+    named 2, "complex128"
+    .byte 16, 3
+char:
+    named 2, "_Ctype_char"
+    .byte 1, 6
+chars:
+    named 3, "*_Ctype_char"
+    .4byte char - info
+pointer:
+    named 15, "unsafe.Pointer"
+any:
+    named 4, "interface {}"
+    .byte 16
+    member "_type", bytes, 0
+    member "data", pointer, 8
+    .byte 0
+anys:
+    named 3, "*interface {}"
+    .4byte any - info
     function "main.pick", pick
     parameter "xs", 0, slice
     parameter "i", 0, int
@@ -249,6 +360,38 @@ first_xs:
     .byte 0
     function "main.name", name
     parameter "p", 0, strings
+    .byte 0
+    function "main.pads", pads
+    parameter "p", 0, tails
+    parameter "v", 0, tail
+    .byte 0
+    function "main.calls", calls
+    parameter "f", 0, splitter
+    parameter "v", 0, tail
+    parameter "~r0", 1, int
+    .byte 0
+    function "main.imaginary", imaginary
+    parameter "c", 0, complex128
+    parameter "~r0", 1, float64
+    .byte 0
+    function "main.packed", packed
+    .irp name, a, b, c, d, e, f, g, h, i
+    parameter "\name", 0, int
+    .endr
+    parameter "x", 0, uint8
+    parameter "y", 0, uint8
+    parameter "~r0", 1, uint8
+    .byte 0
+    function "main.boxes", boxes
+    parameter "p", 0, anys
+    .byte 0
+    function "main.wrapped", wrapped
+    parameter "n", 0, int
+    parameter "~r0", 1, int
+    .byte 0
+    function "main.log", log
+    parameter "b", 0, chars
+    parameter "n", 0, int
     .byte 0
     assembly "runtime.gcWriteBarrier2", wrote
     assembly "runtime.memequal", equal

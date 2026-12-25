@@ -543,6 +543,11 @@ impl<'a> Writer<'a> {
             Type::Function(prototype) => {
                 if !std::mem::replace(&mut self.written[id as usize], true) {
                     self.define_prototype(prototype);
+                    // The engine finds the registers of a function type's structs as it reads the type.
+                    if prototype.convention == Some("golang") {
+                        self.complete(prototype.returns);
+                        prototype.params.iter().for_each(|param| self.complete(param.1));
+                    }
                     let name = self.function_type(prototype);
                     if !self.function_types.contains_key(&name) {
                         let _ = write!(self.out, r#"<functype name="{name}" id="{}""#, self.ident(id));
@@ -654,68 +659,94 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Writes the fields of the struct or union a value of type `id` is or is made of, and those of
+    /// its members, where they are only announced.
+    fn complete(&mut self, id: TypeId) {
+        let id = self.sized(id);
+        let types = self.types;
+        match &types.types[id as usize] {
+            Type::Array { element, .. } => self.complete(*element),
+            Type::Typedef { target, .. } => self.complete(*target),
+            Type::Composite { fields, .. } => {
+                let Some(at) = self.pending.iter().rposition(|&pending| pending == id) else { return };
+                self.pending.remove(at);
+                for field in fields {
+                    self.define(field.kind);
+                    self.complete(field.kind);
+                }
+                self.fill(id);
+            }
+            _ => {}
+        }
+    }
+
     /// Writes the fields of every struct and union announced so far, and of the ones those
     /// announce in turn.
     fn drain(&mut self) {
-        let types = self.types;
         while let Some(id) = self.pending.pop() {
-            let Type::Composite { name, union, size, fields } = &types.types[id as usize] else { continue };
-            // Declared and never defined: the announcement is all there is to say.
-            if *size == 0 {
-                continue;
-            }
-            // The engine wants fields in order and rejects a struct with one that does not fit;
-            // a field that overlaps the one before it, as an empty base class does, is left out.
-            // A member with nothing in it, as an empty base class is, holds no data, and the
-            // engine faults on a struct that is all one such member. A union of the engine holds
-            // no bitfield.
-            let mut kept: Vec<&Field> = fields.iter().filter(|field| !field.name.is_empty() && !types.hollow(field.kind, 8) && !(*union && field.bits.is_some())).collect();
-            if !*union {
-                kept.sort_by_key(|field| (field.offset, field.bits.map_or(0, |bits| bits.0)));
-            }
-            // Where the last whole field ends, and the last bit of a bitfield.
-            let (mut end, mut bit_end) = (0, 0);
-            kept.retain(|field| {
-                let bytes = match field.bits {
-                    Some((first, count)) => u64::from(first + count).div_ceil(8),
-                    None => types.size(field.kind),
-                };
-                let start = if *union { 0 } else { field.offset };
-                let first_bit = 8 * start + u64::from(field.bits.map_or(0, |bits| bits.0));
-                let fits = bytes > 0 && start + bytes <= *size && (*union || (start >= end && first_bit >= bit_end));
-                let numeric = field.bits.is_none() || matches!(types.get(self.sized(field.kind)), Type::Base { base: Base::Int | Base::Uint | Base::Bool, .. } | Type::Enum { .. });
-                if !(fits && numeric) {
-                    return false;
-                }
-                match field.bits {
-                    Some((_, count)) => bit_end = first_bit + u64::from(count),
-                    None if !*union => (end, bit_end) = (start + bytes, 8 * (start + bytes)),
-                    None => {}
-                }
-                true
-            });
-            for field in &kept {
-                self.define(field.kind);
-            }
-            let meta = if *union { "union" } else { "struct" };
-            let _ = writeln!(self.out, r#"<type name="{}"{} id="{}" metatype="{meta}" size="{size}">"#, escaped(name), self.label_attribute(id), self.ident(id));
-            for (index, field) in kept.iter().enumerate() {
-                let offset = if *union { 0 } else { field.offset };
-                match field.bits {
-                    Some((first, count)) => {
-                        let _ = write!(self.out, r#"<bitfield name="{}" id="{index}" offset="{offset}" size="{count}" first="{first}">"#, escaped(&field.name));
-                        self.reference(field.kind);
-                        self.out.push_str("</bitfield>\n");
-                    }
-                    None => {
-                        let _ = write!(self.out, r#"<field name="{}" offset="{offset}">"#, escaped(&field.name));
-                        self.reference(field.kind);
-                        self.out.push_str("</field>\n");
-                    }
-                }
-            }
-            self.out.push_str("</type>\n");
+            self.fill(id);
         }
+    }
+
+    /// Writes the fields of the struct or union at `id`.
+    fn fill(&mut self, id: TypeId) {
+        let types = self.types;
+        let Type::Composite { name, union, size, fields } = &types.types[id as usize] else { return };
+        // Declared and never defined: the announcement is all there is to say.
+        if *size == 0 {
+            return;
+        }
+        // The engine wants fields in order and rejects a struct with one that does not fit;
+        // a field that overlaps the one before it, as an empty base class does, is left out.
+        // A member with nothing in it, as an empty base class is, holds no data, and the
+        // engine faults on a struct that is all one such member. A union of the engine holds
+        // no bitfield.
+        let mut kept: Vec<&Field> = fields.iter().filter(|field| !field.name.is_empty() && !types.hollow(field.kind, 8) && !(*union && field.bits.is_some())).collect();
+        if !*union {
+            kept.sort_by_key(|field| (field.offset, field.bits.map_or(0, |bits| bits.0)));
+        }
+        // Where the last whole field ends, and the last bit of a bitfield.
+        let (mut end, mut bit_end) = (0, 0);
+        kept.retain(|field| {
+            let bytes = match field.bits {
+                Some((first, count)) => u64::from(first + count).div_ceil(8),
+                None => types.size(field.kind),
+            };
+            let start = if *union { 0 } else { field.offset };
+            let first_bit = 8 * start + u64::from(field.bits.map_or(0, |bits| bits.0));
+            let fits = bytes > 0 && start + bytes <= *size && (*union || (start >= end && first_bit >= bit_end));
+            let numeric = field.bits.is_none() || matches!(types.get(self.sized(field.kind)), Type::Base { base: Base::Int | Base::Uint | Base::Bool, .. } | Type::Enum { .. });
+            if !(fits && numeric) {
+                return false;
+            }
+            match field.bits {
+                Some((_, count)) => bit_end = first_bit + u64::from(count),
+                None if !*union => (end, bit_end) = (start + bytes, 8 * (start + bytes)),
+                None => {}
+            }
+            true
+        });
+        for field in &kept {
+            self.define(field.kind);
+        }
+        let meta = if *union { "union" } else { "struct" };
+        let _ = writeln!(self.out, r#"<type name="{}"{} id="{}" metatype="{meta}" size="{size}">"#, escaped(name), self.label_attribute(id), self.ident(id));
+        for (index, field) in kept.iter().enumerate() {
+            let offset = if *union { 0 } else { field.offset };
+            match field.bits {
+                Some((first, count)) => {
+                    let _ = write!(self.out, r#"<bitfield name="{}" id="{index}" offset="{offset}" size="{count}" first="{first}">"#, escaped(&field.name));
+                    self.reference(field.kind);
+                    self.out.push_str("</bitfield>\n");
+                }
+                None => {
+                    let _ = write!(self.out, r#"<field name="{}" offset="{offset}">"#, escaped(&field.name));
+                    self.reference(field.kind);
+                    self.out.push_str("</field>\n");
+                }
+            }
+        }
+        self.out.push_str("</type>\n");
     }
 
     /// Writes the named type at `id` and the types it is built from.

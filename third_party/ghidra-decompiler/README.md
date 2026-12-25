@@ -54,6 +54,14 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   a struct that is a constant string in one piece, and `ActionSetCasts` in `cpp/coreaction.cc` casts
   none. Marked with `recore:` comments.
 
+- `cpp/heritage.cc`, `Heritage::splitJoinWrite`: a struct passed in several registers that ends in
+  padding is taken apart at the start of its block. Upstream reads the address of an operation that
+  it has not made yet, and crashes. Marked with a `recore:` comment.
+
+- `cpp/modelrules.cc`, `GotoStack::assignAddress`: fails where the stack has no room left. Upstream
+  gives the value no address and says it has one, and crashes where it is part of a struct. Marked with a
+  `recore:` comment.
+
 - `cpp/funcdata.hh`, `Funcdata::setName`: renames a function after it was made. Upstream sets
   the name only on construction. `crates/decomp` renames the function's symbol and the function
   together, so a rename keeps the prototype the session found for it. Marked with a `recore:`
