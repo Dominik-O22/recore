@@ -157,6 +157,13 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   behind one element of a static array still prints as the next element, as in sqlite's
   `vfstrace_register`. Marked with `recore:` comments.
 
+- `cpp/ruleaction.hh` and `cpp/ruleaction.cc`, `AddTreeState::checkTerm`: a value read from a
+  volatile register and added to a pointer is a distance in bytes, and no hint that the sum
+  indexes an array. Upstream looks for the nearest array to index. An arm64 kernel keeps in
+  `tpidr_el1` how far a processor's own data is from where the program has it, so
+  `data->ignore_pid` came out as an element past the end of the `comm` before it. Marked with
+  `recore:` comments.
+
 - `cpp/type.hh` and `cpp/type.cc`, `TypeCode::isOffsetValid`: removed, so a PTRSUB off a pointer
   to a function is undone, as one off a number is. A variable can be typed as a pointer to a
   struct at first and as a pointer to a function later. Upstream then keeps the PTRSUB made for

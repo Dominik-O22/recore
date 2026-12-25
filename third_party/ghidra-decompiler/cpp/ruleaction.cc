@@ -6030,6 +6030,21 @@ bool AddTreeState::checkMultTerm(Varnode *vn,PcodeOp *op,uint8 treeCoeff)
   return true;
 }
 
+/// recore: A term read from a volatile register, such as the offset of a processor's own data that
+/// arm64's kernel keeps in `tpidr_el1`, is a distance in bytes. It says nothing of an array.
+/// \param vn is the given term
+/// \return \b true if the term is the result of reading a volatile register
+bool AddTreeState::isRegisterRead(const Varnode *vn) const
+
+{
+  if (!vn->isWritten()) return false;
+  const PcodeOp *def = vn->getDef();
+  if (def->code() != CPUI_CALLOTHER || def->numInput() != 2) return false;
+  if (def->getIn(1)->getSpace()->getName() != "register") return false;
+  const UserPcodeOp *userop = data.getArch()->userops.getOp((int4)def->getIn(0)->getOffset());
+  return userop != (const UserPcodeOp *)0 && userop->getType() == UserPcodeOp::volatile_read;
+}
+
 /// If the given Varnode is a constant or multiplicative term, update
 /// totals. If the Varnode is additive, traverse its sub-terms.
 /// \param vn is the given Varnode term
@@ -6077,7 +6092,7 @@ bool AddTreeState::checkTerm(Varnode *vn,uint8 treeCoeff)
     valid = false;
     return false;
   }
-  if (treeCoeff > biggestNonMultCoeff)
+  if (treeCoeff > biggestNonMultCoeff && !isRegisterRead(vn))
     biggestNonMultCoeff = treeCoeff;
   return true;
 }

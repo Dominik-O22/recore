@@ -6,8 +6,8 @@ use recore_decomp::{Section, Session, Target, vendored_spec_dir};
 
 /// `struct list_head { list_head *next, *prev; }`, `struct path { uint8 mnt, dentry; }` and
 /// `struct file { uint8 mode; path f_path; list_head list; }`, and `struct flags { uint4 low:3,
-/// high:5; uint4 count; uint4 late:3; }`.
-fn session(words: &[u32], prototype: &str) -> Vec<Access> {
+/// high:5; uint4 count; uint4 late:3; }` and `struct cpu { uint1 comm[16]; uint4 pid; }`.
+fn opened(words: &[u32], prototype: &str) -> Session {
     let mut types = Types::new(8);
     let number = types.add(Type::Base { base: Base::Uint, size: 8 });
     let field = |name: &str, offset, kind| Field { name: name.into(), offset, kind, bits: None };
@@ -22,7 +22,12 @@ fn session(words: &[u32], prototype: &str) -> Vec<Access> {
     let flags = types.named(Named::Struct, "flags", 12).0;
     let bits = |name: &str, offset, low, width| Field { name: name.into(), offset, kind: word, bits: Some((low, width)) };
     types.set_fields(flags, vec![bits("low", 0, 0, 3), bits("high", 0, 3, 5), field("count", 4, word), bits("late", 8, 0, 3)]);
+    let byte = types.add(Type::Base { base: Base::Uint, size: 1 });
+    let comm = types.add(Type::Array { element: byte, count: 16 });
+    let cpu = types.named(Named::Struct, "cpu", 20).0;
+    types.set_fields(cpu, vec![field("comm", 0, comm), field("pid", 16, word)]);
     let mut writer = Writer::new(&types);
+    writer.named(cpu);
     writer.named(file);
     writer.named(flags);
 
@@ -31,6 +36,12 @@ fn session(words: &[u32], prototype: &str) -> Vec<Access> {
     session.name_function(0x1000, "f").unwrap();
     assert_eq!(session.add_types(&writer.take().unwrap()).unwrap(), Vec::<String>::new());
     session.declare(prototype).unwrap();
+    session
+}
+
+/// What the C of the code `words` names.
+fn session(words: &[u32], prototype: &str) -> Vec<Access> {
+    let mut session = opened(words, prototype);
     assert_eq!(session.decompile(0x1000).unwrap().members, []);
     session.keep_members(true);
     session.decompile(0x1000).unwrap().members
@@ -68,6 +79,20 @@ fn a_run_time_index_says_that_it_steps() {
     ];
     let accesses = session(&words, "extern list_head * f(list_head *entries, uint8 at);");
     assert_eq!(accesses.iter().map(spelled).collect::<Vec<_>>(), ["0x1004 index prev: list_head+8"]);
+}
+
+/// A kernel keeps in `tpidr_el1` how far a processor's own data is from where the program has it.
+/// Taken for an index, it would be one into the array before `pid`.
+#[test]
+fn the_offset_of_a_processors_own_data_is_no_index() {
+    let words = [
+        0xd538_d088, // mrs x8, tpidr_el1
+        0x8b00_0108, // add x8, x8, x0
+        0xb940_1100, // ldr w0, [x8, #0x10]
+        0xd65f_03c0, // ret
+    ];
+    let c_text = opened(&words, "extern uint4 f(cpu *data);").decompile(0x1000).unwrap().c_text;
+    assert!(c_text.contains("&data->pid") && !c_text.contains("comm"), "{c_text}");
 }
 
 #[test]

@@ -726,6 +726,9 @@ struct RdSession {
   RdPlanHook plan = nullptr;
   RdWrappedHook wrapped = nullptr;
   void *structs = nullptr;
+  // What rd_set_record and rd_set_current said, as pointers to the structs.
+  map<uint64_t, Datatype *> records;
+  Datatype *current = nullptr;
   // Every struct recovery defined, each with whether it is the element of an array.
   map<const Datatype *, bool> recovered;
 
@@ -1722,6 +1725,7 @@ static mutex parse_lock;
 extern "C" {
 
 static void recover_structs(RdSession *session, Funcdata &fd);
+static void type_kernel_values(RdSession *session, Funcdata &fd);
 static bool returns_what_callers_read(RdSession *session, Funcdata &fd, ParamActive &active);
 static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active);
 
@@ -1746,7 +1750,10 @@ RdSession *rd_session_new(const char *spec_dir, const char *language, const RdSe
     session->image = new SectionImage(language, sections, count);
     session->arch = new SectionArchitecture(session->image, &session->messages);
     session->arch->init(session->store);
-    session->arch->start_types = [session](Funcdata &fd) { recover_structs(session, fd); };
+    session->arch->start_types = [session](Funcdata &fd) {
+      type_kernel_values(session, fd);
+      recover_structs(session, fd);
+    };
     session->arch->returns_no_value = [session](Funcdata &fd, ParamActive &active) { return returns_what_callers_read(session, fd, active); };
     session->arch->judged_returns = [session](Funcdata &fd, ParamActive &active) { drop_cleared(session, fd, active); };
     session->arch->argument_names = [session](const FuncCallSpecs &call) { return argument_names(session, call); };
@@ -3277,11 +3284,29 @@ static string add_types(RdSession *session, const char *xml) {
   return rejected.str();
 }
 
+static Datatype *pointer_to(Architecture *arch, const char *type_name) {
+  Datatype *type = arch->types->findByName(type_name);
+  if (type == nullptr) throw LowlevelError(string("no type ") + type_name);
+  AddrSpace *data = arch->getDefaultDataSpace();
+  return arch->types->getTypePointer(data->getAddrSize(), type, data->getWordSize());
+}
+
 int rd_add_types(RdSession *session, const char *xml, const char **out, char *err, size_t errlen) {
   return guarded(err, errlen, [&] {
     session->text = add_types(session, xml);
     *out = session->text.c_str();
   });
+}
+
+// Says that the function at `function` is one TRACE_EVENT writes, whose record is the struct
+// `type_name`: see `type_kernel_values`.
+int rd_set_record(RdSession *session, uint64_t function, const char *type_name, char *err, size_t errlen) {
+  return guarded(err, errlen, [&] { session->records[function] = pointer_to(session->arch, type_name); });
+}
+
+// Says that the program is an arm64 kernel, whose `sp_el0` points to the struct `type_name`.
+int rd_set_current(RdSession *session, const char *type_name, char *err, size_t errlen) {
+  return guarded(err, errlen, [&] { session->current = pointer_to(session->arch, type_name); });
 }
 
 // Describes the data type `name` in `*out`: its kind, size and alignment on the first line, then
@@ -3727,6 +3752,71 @@ static void recover_structs(RdSession *session, Funcdata &fd) {
     Datatype *pointer = arch->types->getTypePointer(data->getAddrSize(), type, data->getWordSize());
     for (Varnode *root : gathered.root_nodes[i])
       if (!root->isTypeLock() || declared_struct(root) != nullptr || declared_bytes(root)) root->updateType(pointer, true, true);
+  }
+}
+
+// Gives values of `fd`, a function of a kernel, the types its macros fix: what `sp_el0` holds, and
+// in a function TRACE_EVENT writes, the event's record. That one the function gets from
+// `trace_event_buffer_reserve` or `perf_trace_buf_alloc`, takes from its `trace_iterator`, or, where
+// the allocation is inlined, hands to perf. Runs when the engine starts typing the function.
+static void type_kernel_values(RdSession *session, Funcdata &fd) {
+  auto found = session->records.find(session->offset(fd.getAddress()));
+  Datatype *record = found == session->records.end() ? nullptr : found->second;
+  // The hypervisor's own code runs with a `sp_el0` of its own.
+  Datatype *current = fd.getName().compare(0, 11, "__kvm_nvhe_") == 0 ? nullptr : session->current;
+  if (record == nullptr && current == nullptr) return;
+  Architecture *arch = session->arch;
+  auto set_type = [](Varnode *vn, Datatype *type) {
+    for (;; vn = vn->getDef()->getIn(0)) {
+      if (vn->isConstant() || vn->getSize() != type->getSize()) return;
+      vn->updateType(type, true, true);
+      if (!vn->isWritten() || vn->getDef()->code() != CPUI_COPY) return;
+    }
+  };
+  // A variable that is `current` on one path only, as a slot of the stack is that two variables
+  // share, would hand the type to what it is on the others.
+  auto merges = [](const Varnode *vn) {
+    vector<const Varnode *> copies{vn};
+    for (size_t i = 0; i < copies.size(); ++i)
+      for (auto use = copies[i]->beginDescend(); use != copies[i]->endDescend(); ++use) {
+        if ((*use)->code() == CPUI_MULTIEQUAL) return true;
+        if ((*use)->code() == CPUI_COPY) copies.push_back((*use)->getOut());
+      }
+    return false;
+  };
+  const VarnodeData *task = current != nullptr ? &arch->translate->getRegister("sp_el0") : nullptr;
+  // Where in the `trace_iterator` a function takes first the record is.
+  int8 entry = -1;
+  if (record != nullptr && fd.getFuncProto().numParams() > 0) {
+    Datatype *first = fd.getFuncProto().getParam(0)->getType();
+    if (first->getMetatype() == TYPE_PTR) first = ((TypePointer *)first)->getPtrTo();
+    if (first->getMetatype() == TYPE_STRUCT && first->getName() == "trace_iterator")
+      for (auto field = ((TypeStruct *)first)->beginField(); field != ((TypeStruct *)first)->endField(); ++field)
+        if (field->name == "ent") entry = field->offset;
+  }
+  for (auto it = fd.beginOpAlive(); it != fd.endOpAlive(); ++it) {
+    PcodeOp *op = *it;
+    Varnode *out = op->getOut();
+    if (op->code() == CPUI_CALLOTHER) {
+      if (task != nullptr && out != nullptr && op->numInput() == 2 && op->getIn(1)->getSpace() == task->space && op->getIn(1)->getOffset() == task->offset && dynamic_cast<VolatileReadOp *>(arch->userops.getOp((int4)op->getIn(0)->getOffset())) != nullptr && !merges(out))
+        set_type(out, current);
+    } else if (record != nullptr && op->code() == CPUI_CALL) {
+      const FuncCallSpecs *call = fd.getCallSpecs(op);
+      const string callee = call != nullptr ? call->getName() : "";
+      if (out != nullptr && (callee == "trace_event_buffer_reserve" || callee == "perf_trace_buf_alloc")) set_type(out, record);
+      if (callee == "perf_trace_run_bpf_submit" && op->numInput() > 1) set_type(op->getIn(1), record);
+      if (callee == "perf_tp_event" && op->numInput() > 5 && call->numParams() > 4) {
+        set_type(op->getIn(3), record);
+        // For the event's programs the registers go where the record starts, whose type they would take.
+        Datatype *registers = call->getParam(4)->getType();
+        if (registers->getMetatype() == TYPE_PTR) set_type(op->getIn(5), registers);
+      }
+    } else if (entry >= 0 && op->code() == CPUI_LOAD && op->getIn(1)->isWritten()) {
+      const PcodeOp *sum = op->getIn(1)->getDef();
+      if ((sum->code() == CPUI_INT_ADD || sum->code() == CPUI_PTRSUB) && sum->getIn(1)->isConstant() && (int8)sum->getIn(1)->getOffset() == entry && sum->getIn(0)->isInput() &&
+          sum->getIn(0)->getAddr() == fd.getFuncProto().getParam(0)->getAddress())
+        set_type(out, record);
+    }
   }
 }
 
