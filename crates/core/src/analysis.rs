@@ -200,13 +200,16 @@ fn branch_where_patched<A: Arch>(image: &Image, controls: &mut Vec<Control>, ran
         }
     }
     let first = image.jump_labels.partition_point(|&(label, _)| label < range.start);
-    for &(addr, target) in image.jump_labels[first..].iter().take_while(|&&(label, _)| label < range.end) {
-        // The kernel's `nop`, which is no control.
-        if let Err(at) = controls.binary_search_by_key(&addr, |control| control.addr)
-            && let Some(nop) = image.bytes_from(addr).and_then(|bytes| A::decode(image, bytes, addr).next())
-        {
-            controls.insert(at, Control { addr, next: nop.next_addr(), flow: Flow::Branch(target) });
-        }
+    let labels = image.jump_labels[first..].iter().take_while(|&&(label, _)| label < range.end);
+    let decoded = controls.len();
+    controls.extend(labels.filter_map(|&(addr, target)| {
+        let nop = image.bytes_from(addr).and_then(|bytes| A::decode(image, bytes, addr).next())?;
+        Some(Control { addr, next: nop.next_addr(), flow: Flow::Branch(target) })
+    }));
+    if controls.len() > decoded {
+        // A label is a `nop`, which is no control yet, or a jump, which is one.
+        controls.sort_by_key(|control| control.addr);
+        controls.dedup_by_key(|control| control.addr);
     }
 }
 
@@ -682,11 +685,12 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         } else {
             // Elsewhere an extent reaches as far as the next entry, which leaves the code of a
             // section before its first: the cold parts at the top of a module's `.text.unlikely`.
+            // Nothing jumps into `DT_INIT` and `DT_FINI`, which are sections of their own.
             let before_first = image.sections.iter().filter(|section| is_function_section(section)).filter_map(|section| {
                 let first = starts.get(starts.partition_point(|&start| start < section.addr)).map_or(section.end(), |&start| start.min(section.end()));
                 (first > section.addr).then_some((section.addr, first))
             });
-            intersect(&discovery.code, &before_first.collect::<Vec<_>>()).into_iter().map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls, &marks)).collect()
+            intersect(&discovery.code, &before_first.collect::<Vec<_>>()).into_iter().filter(|(start, _)| !image.init_and_fini.contains(start)).map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls, &marks)).collect()
         };
         // The size of the code. A later round decodes only what changed.
         marks = Vec::new();
@@ -932,22 +936,8 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         FxHashMap::default()
     } else {
         let program = Program { controls, starts: &starts, extents, imports: &imports, tables: &tables, pointer_slots: &pointer_slots, runs_on: A::RUNS_ON, frame_ends: &frame_ends };
-        let in_chunk = |target: u64| {
-            let index = chunk_ranges.partition_point(|&(start, _)| start <= target);
-            index > 0 && target < chunk_ranges[index - 1].1
-        };
-        // Where an extent reaches as far as the next entry, only a jump leads into a chunk.
-        let reaches_chunk = |f: &&Function| {
-            image.data_in_code
-                || f.controls.iter().any(|control| match control.flow {
-                    Flow::Jump(target) | Flow::Branch(target) => f.is_left_for(target) && in_chunk(target),
-                    Flow::JumpIndirect(_) => tables.get(&control.addr).is_some_and(|targets| targets.iter().any(|&target| in_chunk(target))),
-                    _ => false,
-                })
-        };
         functions
             .par_iter()
-            .filter(reaches_chunk)
             .filter_map(|f| {
                 let mut outside: Vec<(u64, u64)> = Vec::new();
                 walk(f, &noreturn, &program, false, |start, end| {

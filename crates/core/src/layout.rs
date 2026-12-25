@@ -446,6 +446,7 @@ impl Layout {
             base: 0,
             branch_targets_marked: false,
             entry,
+            init_and_fini: Vec::new(),
             sections,
             zero_filled,
             import_slots: FxHashMap::default(),

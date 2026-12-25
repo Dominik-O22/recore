@@ -146,6 +146,9 @@ pub struct Image {
     /// indirect branch may reach starts with a marker instruction.
     pub branch_targets_marked: bool,
     pub entry: u64,
+    /// `DT_INIT` and `DT_FINI`, the functions an ELF file has the loader call before and after the
+    /// program, with the Thumb bit as the file gives them.
+    pub init_and_fini: Vec<u64>,
     /// Loaded sections, sorted by address.
     pub sections: Vec<Section>,
     /// `[start, end)` of memory the loader fills with zeros and the file holds no bytes for:
@@ -235,6 +238,7 @@ impl Image {
             base: 0,
             branch_targets_marked: false,
             entry,
+            init_and_fini: Vec::new(),
             sections,
             zero_filled: Vec::new(),
             import_slots: FxHashMap::default(),
@@ -370,6 +374,7 @@ impl Image {
             branch_targets_marked,
             name,
             entry: file.entry(),
+            init_and_fini: init_and_fini(&file),
             kernel_module: file.section_by_name(".modinfo").is_some(),
             kernel_image: false,
             sections,
@@ -461,6 +466,18 @@ impl Image {
     pub fn text(&self) -> Option<&Section> {
         self.sections.iter().find(|s| s.name == ".text" || s.name == "__TEXT,__text")
     }
+}
+
+/// See [`Image::init_and_fini`].
+fn init_and_fini(file: &object::File) -> Vec<u64> {
+    use object::elf;
+    let Some(data) = file.section_by_name(".dynamic").and_then(|section| section.data().ok()) else { return Vec::new() };
+    let word = if file.is_64() { 8 } else { 4 };
+    let read = |bytes: &[u8]| bytes.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte));
+    data.chunks_exact(2 * word)
+        .map(|entry| (elf::DynamicTag(read(&entry[..word]).cast_signed()), read(&entry[word..])))
+        .filter_map(|(tag, value)| matches!(tag, elf::DT_INIT | elf::DT_FINI).then_some(value))
+        .collect()
 }
 
 /// Imports, relocated pointers, exports, the extents of sized exports and unwind frames of an ELF

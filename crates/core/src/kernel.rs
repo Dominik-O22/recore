@@ -335,15 +335,16 @@ mod tests {
         assert!(image.relative_targets.is_empty());
     }
 
-    /// One function with a label's `nop` after a call that returns, and a cold part past the other
-    /// functions that only the label reaches, and one that opens with a label that jumps to a trap.
+    /// One function with a label's `nop` after a call that returns, which returns only from a cold
+    /// part past the other functions that only the label reaches, and one that opens with a label
+    /// that jumps to a trap.
     #[test]
     fn code_goes_on_past_a_jump_label_and_where_it_jumps() {
         let [calls, jumps, returns, cold] = [12, 28, 44, 52].map(|offset| TEXT + offset);
         let b = |from: u64, to: u64| 0x1400_0000 | bl(from, to) & 0x03ff_ffff;
         let code = [
             &[bl(TEXT, calls), bl(TEXT + 4, jumps), RET][..],
-            &[bl(calls, returns), NOP, MOV_X0_1, RET],
+            &[bl(calls, returns), NOP, MOV_X0_1, BRK_0X800],
             &[b(jumps, jumps + 12), MOV_X0_1, RET, BRK_0X800],
             &[MOV_X0_1, RET],
             &[MOV_X0_0, RET],
@@ -358,6 +359,7 @@ mod tests {
         let functions: Vec<(u64, bool)> = analysis.functions.iter().map(|f| (f.addr, f.noreturn)).collect();
         assert_eq!(functions, [TEXT, calls, jumps, returns].map(|addr| (addr, false)));
         assert_eq!(crate::cfg::cfg(&image, &analysis, &[(jumps, returns)]).blocks[0].successors, [jumps + 4, jumps + 12]);
+        assert_eq!(crate::cfg::cfg(&image, &analysis, &[(calls, jumps), (cold, cold + 8)]).blocks[0].successors, [calls + 8, cold]);
         // Without the table the same words end the code before them.
         assert_eq!(starts(&module(&code, "__jump_table", Vec::new(), Vec::new())), [TEXT, calls, calls + 8, jumps, jumps + 12, returns]);
     }

@@ -639,7 +639,6 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     if A::is_padding(insn) {
                         self.regions[index].flags[offset] |= PADS;
                         if is_rewritten(flags) && let Some(target) = self.image.jump_label(decoded.addr) {
-                            self.regions[index].flags[offset] |= STEERS;
                             if !speculative {
                                 self.jumps.push((decoded.addr, target));
                             }

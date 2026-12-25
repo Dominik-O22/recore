@@ -276,6 +276,7 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
         base: 0,
         branch_targets_marked: false,
         entry: entry_offset.and_then(|offset| base.checked_add(offset)).unwrap_or(0),
+        init_and_fini: Vec::new(),
         sections,
         zero_filled,
         import_slots,

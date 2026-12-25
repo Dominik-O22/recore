@@ -1049,7 +1049,7 @@ pub(crate) fn load(file: &object::File, image: &mut Image) {
             .filter(|&&(_, target)| is_code(target & !1) && (target & 1 != 0 || reads(target)))
             .map(|&(_, target)| marked(target)),
     );
-    seeds.extend(dynamic_code_pointers(file).into_iter().map(marked));
+    seeds.extend(image.init_and_fini.iter().copied().map(marked));
     seeds.extend(image.sections.iter().filter(|section| section.is_stubs()).map(|section| (section.addr, InstructionSet::A32)));
     // Last, and so only where nothing above reaches: the functions .ARM.exidx lists whose code
     // reads as A32, as the Rust code of an armhf program, which calls among itself, does.
@@ -1124,19 +1124,6 @@ fn reads_as_a32(bytes: &[u8]) -> bool {
     let conditions: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word) >> 28).filter(|condition| (1..15).contains(condition)).collect();
     let always = conditions.iter().filter(|&&condition| condition == 14).count();
     conditions.len() >= 2 && always * 4 >= conditions.len() * 3
-}
-
-/// `DT_INIT` and `DT_FINI`, the functions the loader calls before and after the program, with
-/// the Thumb bit as the file gives them.
-fn dynamic_code_pointers(file: &object::File) -> Vec<u64> {
-    use object::{Object, ObjectSection, elf};
-    let Some(data) = file.section_by_name(".dynamic").and_then(|section| section.data().ok()) else { return Vec::new() };
-    data.as_chunks::<8>().0.iter()
-        .filter_map(|entry| {
-            let (tag, value) = (u32::from_le_bytes(entry[..4].try_into().unwrap()), u32::from_le_bytes(entry[4..].try_into().unwrap()));
-            matches!(elf::DynamicTag(tag.into()), elf::DT_INIT | elf::DT_FINI).then_some(u64::from(value))
-        })
-        .collect()
 }
 
 /// Where the code of `image` changes instruction set, as [`Image::instruction_sets`] has it.
