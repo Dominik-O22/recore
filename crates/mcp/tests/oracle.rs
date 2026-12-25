@@ -152,6 +152,8 @@ enum Needs {
     Floats,
     /// The MMX, SSE, SSSE3 and SSE4.1 integer instructions, which only x86 has.
     Vectors,
+    /// FMA, which the x86 specification decodes in 64-bit code only.
+    Fma,
 }
 
 struct Function {
@@ -161,7 +163,7 @@ struct Function {
     needs: Needs,
 }
 
-use Needs::{Everything, Floats, Vectors, Wide};
+use Needs::{Everything, Floats, Fma, Vectors, Wide};
 use Ty::{F32, F64, I16, I32, I64, U8, U32, U64};
 
 const FUNCTIONS: &[Function] = &[
@@ -196,6 +198,13 @@ const FUNCTIONS: &[Function] = &[
     Function { name: "ssse3", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "sse41", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "mmx", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "aligning", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "avx2", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "floating", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "scalar_avx", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "fused", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Fma },
+    Function { name: "stored", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "floating41", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
 ];
 
 /// Every operation is on unsigned numbers or cannot overflow, so the C means one thing on every
@@ -347,6 +356,75 @@ VECTOR uint32_t sse41(uint32_t a, uint32_t b, uint32_t c) {
     return fold(_mm_mullo_epi32(x, y)) ^ fold(_mm_mul_epi32(x, y)) * 3 ^ fold(_mm_packus_epi32(x, y)) * 5 ^ fold(_mm_minpos_epu16(x)) * 7
         ^ fold(_mm_cvtepi8_epi16(x)) * 11 ^ fold(_mm_cvtepu16_epi32(y)) * 13 ^ fold(_mm_blend_epi16(x, y, 0xa5)) * 17
         ^ fold(_mm_blendv_epi8(x, y, spread(b, c, a))) * 19 ^ fold(_mm_mpsadbw_epu8(x, y, 5)) * 23;
+}
+
+VECTOR uint32_t aligning(uint32_t a, uint32_t b, uint32_t c) {
+    __m128i x = spread(a, b, c), y = spread(c, a, b);
+    return fold(_mm_alignr_epi8(x, y, 5)) ^ fold(_mm_alignr_epi8(y, x, 16)) * 3 ^ fold(_mm_alignr_epi8(x, y, 27)) * 5;
+}
+
+__attribute__((target("avx2"))) uint32_t avx2(uint32_t a, uint32_t b, uint32_t c) {
+    __m256i x = _mm256_set_m128i(spread(a, b, c), spread(b, c, a)), y = _mm256_set_m128i(spread(c, a, b), spread(b, a, c));
+    __m128i count = _mm_cvtsi32_si128((int)(c % 40));
+    __m256i r = _mm256_xor_si256(_mm256_shuffle_epi8(x, y), _mm256_add_epi64(_mm256_alignr_epi8(x, y, 7), _mm256_mul_epu32(x, y)));
+    r = _mm256_add_epi32(r, _mm256_or_si256(_mm256_sll_epi32(x, count), _mm256_srli_epi32(y, 13)));
+    r = _mm256_xor_si256(r, _mm256_permute4x64_epi64(_mm256_unpackhi_epi8(x, y), 0x4e));
+    r = _mm256_sub_epi64(r, _mm256_and_si256(_mm256_cmpeq_epi8(x, y), _mm256_cvtepu8_epi16(_mm256_castsi256_si128(y))));
+    // An instruction on 16 bytes clears the register above them.
+    r = _mm256_add_epi8(r, _mm256_permute4x64_epi64(_mm256_zextsi128_si256(_mm_srli_epi32(_mm256_castsi256_si128(r), 3)), 0x4b));
+    uint32_t zero = (uint32_t)_mm256_testz_si256(x, _mm256_srli_epi16(y, 11)), top = (uint32_t)_mm256_movemask_epi8(r);
+    return fold(_mm256_castsi256_si128(r)) ^ fold(_mm256_extracti128_si256(r, 1)) * 3 ^ top * 5 ^ zero;
+}
+
+PLAIN static __m128 floats(__m128i v) { return _mm_div_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(65536.0f)); }
+PLAIN static __m128d doubles(__m128i v) { return _mm_div_pd(_mm_cvtepi32_pd(v), _mm_set1_pd(4096.0)); }
+PLAIN static uint32_t fold_ps(__m128 v) { return fold(_mm_castps_si128(v)); }
+PLAIN static uint32_t fold_pd(__m128d v) { return fold(_mm_castpd_si128(v)); }
+
+VECTOR uint32_t floating(uint32_t a, uint32_t b, uint32_t c) {
+    __m128 x = floats(spread(a, b, c)), y = floats(spread(c, a, b));
+    __m128d z = doubles(spread(a, b, c)), w = doubles(spread(c, a, b));
+    return fold_ps(_mm_div_ps(x, y)) ^ fold_ps(_mm_min_ps(x, y)) * 3 ^ fold_ps(_mm_max_ps(x, y)) * 5 ^ fold_ps(_mm_sqrt_ps(_mm_mul_ps(x, x))) * 7
+        ^ fold_pd(_mm_div_pd(z, w)) * 11 ^ fold_pd(_mm_min_pd(z, w)) * 13 ^ fold_pd(_mm_max_pd(z, w)) * 17 ^ fold_pd(_mm_sqrt_pd(_mm_mul_pd(z, z))) * 19;
+}
+
+VECTOR uint32_t floating41(uint32_t a, uint32_t b, uint32_t c) {
+    __m128 x = floats(spread(a, b, c)), y = floats(spread(c, a, b));
+    __m128d z = doubles(spread(a, b, c)), w = doubles(spread(c, a, b));
+    return fold_ps(_mm_blend_ps(x, y, 5)) ^ fold_ps(_mm_blendv_ps(x, y, floats(spread(b, c, a)))) * 3 ^ fold_ps(_mm_dp_ps(x, y, 0x7b)) * 5
+        ^ fold_ps(_mm_insert_ps(x, y, 0x92)) * 7 ^ fold_ps(_mm_floor_ps(x)) * 11 ^ fold_ps(_mm_ceil_ss(x, y)) * 13 ^ fold_ps(_mm_round_ps(y, 8)) * 17
+        ^ (uint32_t)_mm_extract_ps(x, 2) * 19 ^ fold_pd(_mm_blendv_pd(z, w, doubles(spread(b, c, a)))) * 23 ^ fold_pd(_mm_dp_pd(z, w, 0x31)) * 29
+        ^ fold_pd(_mm_round_sd(z, w, 11)) * 31;
+}
+
+// The instruction by name, since a compiler may pick another for what an intrinsic does.
+#define OF2(name, x, y) ({ __typeof__(x) r; __asm__(name " %2, %1, %0" : "=x"(r) : "x"(x), "xm"(y)); r; })
+#define OF3(name, x, y, z) ({ __typeof__(x) r = x; __asm__(name " %2, %1, %0" : "+x"(r) : "x"(y), "xm"(z)); r; })
+#define PUT(lane, x, y) ({ __m128i r; __asm__("vpinsrd $" lane ", %2, %1, %0" : "=x"(r) : "x"(x), "rm"(y)); r; })
+
+// Each leaves the lanes above the lowest as the first operand has them.
+VECTOR uint32_t scalar_avx(uint32_t a, uint32_t b, uint32_t c) {
+    __m128 x = floats(spread(a, b, c)), y = floats(spread(c, a, b)), r = _mm_mul_ps(y, y);
+    __m128d z = doubles(spread(a, b, c)), w = doubles(spread(c, a, b)), q = _mm_mul_pd(w, w);
+    __m128i i = spread(b, c, a);
+    return fold_ps(OF2("vaddss", x, y)) ^ fold_ps(OF2("vsubss", x, y)) * 3 ^ fold_ps(OF2("vmulss", x, y)) * 5 ^ fold_ps(OF2("vsqrtss", x, r)) * 7
+        ^ fold_pd(OF2("vaddsd", z, w)) * 11 ^ fold_pd(OF2("vsubsd", z, w)) * 13 ^ fold_pd(OF2("vmulsd", z, w)) * 17 ^ fold_pd(OF2("vsqrtsd", z, q)) * 19
+        ^ fold(PUT("1", i, a)) * 23 ^ fold(PUT("3", i, b)) * 29;
+}
+
+// Each rounds once, which shows in the lowest bits.
+VECTOR uint32_t fused(uint32_t a, uint32_t b, uint32_t c) {
+    __m128 x = floats(spread(a, b, c)), y = floats(spread(c, a, b)), v = floats(spread(b, c, a));
+    __m128d z = doubles(spread(a, b, c)), w = doubles(spread(c, a, b)), u = doubles(spread(b, c, a));
+    return fold_ps(OF3("vfmadd213ps", x, y, v)) ^ fold_ps(OF3("vfnmadd132ss", x, y, v)) * 3 ^ fold_ps(OF3("vfmsubadd231ps", x, y, v)) * 5
+        ^ fold_pd(OF3("vfmsub213sd", z, w, u)) * 7 ^ fold_pd(OF3("vfnmsub231pd", z, w, u)) * 11 ^ fold_pd(OF3("vfmaddsub132pd", z, w, u)) * 13;
+}
+
+// EXTRACTPS stores four bytes, and leaves those after them.
+VECTOR uint32_t stored(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t words[2] = {a, b};
+    __asm__("extractps $2, %1, %0" : "=m"(words[0]) : "x"(_mm_castsi128_ps(spread(a, b, c))));
+    return words[0] ^ words[1] * 3;
 }
 
 VECTOR uint32_t mmx(uint32_t a, uint32_t b, uint32_t c) {
@@ -532,6 +610,7 @@ impl Machine {
             Wide => self.wide,
             Floats => self.floats.is_some(),
             Vectors => self.vectors,
+            Fma => self.vectors && self.wide,
         }
     }
 }

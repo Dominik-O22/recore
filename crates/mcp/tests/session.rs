@@ -886,6 +886,7 @@ fn a_function_runs_on_the_arguments_it_is_given() {
     assert!(run(&mut client, "0x1302", json!([5])).unwrap().ends_with("wrote 4 bytes at 0x4034: 05 00 00 00\n"));
     // x86 stops at a division by zero, and the answer says where.
     assert_eq!(run(&mut client, "0x11f9", json!([7, 0])).unwrap(), "0x11f9(divide) stopped after 3 instructions: division by zero at 0x11fc\n");
+    assert_eq!(run(&mut client, "0x11f9", json!(["7,0"])).unwrap_err(), "`7,0` is 2 arguments in one: give each by itself, --args 7 --args 0 from a shell");
     // A function that never ends in the steps it gets.
     let limited = client.tool("run", json!({ "path": ORACLE_ELF, "function": "0x11ff", "args": [27], "steps": 50 })).unwrap();
     assert_eq!(limited, "0x11ff(collatz) did not return in 50 instructions; RAX holds 0x1f\n");

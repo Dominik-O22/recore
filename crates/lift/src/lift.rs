@@ -1087,6 +1087,7 @@ impl Values<'_> {
                 }
                 (Userop::Other(name), _) => format!("panic!(\"{{}}\", {:?});", format!("callother {name}")),
                 (Userop::Sse(sse), _) => format!("panic!(\"{{}}\", {:?});", format!("callother {sse:?}")),
+                (Userop::Vex(vex), _) => format!("panic!(\"{{}}\", {:?});", format!("callother {vex:?}")),
             },
             Code::Unimplemented => "panic!(\"unimplemented instruction\");".into(),
             code => {
