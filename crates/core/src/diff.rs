@@ -21,8 +21,8 @@ use crate::{FxHashMap, FxHashSet};
 pub enum Evidence {
     /// Both have the name, and no other function of either build does.
     Name,
-    /// Both have the body, and no other function of either build does. If others have the
-    /// instructions, both refer to the same texts too.
+    /// Both have the body, and no other function of either build does. Both refer to the same texts
+    /// too, if a function with their shape finds no body like its own.
     Body,
     /// Both have the shape, which is the instructions without the numbers in them, and no other
     /// function of either build does. Neither is very short.
@@ -140,11 +140,12 @@ impl<'a> Side<'a> {
     }
 
     /// The texts the function refers to, in an order that two builds of it share.
-    fn texts(&self, entry: u64) -> Vec<&'a str> {
+    fn texts(&self, entry: u64) -> impl Iterator<Item = &'a str> {
         let program = self.program;
         let body = program.body(entry);
-        let referred = body.iter().flat_map(|&(start, end)| program.refs_in(start, end)).map(|reference| reference.to);
-        referred.chain(crate::signature::reached_from_offset_table(&program.image, &body)).filter_map(|to| Some(program.string_at(to)?.text.as_str())).collect()
+        let from_table = crate::signature::reached_from_offset_table(&program.image, &body);
+        let referred = body.into_iter().flat_map(|(start, end)| program.refs_in(start, end)).map(|reference| reference.to);
+        referred.chain(from_table).filter_map(|to| Some(program.string_at(to)?.text.as_str()))
     }
 
     /// The functions that call the function.
@@ -336,20 +337,20 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
         let mut progress = false;
         let open_old = |pairing: &Pairing, entry: &u64| !pairing.by_old.contains_key(entry);
         let open_new = |pairing: &Pairing, entry: &u64| !pairing.new.contains(entry);
-        let bodies = |side: &Side, open: Vec<u64>| -> Vec<(u64, u64)> { open.into_iter().filter_map(|entry| Some((side.bodies.get(&entry)?.0, entry))).collect() };
-        let (left_old, left_new): (Vec<u64>, Vec<u64>) = (old.entries().filter(|entry| open_old(&pairing, entry)).collect(), new.entries().filter(|entry| open_new(&pairing, entry)).collect());
-        // The shapes that several functions left over on one side have. Such functions can differ
-        // in nothing but the line of the source they report, and lines move, so that one gets the
-        // number another had. The texts, such as the function's name beside the line, tell then.
-        let shared: FxHashSet<u64> = [(&old, &left_old), (&new, &left_new)]
-            .into_iter()
-            .flat_map(|(side, left)| {
-                let mut seen = FxHashSet::default();
-                left.iter().filter_map(|entry| Some(side.bodies.get(entry)?.1)).filter(move |&shape| !seen.insert(shape))
-            })
-            .collect();
-        for (from, to) in unique_in_both(bodies(&old, left_old).into_iter(), bodies(&new, left_new).into_iter()) {
-            if !shared.contains(&old.bodies[&from].1) || old.texts(from) == new.texts(to) {
+        // The functions left over whose code could be hashed, with their body and shape.
+        let left_old: Vec<(u64, (u64, u64))> = old.entries().filter(|entry| open_old(&pairing, entry)).filter_map(|entry| Some((entry, *old.bodies.get(&entry)?))).collect();
+        let left_new: Vec<(u64, (u64, u64))> = new.entries().filter(|entry| open_new(&pairing, entry)).filter_map(|entry| Some((entry, *new.bodies.get(&entry)?))).collect();
+        let bodies = |left: &[(u64, (u64, u64))]| -> Vec<(u64, u64)> { left.iter().map(|&(entry, (body, _))| (body, entry)).collect() };
+        let found = unique_in_both(bodies(&left_old).into_iter(), bodies(&left_new).into_iter());
+        // Functions of one shape can differ in nothing but the line of the source they report. When
+        // the lines move, one gets the number another had, and some of the shape find no body like
+        // theirs. The texts, such as the function's name beside the line, then tell which is which.
+        let (paired_old, paired_new): (FxHashSet<u64>, FxHashSet<u64>) = found.iter().copied().unzip();
+        let alone_old = left_old.iter().filter(|(entry, _)| !paired_old.contains(entry));
+        let alone_new = left_new.iter().filter(|(entry, _)| !paired_new.contains(entry));
+        let unsure: FxHashSet<u64> = alone_old.chain(alone_new).map(|&(_, (_, shape))| shape).collect();
+        for (from, to) in found {
+            if !unsure.contains(&old.bodies[&from].1) || old.texts(from).eq(new.texts(to)) {
                 progress |= pairing.pair(from, to, Evidence::Body);
             }
         }
