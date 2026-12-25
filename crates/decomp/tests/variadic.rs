@@ -89,18 +89,17 @@ fn an_int_a_format_asks_for_keeps_its_width() {
 /// argument, so each integer stays a word wide there, as before formats gave them their widths.
 #[test]
 fn a_format_on_apple_arm64_leaves_its_integers_a_word_wide() {
-    let returned = |format: Format| {
+    let decompiled = |format: Format| {
         let text = recore::image::Section { name: "__text".into(), addr: 0x1000, data: arm64(), file_offset: None, executable: true, writable: false };
         let mut session = Session::load(&recore::Image::bare("test".into(), format, Machine::Aarch64, 0x1000, vec![text])).unwrap();
         session.name_function(0x1070, "g").unwrap();
         session.name_function(0x1078, "printk").unwrap();
         session.takes_variable_arguments(0x1078);
         session.format_call(0x1000, 0x1068, CallTarget::Function(0x1078), 0, 0x107c).unwrap();
-        let function = session.decompile(0x1000).unwrap();
-        (function.return_shape.size, function.c_text)
+        session.decompile(0x1000).unwrap().c_text
     };
-    let (elf, c_text) = returned(Format::Elf);
-    assert_eq!(elf, 4, "{c_text}");
-    let (mach_o, c_text) = returned(Format::MachO);
-    assert_eq!(mach_o, 8, "{c_text}");
+    let elf = decompiled(Format::Elf);
+    assert!(elf.contains("->field_0x58,iVar1)"), "{elf}");
+    let mach_o = decompiled(Format::MachO);
+    assert!(mach_o.contains("->field_0x58,(uint8)uVar1)"), "{mach_o}");
 }

@@ -1,6 +1,6 @@
 {
   "corpus-arm64/bin/deb__cmake__ctest": {
-    "analysis": 2416917740,
+    "analysis": 1650771346,
     "again": 68496939,
     "setup": 839982859,
     "decompile": 2449617002,
@@ -18,7 +18,7 @@
     "diff": 3356116
   },
   "corpus-arm64/bin/deb__git__git-imap-send": {
-    "analysis": 455357330,
+    "analysis": 327547838,
     "again": 20534071,
     "setup": 489961811,
     "decompile": 2449898507,
@@ -36,12 +36,12 @@
     "diff": 5797572
   },
   "corpus-arm64/bin/deb__openssh-client__ssh-agent": {
-    "analysis": 43500000,
+    "analysis": 44301314,
     "again": 5975615,
     "setup": 404939062,
-    "decompile": 726216820,
+    "decompile": 732236599,
     "lookups": 63344118,
-    "dataflow": 648577394,
+    "dataflow": 662353911,
     "diff": 22796705
   },
   "corpus-arm64/bin/deb__re2c__re2rust": {
@@ -162,7 +162,7 @@
     "diff": 268829146
   },
   "corpus-large/bin/godot__godot": {
-    "analysis": 38268850822,
+    "analysis": 26972305114,
     "again": 794987465,
     "setup": 5352226141,
     "decompile": 3651049788,
@@ -171,7 +171,7 @@
     "diff": 57908897245
   },
   "corpus-pe/bin/git__git-remote-https.exe": {
-    "analysis": 752700000,
+    "analysis": 534510474,
     "again": 23764595,
     "setup": 597761770,
     "decompile": 864642194,
@@ -180,7 +180,7 @@
     "diff": 1095812666
   },
   "corpus-pe/bin/mingw__bzip2.exe": {
-    "analysis": 22647644,
+    "analysis": 22954226,
     "again": 4321553,
     "setup": 412424813,
     "decompile": 1539301883,
@@ -189,7 +189,7 @@
     "diff": 42005522
   },
   "corpus-pe/bin/node4__node-v4.9.1-x64.exe": {
-    "analysis": 3215474927,
+    "analysis": 2240277460,
     "again": 73237687,
     "setup": 1005613727,
     "decompile": 2400667584,
@@ -198,7 +198,7 @@
     "diff": 4376586826
   },
   "corpus-pe/bin/obs__frontend-tools.dll": {
-    "analysis": 102600000,
+    "analysis": 76014192,
     "again": 8177582,
     "setup": 490855596,
     "decompile": 273645830,
@@ -207,16 +207,16 @@
     "diff": 107760395
   },
   "corpus-pe/bin/obs__obs-browser.dll": {
-    "analysis": 257396081,
+    "analysis": 181576951,
     "again": 10259116,
     "setup": 478285460,
     "decompile": 736132439,
     "lookups": 53901589,
-    "dataflow": 663743817,
+    "dataflow": 667400000,
     "diff": 319804821
   },
   "corpus-pe/bin/php83__php_ldap.dll": {
-    "analysis": 75300000,
+    "analysis": 54844998,
     "again": 6057602,
     "setup": 435386090,
     "decompile": 853468846,
@@ -288,7 +288,7 @@
     "diff": 1390990766
   },
   "corpus/bin/binutils__strip": {
-    "analysis": 35562313,
+    "analysis": 25618744,
     "again": 4737954,
     "setup": 440043514,
     "decompile": 2466435008,
@@ -297,7 +297,7 @@
     "diff": 42693416
   },
   "corpus/bin/deb__cmake__ctest": {
-    "analysis": 3631922745,
+    "analysis": 2383069597,
     "again": 74167436,
     "setup": 966501178,
     "decompile": 1626234074,
@@ -306,7 +306,7 @@
     "diff": 5675389613
   },
   "corpus/bin/deb__fish__fish_key_reader": {
-    "analysis": 292200000,
+    "analysis": 212587354,
     "again": 8801368,
     "setup": 672846253,
     "decompile": 2629008866,
@@ -315,7 +315,7 @@
     "diff": 358637050
   },
   "corpus/bin/diffutils__cmp": {
-    "analysis": 13389526,
+    "analysis": 10824430,
     "again": 4097427,
     "setup": 407621191,
     "decompile": 1693717882,
@@ -324,8 +324,8 @@
     "diff": 10537677
   },
   "corpus/bin/fd__fd": {
-    "analysis": 914800000,
-    "again": 16527084,
+    "analysis": 651680795,
+    "again": 16620366,
     "setup": 492614224,
     "decompile": 1808575815,
     "lookups": 135057364,
@@ -333,7 +333,7 @@
     "diff": 1188852767
   },
   "corpus/bin/htop__htop": {
-    "analysis": 88894725,
+    "analysis": 61241690,
     "again": 6746947,
     "setup": 437798704,
     "decompile": 853077805,
@@ -342,7 +342,7 @@
     "diff": 125097615
   },
   "il2cpp/GameAssembly.so": {
-    "analysis": 20487800000,
+    "analysis": 14702231933,
     "again": 2703353137,
     "setup": 9891463679,
     "decompile": 3546965856,

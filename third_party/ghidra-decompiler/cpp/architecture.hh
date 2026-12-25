@@ -270,6 +270,12 @@ public:
   /// recore: whether \e op is a CALLOTHER that stands for the use of a register by an idiom that was
   /// folded away, which leaves it without a value of the program's.
   virtual bool isLeftOver(const PcodeOp *op) const { return false; }
+  /// recore: called by ActionReturnRecovery once it has judged each trial of \e active at the
+  /// function's returns, before it picks the output from the ones marked active.
+  virtual void judgedReturns(Funcdata &data,ParamActive &active) {}
+  /// recore: called by ActionReturnRecovery once the trials of \e active that make up the function's
+  /// output are marked as used, before the returns are rewritten to pass it.
+  virtual void foundReturn(Funcdata &data,ParamActive &active) {}
   /// recore: called when a call is printed. The names to print in front of its arguments, an empty
   /// one for an argument that gets none, or no names at all.
   virtual vector<string> argumentNames(const FuncCallSpecs &call) { return vector<string>(); }

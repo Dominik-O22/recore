@@ -468,6 +468,13 @@ impl Image {
         Some(self.bug_traps[index].1)
     }
 
+    /// Whether Go's linker made the image. It puts a record of the build into the data of each,
+    /// which stripping leaves there, and which Go's own reader looks for in the same way.
+    pub fn is_go(&self) -> bool {
+        let mut data = self.sections.iter().filter(|section| section.writable && !section.executable);
+        data.any(|section| memchr::memmem::find_iter(&section.data, b"\xff Go buildinf:").any(|at| (section.addr + at as u64).is_multiple_of(16)))
+    }
+
     /// Where the jump label at `addr`, if there is one, jumps when it does.
     pub fn jump_label(&self, addr: u64) -> Option<u64> {
         self.jump_labels.binary_search_by_key(&addr, |&(label, _)| label).ok().map(|index| self.jump_labels[index].1)

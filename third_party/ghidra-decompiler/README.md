@@ -104,6 +104,17 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `cpp/userop.hh` is public, so that `crates/decomp` can give the canary a type. Marked with
   `recore:` comments.
 
+- `cpp/architecture.hh` and `cpp/coreaction.cc`, `Architecture::judgedReturns` and
+  `Architecture::foundReturn`: virtual methods that `ActionReturnRecovery` calls before and after
+  it picks the output from the registers at a function's returns, and that do nothing in the
+  engine. `crates/decomp` rules out a register the function gives back as it was, or clears before it
+  returns, in the first, and in the second types what is in a float register as a float. Marked with `recore:` comments.
+
+- `cpp/heritage.cc`, `Heritage::guardReturnsOverlapping`: takes every output register that a
+  wider one holds, where upstream takes one. 32-bit ARM returns a double in `d0`, and upstream
+  kept only its lower half, `s0`. `Funcdata::onlyOpUse` in `cpp/funcdata_varnode.cc` counts the
+  other half at the same return as no other use of the value. Marked with `recore:` comments.
+
 - `cpp/architecture.hh`, `cpp/printc.hh` and `cpp/printc.cc`, `Architecture::isLeftOut`: a
   virtual method, which says no in the engine, that `PrintC::skipUnnamed` and
   `PrintC::pushPartialSymbol` ask of each struct or union on the way to a member. The three
@@ -129,6 +140,12 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   kept. It is wrong where a function that never returns and has no locked prototype does take
   the value, as an undeclared `exit(status)` whose status was computed before the branch: that
   function now returns the status. Marked with a `recore:` comment.
+
+- `cpp/coreaction.cc`, `ActionLateDoNothing::apply`: asks again before it removes each empty
+  block whether the removal leaves a branch with both sides going to the same place. Upstream asks
+  of every block first, so two blocks that each lie on one side of a branch were both removed, and
+  the function failed with "Could not finish collapsing block structure". Marked with a `recore:`
+  comment.
 
 - `cpp/coreaction.cc`, `ActionDeadCode::markConsumedParameters`: of a call to a variadic
   function, only the fixed parameters are taken as consumed whole. An argument past them is
@@ -169,6 +186,13 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   too, as Duktape's `duk_tval` is, or where no type shows an array of it. And memory allocated
   behind one element of a static array still prints as the next element, as in sqlite's
   `vfstrace_register`. Marked with `recore:` comments.
+
+- `cpp/ruleaction.hh` and `cpp/ruleaction.cc`, `AddTreeState::checkTerm`: a value read from a
+  volatile register and added to a pointer is a distance in bytes, and no hint that the sum
+  indexes an array. Upstream looks for the nearest array to index. An arm64 kernel keeps in
+  `tpidr_el1` how far a processor's own data is from where the program has it, so
+  `data->ignore_pid` came out as an element past the end of the `comm` before it. Marked with
+  `recore:` comments.
 
 - `cpp/type.hh` and `cpp/type.cc`, `TypeCode::isOffsetValid`: removed, so a PTRSUB off a pointer
   to a function is undone, as one off a number is. A variable can be typed as a pointer to a

@@ -18,6 +18,7 @@ pub mod flow;
 pub mod il2cpp;
 pub mod isolate;
 pub mod kcfi;
+mod macros;
 mod mangled;
 pub mod members;
 pub mod pdb;
@@ -503,6 +504,13 @@ impl Session {
         // not look for them.
         let variadic_on_stack = image.format == Format::MachO && image.machine == Machine::Aarch64;
         unsafe { ffi::rd_variadic_on_stack(session.raw.as_ptr(), variadic_on_stack.into()) };
+        // Go passes its first argument in `rax`, where it also returns a result.
+        if image.machine == Machine::X86_64 && image.is_go() {
+            unsafe { ffi::rd_returns_as_entered(session.raw.as_ptr()) };
+        }
+        for &(start, end) in &image.zero_filled {
+            session.zero_filled(start, end);
+        }
         // Banked code: every bank shows the code all banks share, which the image holds once,
         // as bank 0, and a trampoline entry stands for the function it reaches.
         let banking = &image.banking;
@@ -536,6 +544,11 @@ impl Session {
     /// `end`, or to the end of the address space where `end` is 0.
     pub fn set_context(&mut self, name: &CStr, start: u64, end: u64, value: u32) -> Result<()> {
         check(|err, len| unsafe { ffi::rd_set_context(self.raw.as_ptr(), name.as_ptr(), start, end, value, err, len) != 0 })
+    }
+
+    /// Says that the loader fills `[start, end)` with zeros, for which the file holds no bytes.
+    pub fn zero_filled(&mut self, start: u64, end: u64) {
+        unsafe { ffi::rd_zero_filled(self.raw.as_ptr(), start, end) }
     }
 
     /// Says that the `len` bytes of code at `addr` are those at `target`: reading them reads
@@ -996,6 +1009,19 @@ impl Session {
     pub fn add_global(&mut self, addr: u64, name: &str, type_name: Option<&str>) -> Result<()> {
         let (name, type_name) = (CString::new(name)?, CString::new(type_name.unwrap_or_default())?);
         check(|err, len| unsafe { ffi::rd_add_global(self.raw.as_ptr(), addr, name.as_ptr(), type_name.as_ptr(), err, len) != 0 })
+    }
+
+    /// Says that the function at `addr` is one that a kernel's `TRACE_EVENT` writes, whose record
+    /// is the struct `name`: see [`macros`].
+    pub fn set_record(&mut self, addr: u64, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        check(|err, len| unsafe { ffi::rd_set_record(self.raw.as_ptr(), addr, name.as_ptr(), err, len) != 0 })
+    }
+
+    /// Says that the program is an arm64 kernel, whose `sp_el0` points to the struct `name`.
+    pub fn set_current(&mut self, name: &str) -> Result<()> {
+        let name = CString::new(name)?;
+        check(|err, len| unsafe { ffi::rd_set_current(self.raw.as_ptr(), name.as_ptr(), err, len) != 0 })
     }
 
     /// Adds data types, function prototypes and typed globals written in the engine's own XML,
