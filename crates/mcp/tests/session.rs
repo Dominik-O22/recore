@@ -502,6 +502,17 @@ fn an_entry_of_a_switch_table_leads_to_its_switch() {
 }
 
 #[test]
+fn a_switch_lists_its_targets_by_index() {
+    let dir = edits_dir();
+    let path = cortex_m(&dir, &SWITCH);
+    let mut client = Client::start_in(&dir.join("edits"));
+    let listing = client.tool("disassemble", json!({ "path": path, "function": "0x8" })).unwrap();
+    assert!(listing.contains("; switch by index 0: 0x16, 2-3: 0x1a, 5: 0x1e, others: 0x22, table at 0x10\n"), "{listing}");
+    drop(client);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_literal_pool_word_of_position_independent_code_is_no_address() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/pool-arm.so");
     let mut client = Client::start();

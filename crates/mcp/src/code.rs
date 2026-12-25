@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use recore::cfg::{Cfg, Exit, cfg};
 use recore::program::parse_addr;
-use recore::report::CallTarget;
+use recore::report::{CallTarget, JumpTable};
 use recore_decomp::Flow;
 use recore_decomp::flow::{Kind, Op};
 use serde_json::json;
@@ -34,6 +34,38 @@ options! {
     }
 }
 
+/// Where a switch goes for each index into its table: `switch by index 0: 0x16, 2-3: 0x1a, others:
+/// 0x22, table at 0x10`. Each target once, by the first index that leads to it, and last the one
+/// that fills the gaps between the others.
+fn switch(table: &JumpTable) -> String {
+    /// The first and the last of some indexes in a row.
+    type Run = (usize, usize);
+    let hex = |target: u64| format!("{target:#x}");
+    if table.order.is_empty() {
+        return format!("switch to {}", table.targets.iter().copied().map(hex).collect::<Vec<_>>().join(" "));
+    }
+    // Per target the runs of indexes that lead there.
+    let mut groups: Vec<(Option<u64>, Vec<Run>)> = Vec::new();
+    for (index, target) in table.entries().enumerate() {
+        match groups.iter_mut().find(|group| group.0 == target) {
+            Some((_, runs)) => match runs.last_mut() {
+                Some((_, last)) if *last + 1 == index => *last = index,
+                _ => runs.push((index, index)),
+            },
+            None => groups.push((target, vec![(index, index)])),
+        }
+    }
+    let widest = groups.iter().map(|group| group.1.len()).max().filter(|&runs| runs > 1);
+    let others = widest.and_then(|widest| groups.iter().position(|group| group.1.len() == widest)).map(|index| groups.remove(index).0);
+    // As the C prints a case.
+    let number = |index: usize| if index < 10 { index.to_string() } else { format!("{index:#x}") };
+    let goes = |target: Option<u64>| target.map_or("unreachable".into(), hex);
+    let run = |&(first, last): &Run| if first == last { number(first) } else { format!("{}-{}", number(first), number(last)) };
+    let cases = groups.iter().map(|(target, runs)| format!("{}: {}", runs.iter().map(run).collect::<Vec<_>>().join(" "), goes(*target)));
+    let cases: Vec<String> = cases.chain(others.map(|target| format!("others: {}", goes(target)))).collect();
+    format!("switch by index {}, table at {:#x}", cases.join(", "), table.table)
+}
+
 /// What the analysis and the edits know about one instruction, for the end of its line.
 fn notes(binary: &Binary, graph: Option<&Cfg>, addr: u64, end: u64) -> String {
     let program = &binary.program;
@@ -53,10 +85,10 @@ fn notes(binary: &Binary, graph: Option<&Cfg>, addr: u64, end: u64) -> String {
     if graph.is_some_and(|graph| graph.unresolved_calls.contains(&addr)) {
         notes.push("call target unknown".into());
     }
-    if let Some(table) = program.analysis.jump_tables.iter().find(|table| table.jump == addr) {
-        notes.push(format!("switch to {}", table.targets.iter().map(|target| format!("{target:#x}")).collect::<Vec<_>>().join(" ")));
-    }
-    for reference in program.refs_in(addr, end) {
+    let table = program.analysis.jump_tables.iter().find(|table| table.jump == addr);
+    notes.extend(table.map(switch));
+    // The table the jump reads is told by where it leads.
+    for reference in program.refs_in(addr, end).filter(|reference| table.is_none_or(|table| table.order.is_empty() || table.table != reference.to)) {
         notes.push(format!("{:#x} {}", reference.to, describe(binary, reference.to)));
     }
     if let Some(comment) = binary.edits.comments.get(&addr) {
