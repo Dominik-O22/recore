@@ -306,6 +306,35 @@
 1:	brk	#0x800
 	.size traps, . - traps
 
+	// (*p)(), where kCFI checks the type of what it calls, and then a trap of the check's that
+	// stands before no call.
+	.macro checked name, call
+	function \name
+	stp	x29, x30, [sp, #-16]!
+	ldr	x8, [x0]
+	ldur	w16, [x8, #-4]
+	movk	w17, #0xf7b9
+	movk	w17, #0x3df8, lsl #16
+	cmp	w16, w17
+	b.eq	1f
+	brk	#0x8228
+1:	\call
+	ldp	x29, x30, [sp], #16
+	ret
+	.size \name, . - \name
+	.endm
+
+	checked calls_checked, "blr x8"
+	checked checks_no_call, "nop"
+
+	function traps_of_clang
+	cbz	x0, 1f
+	cbz	x1, 2f
+	ret
+1:	brk	#1
+2:	brk	#0x5512
+	.size traps_of_clang, . - traps_of_clang
+
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps
 	.type cpu_hwcaps, %object

@@ -4,7 +4,7 @@
 //! switches two page tables with interrupts masked, and a function saves its return address on
 //! a second stack and checks a canary before it returns. Each takes several lines of C, and none
 //! of them is about what the function does. A sequence that is not matched whole is left as it is.
-//! The trap of a `BUG()` or `WARN()` reads as the name it has in the source.
+//! A trap reads as the name it has in the source, such as `BUG()`, or as Clang's name for it.
 
 use std::cell::OnceCell;
 
@@ -30,6 +30,13 @@ pub enum Fold {
     StackCanaryCheck(u32),
     /// `BUG()`, which never goes on, or `WARN()`, which does.
     Bug(Bug),
+    /// What kCFI's check of a call does where the function called is not of the type it expects. A
+    /// permissive kernel then calls it all the same.
+    CfiFailure,
+    /// Clang's `__builtin_trap()`, which never goes on.
+    Trap,
+    /// Clang's `__builtin_ubsantrap()` of this kind, which never goes on.
+    UbsanTrap(u32),
     /// Nothing, but that the kernel can reach user memory from here on: `uaccess_ttbr0_enable`.
     OpensUserAccess,
     /// Nothing, but that the kernel can no longer reach user memory: `uaccess_ttbr0_disable`.
@@ -108,7 +115,7 @@ pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, 
                 found.push((insn.addr, Fold::Reads(NOP)));
             }
             found.extend(atomic(insns, at).into_iter().flatten());
-            found.extend(image.bug_trap(insn.addr).map(|bug| (insn.addr, Fold::Bug(bug))));
+            found.extend(trap(image, insns, at).map(|fold| (insn.addr, fold)));
             if let Some((folds, has_pan)) = user_access(flow, insns, at) {
                 switches.extend(folds.last().map(|&(end, _)| (end + 4, (insn.addr, has_pan))));
                 found.extend(folds);
@@ -123,6 +130,27 @@ pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, 
     }
     found.extend(canary(flow, fails));
     found
+}
+
+/// The trap at `at` by the name it has in the source, or by Clang's name for one it adds.
+fn trap(image: &Image, insns: &[Insn], at: usize) -> Option<Fold> {
+    let word = insns[at].word;
+    if word & 0xFFE0_001F != 0xD420_0000 {
+        return None;
+    }
+    if let Some(bug) = image.bug_trap(insns[at].addr) {
+        return Some(Fold::Bug(bug));
+    }
+    let near = |offset: isize| at.checked_add_signed(offset).and_then(|index| insns.get(index)).map_or(0, |insn| insn.word);
+    // The check stands right before the call: `b.eq 1f; brk; 1: blr xN`, with N in the trap. The
+    // call can also be `br`.
+    let checks_call = near(-1) == 0x5400_0040 && near(1) & 0xFFDF_FFFF == 0xD61F_0000 | (word >> 5 & 31) << 5;
+    match word >> 5 & 0xFFFF {
+        1 => Some(Fold::Trap),
+        kind @ 0x5500..=0x55FF => Some(Fold::UbsanTrap(kind & 0xFF)),
+        0x8000.. if checks_call => Some(Fold::CfiFailure),
+        _ => None,
+    }
 }
 
 /// The reads of `sp_el0` whose value nothing reads once `found` is folded: a switch of the page

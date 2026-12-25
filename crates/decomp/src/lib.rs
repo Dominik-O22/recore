@@ -758,6 +758,9 @@ impl Session {
                 Fold::StackCanaryCheck(register) => (ffi::RD_FOLD_STACK_CANARY_CHECK, register),
                 Fold::Bug(Bug::Bug) => (ffi::RD_FOLD_BUG, 0),
                 Fold::Bug(Bug::Warn) => (ffi::RD_FOLD_WARN, 0),
+                Fold::CfiFailure => (ffi::RD_FOLD_CFI_FAILURE, 0),
+                Fold::Trap => (ffi::RD_FOLD_TRAP, 0),
+                Fold::UbsanTrap(kind) => (ffi::RD_FOLD_UBSAN_TRAP, kind),
                 Fold::OpensUserAccess => (ffi::RD_FOLD_OPENS_USER_ACCESS, 0),
                 Fold::ClosesUserAccess => (ffi::RD_FOLD_CLOSES_USER_ACCESS, 0),
             };

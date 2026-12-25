@@ -153,7 +153,21 @@ fn what_the_handler_of_a_trap_could_read_stays() {
 }
 
 #[test]
-fn a_trap_that_no_table_lists_keeps_its_text() {
+fn a_failed_check_of_a_calls_type_goes_on_to_the_call() {
+    let c = decompiled("calls_checked");
+    let failed = c.iter().position(|line| line == "cfi_failure();").unwrap();
+    assert!(c[failed - 1].contains("0x3df8f7b9") && c[failed + 1] == "}" && c[failed + 2].starts_with("(*"), "{c:#?}");
+}
+
+#[test]
+fn a_trap_that_clang_adds_reads_as_its_builtin() {
+    let body = ["if (param_1 == 0) {", "__builtin_trap();", "}", "if (param_2 == 0) {", "__builtin_ubsantrap(0x12);", "}", "return;", "}"];
+    assert_eq!(decompiled("traps_of_clang")[2..], body);
+}
+
+#[test]
+fn a_trap_that_may_be_something_else_keeps_its_text() {
     let c = decompiled("traps");
     assert!(says(&c, "SoftwareBreakpoint(0x800,") && !says(&c, "BUG()") && !says(&c, "WARN()"), "{c:#?}");
+    assert!(says(&decompiled("checks_no_call"), "SoftwareBreakpoint(0x8228,"));
 }

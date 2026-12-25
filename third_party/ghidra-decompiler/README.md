@@ -92,12 +92,13 @@ SLEIGH compiler. The `.sla` format version must match the engine.
 - `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/flow.cc`,
   `Architecture::runsOtherCode`, `Heritage::guardOtherCode` and `Architecture::neverReturns`:
   `crates/decomp` folds the check of a stack canary, with its call to `__stack_chk_fail`, into one
-  `CALLOTHER`, and the trap of a kernel's `BUG()` or `WARN()` into another. As a call does, each may
-  read the globals and the variables on the stack whose address is taken, by an `INDIRECT` there.
-  Without it the engine removes the stores that only that code can read. After an operation that
-  never returns, `FlowInfo::xrefControlFlow` ends the path, as it does after such a call. The two
-  virtual methods say no in the engine. `UserOpManage::registerOp` in `cpp/userop.hh` is public,
-  so that `crates/decomp` can give the canary a type. Marked with `recore:` comments.
+  `CALLOTHER`, and a trap, such as that of a kernel's `BUG()` or `WARN()`, into another. As a call
+  does, each may read the globals and the variables on the stack whose address is taken, by an
+  `INDIRECT` there. Without it the engine removes the stores that only that code can read. After
+  an operation that never returns, `FlowInfo::xrefControlFlow` ends the path, as it does after
+  such a call. The two virtual methods say no in the engine. `UserOpManage::registerOp` in
+  `cpp/userop.hh` is public, so that `crates/decomp` can give the canary a type. Marked with
+  `recore:` comments.
 
 - `cpp/architecture.hh`, `cpp/printc.hh` and `cpp/printc.cc`, `Architecture::isLeftOut`: a
   virtual method, which says no in the engine, that `PrintC::skipUnnamed` and

@@ -49,6 +49,9 @@ pub const RD_FOLD_STACK_CANARY: u32 = 6;
 pub const RD_FOLD_STACK_CANARY_CHECK: u32 = 7;
 pub const RD_FOLD_BUG: u32 = 8;
 pub const RD_FOLD_WARN: u32 = 9;
+pub const RD_FOLD_CFI_FAILURE: u32 = 10;
+pub const RD_FOLD_TRAP: u32 = 11;
+pub const RD_FOLD_UBSAN_TRAP: u32 = 12;
 
 #[repr(C)]
 pub struct RdDecompiled {

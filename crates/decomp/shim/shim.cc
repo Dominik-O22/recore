@@ -78,6 +78,9 @@ enum : uint32_t {
   RD_FOLD_STACK_CANARY_CHECK,
   RD_FOLD_BUG,
   RD_FOLD_WARN,
+  RD_FOLD_CFI_FAILURE,
+  RD_FOLD_TRAP,
+  RD_FOLD_UBSAN_TRAP,
 };
 
 // Pointers stay valid until the next call on the same session.
@@ -235,7 +238,7 @@ class SectionImage : public LoadImage {
   // Instructions of an idiom, each with the word to read in its place.
   unordered_map<uint64_t, uint32_t> reads_as;
   // Instructions that read as one of OPERATIONS, and the index the engine knows the first by.
-  unordered_map<uint64_t, uint4> operations;
+  unordered_map<uint64_t, pair<uint4, uint32_t>> operations;
   uint4 first_operation = 0;
   // The loads and the stores that atomic operations are made of.
   unordered_set<uint64_t> atomic_loads, atomic_stores;
@@ -389,8 +392,8 @@ class Placed : public PcodeEmit {
 // not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
 // The other sets a register that an idiom leaves without a value of the program's: see
 // AncestorRealistic::enterNode.
-static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "BUG", "WARN", "atomic_load", "left_over"};
-enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, BUG, WARN, ATOMIC_LOAD, LEFT_OVER };
+static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "BUG", "WARN", "cfi_failure", "__builtin_trap", "__builtin_ubsantrap", "atomic_load", "left_over"};
+enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, BUG, WARN, CFI_FAILURE, TRAP, UBSAN_TRAP, ATOMIC_LOAD, LEFT_OVER };
 
 // The translator, which decodes what the image lets the function being decompiled see.
 class SectionSleigh : public Sleigh {
@@ -410,9 +413,10 @@ class SectionSleigh : public Sleigh {
     if (image.folds && image.current != ~(uint64_t)0) {
       auto operation = image.operations.find(at);
       if (operation != image.operations.end()) {
-        VarnodeData index = {getConstantSpace(), image.first_operation + operation->second, 4};
-        emit.dump(addr, CPUI_CALLOTHER, nullptr, &index, 1);
-        if (operation->second != ATOMIC_LOAD) return 4;
+        uint4 index = operation->second.first;
+        VarnodeData in[] = {{getConstantSpace(), image.first_operation + index, 4}, {getConstantSpace(), operation->second.second, 4}};
+        emit.dump(addr, CPUI_CALLOTHER, nullptr, in, index == UBSAN_TRAP ? 2 : 1);
+        if (index != ATOMIC_LOAD) return 4;
       }
       // One of OPERATIONS that gives a register its value.
       auto gives = [&](uint4 operation, uint32_t reg) {
@@ -706,10 +710,11 @@ class SectionArchitecture : public SleighArchitecture {
   }
   bool runsOtherCode(const PcodeOp *op) const override {
     uintb operation = op->getIn(0)->getOffset() - image->first_operation;
-    return image->folds && (operation == STACK_CANARY_CHECK || operation == BUG || operation == WARN);
+    return image->folds && operation >= STACK_CANARY_CHECK && operation <= UBSAN_TRAP;
   }
   bool neverReturns(const PcodeOp *op) const override {
-    return image->folds && op->getIn(0)->getOffset() == image->first_operation + BUG;
+    uintb operation = op->getIn(0)->getOffset() - image->first_operation;
+    return image->folds && (operation == BUG || operation == TRAP || operation == UBSAN_TRAP);
   }
   bool isLeftOver(const PcodeOp *op) const override {
     return image->folds && op->getIn(0)->getOffset() == image->first_operation + LEFT_OVER;
@@ -1950,13 +1955,13 @@ void rd_fold(RdSession *session, uint64_t addr, uint32_t kind, uint32_t word) {
   switch (kind) {
     case RD_FOLD_ATOMIC_LOAD:
       image.atomic_loads.insert(addr);
-      image.operations[addr] = ATOMIC_LOAD;
+      image.operations[addr] = {ATOMIC_LOAD, 0};
       return;
     case RD_FOLD_OPENS_USER_ACCESS:
-      image.operations[addr] = OPENS_USER_ACCESS;
+      image.operations[addr] = {OPENS_USER_ACCESS, 0};
       return;
     case RD_FOLD_CLOSES_USER_ACCESS:
-      image.operations[addr] = CLOSES_USER_ACCESS;
+      image.operations[addr] = {CLOSES_USER_ACCESS, 0};
       return;
     case RD_FOLD_ATOMIC_STORE:
       image.atomic_stores.insert(addr);
@@ -1971,10 +1976,19 @@ void rd_fold(RdSession *session, uint64_t addr, uint32_t kind, uint32_t word) {
       image.canary_checks[addr] = word;
       return;
     case RD_FOLD_BUG:
-      image.operations[addr] = BUG;
+      image.operations[addr] = {BUG, 0};
       return;
     case RD_FOLD_WARN:
-      image.operations[addr] = WARN;
+      image.operations[addr] = {WARN, 0};
+      return;
+    case RD_FOLD_CFI_FAILURE:
+      image.operations[addr] = {CFI_FAILURE, 0};
+      return;
+    case RD_FOLD_TRAP:
+      image.operations[addr] = {TRAP, 0};
+      return;
+    case RD_FOLD_UBSAN_TRAP:
+      image.operations[addr] = {UBSAN_TRAP, word};
       return;
   }
   image.reads_as[addr] = word;
