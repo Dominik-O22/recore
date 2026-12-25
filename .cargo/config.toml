@@ -2,3 +2,7 @@
 # than in the user's cache directory. So does a program started with `cargo run`.
 [env]
 RECORE_CACHE_DIR = { value = "target/test-analyses", relative = true }
+# A C library puts the time it was compiled at into the program. With one fixed time, two checkouts
+# of the same sources build the same bytes, which is how check.sh sees that a change left the
+# decompiler alone.
+SOURCE_DATE_EPOCH = "0"
