@@ -1347,7 +1347,14 @@ fn arg(given: &Given) -> Result<Arg> {
             Some(("hex", bytes)) => Arg::Buffer(hex_bytes(bytes)?),
             Some(("str", text)) => Arg::Buffer(text.bytes().chain([0]).collect()),
             Some(("buf", count)) => Arg::Buffer(vec![0; size(count)?]),
-            _ => Arg::Value(scalar(text)?),
+            _ => Arg::Value(scalar(text).map_err(|error| {
+                let values: Vec<&str> = text.split(',').map(str::trim).collect();
+                if values.len() > 1 && values.iter().all(|value| scalar(value).is_ok()) {
+                    anyhow::anyhow!("`{text}` is {} arguments in one: give each by itself, --args {} from a shell", values.len(), values.join(" --args "))
+                } else {
+                    error
+                }
+            })?),
         },
     })
 }
