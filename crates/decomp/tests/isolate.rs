@@ -69,7 +69,7 @@ fn a_new_child_learns_the_callees_the_lost_one_knew() {
         [ -n "$line" ] || continue
         echo "$line" >> "$0"
         case "$line" in
-            *Callees*) echo '{"Callees":{"wanted":[{"function":2,"depth":0},{"function":3,"depth":0},{"function":4,"depth":0}],"knows":true}}' ;;
+            *Callees*) echo '{"Callees":{"wanted":[{"function":2,"depth":0},{"function":3,"depth":0},{"function":4,"depth":0}],"learned":[]}}' ;;
             *:3,*) [ -e "$0.works" ] || exec sleep 600 ;;
         esac
         case "$line" in
@@ -98,7 +98,7 @@ fn a_new_child_learns_the_callees_the_lost_one_knew() {
     let callees = r#"{"Callees":1}"#.to_string();
     let decompile = r#"{"Decompile":1}"#.to_string();
     let (start, short) = ("start".to_string(), [callees.clone(), learns(2), learns(4), decompile.clone()]);
-    let expected = [&[start.clone(), callees.clone(), learns(2), learns(3), start.clone()], &short[..], &short, &[start, callees, learns(2), learns(3), learns(4), decompile]].concat();
+    let expected = [&[start.clone(), callees.clone(), learns(2), learns(3), start.clone()], &short[..], &short, &[callees.clone(), start, callees, learns(2), learns(3), learns(4), decompile]].concat();
     assert_eq!(requests.lines().collect::<Vec<_>>(), expected);
 }
 
@@ -114,7 +114,7 @@ fn a_crash_is_tried_again_and_a_timeout_is_not() {
         let script = r#"echo '"Ready"'; while read -r line; do
             case "$line" in
                 "") continue ;;
-                *Callees*) echo '{"Callees":{"wanted":[],"knows":true}}'; continue ;;
+                *Callees*) echo '{"Callees":{"wanted":[],"learned":[{"function":2,"depth":0}]}}'; continue ;;
                 *Decompile*) [ -e "$0" ] || { : > "$0"; eval "$2"; } ;;
             esac
             printf '{"Done":{"record":%s,"c_text":null}}\n' "$1"; done"#;

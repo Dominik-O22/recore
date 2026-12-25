@@ -5024,6 +5024,7 @@ int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *stora
   if (session->learning) {
     session->asked.erase(session->as);
     session->learned.erase(session->as);
+    session->outputs.erase(session->as);
   }
   session->settled = false;
   session->result_from_callers = false;
@@ -5218,7 +5219,6 @@ int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *stora
     out->jump_counts = session->jump_counts.data();
     out->jump_table_count = session->jump_addrs.size();
     out->jump_targets = session->jump_targets.data();
-    if (session->learning) session->outputs.erase(session->as);
     // Debug information may say that there is a result and not of what size. What this makes of that is
     // a guess where the register also passes an argument, so one that jumps here is told nothing of it.
     if (session->learning && proto.getOutputType()->getMetatype() != TYPE_VOID && !session->result_from_callers) {

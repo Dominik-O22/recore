@@ -134,8 +134,9 @@ enum Event {
     /// The binary is loaded and the session is set up.
     Ready,
     Done { record: Box<FunctionRecord>, c_text: Option<String> },
-    /// The functions still to learn before one is decompiled, and whether it knows any then.
-    Callees { wanted: Vec<Learned>, knows: bool },
+    /// What a function is decompiled knowing, and what that is learned knowing: that still to learn, each
+    /// after what it is learned knowing itself, and that learned already.
+    Callees { wanted: Vec<Learned>, learned: Vec<Learned> },
     Listing(Result<Vec<Instruction>, String>),
     Register(Result<(String, u64, u32), String>),
     Flow(Result<Flow, String>),
@@ -707,12 +708,11 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         let text = |result: Result<String>| Event::Text(result.map_err(|error| error.to_string()));
         let addr = match request {
             Request::Callees(addr) => {
-                let mut wanted = Vec::new();
+                let mut all = Vec::new();
                 let mut listed = HashSet::new();
-                let known = shown_with(addr);
-                let knows_any = !known.is_empty();
-                known.into_iter().for_each(|callee| known_first(callee, &knows, &mut |next| !learned.contains(&next) && listed.insert(next), &mut wanted));
-                send(&Event::Callees { wanted, knows: knows_any })?;
+                shown_with(addr).into_iter().for_each(|callee| known_first(callee, &knows, &mut |next| listed.insert(next), &mut all));
+                let (learned, wanted) = all.into_iter().partition(|callee| learned.contains(callee));
+                send(&Event::Callees { wanted, learned })?;
                 continue;
             }
             Request::Listing { start, end, pcode } => {
@@ -819,7 +819,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             if for_callers {
                 // The parent only waits for this to finish. A failure leaves the callers as well off
                 // as they were.
-                send(&Event::Callees { wanted: Vec::new(), knows: false })?;
+                send(&Event::Callees { wanted: Vec::new(), learned: Vec::new() })?;
                 continue;
             }
             if let Some(event) = ready.remove(&as_learned)
@@ -1196,9 +1196,11 @@ pub struct Worker {
     options: Options,
     process: Option<Process>,
     /// What took a child down as it was learned, with the time it had, or all time there is if it
-    /// crashed. It is not learned again until there is more, or the function decompiles after all:
-    /// see [`Worker::give_another_chance`].
+    /// crashed. It is not learned again until a function needs it and has more, or, once, after the
+    /// function decompiled when it was asked for itself.
     avoid: HashMap<Learned, Duration>,
+    /// What was given that one more chance.
+    forgiven: HashSet<Learned>,
     /// See [`FunctionRecord::without`], for the function asked for last.
     without: BTreeSet<u64>,
     /// The functions that crashed a child since the last record: see [`FunctionRecord::crashed`].
@@ -1230,7 +1232,7 @@ impl Worker {
             command.arg(&binary).arg(&json);
             command
         };
-        Worker { command: Box::new(command), options: options.clone(), process: None, avoid: HashMap::new(), without: BTreeSet::new(), crashed: Vec::new(), callers: HashMap::new(), until: None, callees_left: 0 }
+        Worker { command: Box::new(command), options: options.clone(), process: None, avoid: HashMap::new(), forgiven: HashSet::new(), without: BTreeSet::new(), crashed: Vec::new(), callers: HashMap::new(), until: None, callees_left: 0 }
     }
 
     /// Gives the callers of `function`, as [`returning_callers`] picks them, for every later
@@ -1288,7 +1290,8 @@ impl Worker {
                 result = self.ask(request(addr), timeout);
             }
         } else {
-            self.give_another_chance(|learned, _| learned.function == addr);
+            let failed: Vec<Learned> = self.avoid.keys().copied().filter(|learned| learned.function == addr && self.forgiven.insert(*learned)).collect();
+            self.give_another_chance(&failed);
         }
         let (record, c_text) = match result {
             Ok(Event::Done { record, c_text }) => (*record, c_text),
@@ -1303,12 +1306,11 @@ impl Worker {
         (FunctionRecord { without, crashed: std::mem::take(&mut self.crashed), ..record }, c_text)
     }
 
-    /// Stops avoiding what `fits`, given with the time it had. The child may have learned others
-    /// without it, which the next one learns again.
-    fn give_another_chance(&mut self, fits: impl Fn(Learned, Duration) -> bool) {
-        let avoided = self.avoid.len();
-        self.avoid.retain(|&learned, &mut had| !fits(learned, had));
-        if self.avoid.len() < avoided {
+    /// Stops avoiding `failed`. The child may have learned others without it, so if there is any, a new
+    /// one takes over, which learns them again.
+    fn give_another_chance(&mut self, failed: &[Learned]) {
+        if !failed.is_empty() {
+            self.avoid.retain(|learned, _| !failed.contains(learned));
             self.process = None;
         }
     }
@@ -1322,16 +1324,17 @@ impl Worker {
         if !self.options.callees_first {
             return false;
         }
-        self.give_another_chance(|_, had| had < timeout);
         'child: loop {
-            let Ok(Event::Callees { wanted: mut callees, knows }) = self.ask(Request::Callees(addr), timeout) else { return false };
-            callees.retain(|callee| {
-                let avoided = self.avoid.contains_key(callee);
-                if avoided {
-                    self.without.insert(callee.function);
-                }
-                !avoided
-            });
+            let Ok(Event::Callees { wanted: mut callees, learned }) = self.ask(Request::Callees(addr), timeout) else { return false };
+            let knows = !callees.is_empty() || !learned.is_empty();
+            // One it avoids was not learned, so it is among those to learn.
+            let hurried: Vec<Learned> = callees.iter().copied().filter(|callee| self.avoid.get(callee).is_some_and(|&had| had < timeout)).collect();
+            if !hurried.is_empty() {
+                self.give_another_chance(&hurried);
+                continue 'child;
+            }
+            self.without = callees.iter().filter(|callee| self.avoid.contains_key(callee)).map(|callee| callee.function).collect();
+            callees.retain(|callee| !self.avoid.contains_key(callee));
             for (index, &callee) in callees.iter().enumerate() {
                 if self.out_of_time() {
                     self.callees_left = callees.len() - index;
