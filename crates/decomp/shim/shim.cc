@@ -706,6 +706,15 @@ class SectionArchitecture : public SleighArchitecture {
   SectionArchitecture(SectionImage *img, ostream *errs)
       : SleighArchitecture("recore", img->language, errs), image(img) {}
 
+  // Adds the prototypes of a <specextensions> document, which the engine itself reads only along with
+  // the compiler spec.
+  void add_prototypes(const Element *extensions) {
+    XmlDecode decoder(this, extensions);
+    uint4 id = decoder.openElement(ELEM_SPECEXTENSIONS);
+    while (decoder.peekElement() != 0) decodeProto(decoder);
+    decoder.closeElement(id);
+  }
+
   // ~SleighArchitecture forgets the translator instead of freeing it, so the session does.
   const Translate *translator() const { return translate; }
 
@@ -1826,8 +1835,6 @@ RdSession *rd_session_new(const char *spec_dir, const char *language, const RdSe
     session->image = new SectionImage(language, sections, count);
     session->arch = new SectionArchitecture(session->image, &session->messages);
     session->arch->init(session->store);
-    // Every function of a Go program has it.
-    if (ProtoModel *go = session->arch->getModel("golang")) go->setPrintInDecl(false);
     session->arch->start_types = [session](Funcdata &fd) { recover_structs(session, fd); };
     session->arch->returns_no_value = [session](Funcdata &fd, ParamActive &active) { return returns_what_callers_read(session, fd, active); };
     session->arch->argument_names = [session](const FuncCallSpecs &call) { return argument_names(session, call); };
@@ -2734,9 +2741,19 @@ void rd_pushes_scratch_register(RdSession *session, int on) { session->pushes_sc
 // `int` at one call, a stale register is split from its other uses.
 void rd_variadic_on_stack(RdSession *session, int on) { session->variadic_on_stack = on != 0; }
 
-// Whether the program's strings are a pointer and a length, with no zero at their end, as Go's are:
-// see `counted_string`.
-void rd_counts_strings(RdSession *session, int on) { session->arch->counts_strings = on != 0; }
+// Says that Go's compiler built the program. Its strings are a pointer and a length, with no zero at
+// their end: see `counted_string`. `conventions` is the file of its calling conventions, which only
+// such a session pays to read, or null for a processor that has none.
+int rd_set_go(RdSession *session, const char *conventions, char *err, size_t errlen) {
+  lock_guard<mutex> guard(xml_lock);
+  return guarded(err, errlen, [&] {
+    session->arch->counts_strings = true;
+    if (conventions == nullptr) return;
+    session->arch->add_prototypes(session->store.openDocument(conventions)->getRoot());
+    // Every function of the program has it.
+    session->arch->getModel("golang")->setPrintInDecl(false);
+  });
+}
 
 // Puts a note on an instruction of `function`. The C of the function prints it as a comment
 // where that instruction's code is, if the instruction has any left after simplification.

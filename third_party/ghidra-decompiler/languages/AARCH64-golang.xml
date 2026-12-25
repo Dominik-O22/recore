@@ -1,0 +1,342 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<specextensions>
+  <!-- Go's ABIInternal, from src/cmd/compile/abi-internal.md of Go 1.27. Each number and
+       pointer in a value takes a register of its own, and a value that finds too few, or holds an
+       array of several elements, goes on the stack whole. X28 holds the
+       goroutine. -->
+  <prototype name="golang" extrapop="0" stackshift="0" strategy="register">
+    <input>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q0"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q1"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q2"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q3"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q4"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q5"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q6"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q7"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q8"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q9"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q10"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q11"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q12"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q13"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q14"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q15"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x0"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x1"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x2"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x3"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x4"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x5"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x6"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x7"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x8"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x9"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x10"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x11"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x12"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x13"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x14"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x15"/>
+      </pentry>
+      <pentry minsize="1" maxsize="500" align="8">
+        <addr offset="8" space="stack"/>
+      </pentry>
+      <rule>
+        <datatype name="struct"/>
+        <join_per_primitive/>
+      </rule>
+      <rule>
+        <datatype name="array" maxelements="1"/>
+        <join_per_primitive/>
+      </rule>
+      <rule>
+        <datatype name="struct"/>
+        <goto_stack/>
+      </rule>
+      <rule>
+        <datatype name="array"/>
+        <goto_stack/>
+      </rule>
+    </input>
+    <output>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q0"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q1"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q2"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q3"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q4"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q5"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q6"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q7"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q8"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q9"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q10"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q11"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q12"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q13"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q14"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="q15"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x0"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x1"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x2"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x3"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x4"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x5"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x6"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x7"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x8"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x9"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x10"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x11"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x12"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x13"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x14"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="x15"/>
+      </pentry>
+      <rule>
+        <datatype name="struct"/>
+        <join_per_primitive/>
+      </rule>
+      <rule>
+        <datatype name="array" maxelements="1"/>
+        <join_per_primitive/>
+      </rule>
+    </output>
+    <killedbycall>
+      <register name="x0"/>
+      <register name="x1"/>
+      <register name="x2"/>
+      <register name="x3"/>
+      <register name="x4"/>
+      <register name="x5"/>
+      <register name="x6"/>
+      <register name="x7"/>
+      <register name="x8"/>
+      <register name="x9"/>
+      <register name="x10"/>
+      <register name="x11"/>
+      <register name="x12"/>
+      <register name="x13"/>
+      <register name="x14"/>
+      <register name="x15"/>
+      <register name="x16"/>
+      <register name="x17"/>
+      <register name="x19"/>
+      <register name="x20"/>
+      <register name="x21"/>
+      <register name="x22"/>
+      <register name="x23"/>
+      <register name="x24"/>
+      <register name="x25"/>
+      <register name="x26"/>
+      <register name="x27"/>
+      <register name="q0"/>
+      <register name="q1"/>
+      <register name="q2"/>
+      <register name="q3"/>
+      <register name="q4"/>
+      <register name="q5"/>
+      <register name="q6"/>
+      <register name="q7"/>
+      <register name="q8"/>
+      <register name="q9"/>
+      <register name="q10"/>
+      <register name="q11"/>
+      <register name="q12"/>
+      <register name="q13"/>
+      <register name="q14"/>
+      <register name="q15"/>
+      <register name="q16"/>
+      <register name="q17"/>
+      <register name="q18"/>
+      <register name="q19"/>
+      <register name="q20"/>
+      <register name="q21"/>
+      <register name="q22"/>
+      <register name="q23"/>
+      <register name="q24"/>
+      <register name="q25"/>
+      <register name="q26"/>
+      <register name="q27"/>
+      <register name="q28"/>
+      <register name="q29"/>
+      <register name="q30"/>
+      <register name="q31"/>
+    </killedbycall>
+    <unaffected>
+      <register name="x18"/>
+      <register name="x28"/>
+      <register name="x29"/>
+      <register name="x30"/>
+      <register name="sp"/>
+    </unaffected>
+  </prototype>
+  <!-- `runtime.gcWriteBarrier1` to `8`, which make room for pointers the garbage collector is
+       told of and keep every register but the one they return that room in. -->
+  <prototype name="golang_write_barrier" extrapop="0" stackshift="0">
+    <input/>
+    <output>
+      <pentry minsize="1" maxsize="8">
+        <register name="x25"/>
+      </pentry>
+    </output>
+    <unaffected>
+      <register name="x0"/>
+      <register name="x1"/>
+      <register name="x2"/>
+      <register name="x3"/>
+      <register name="x4"/>
+      <register name="x5"/>
+      <register name="x6"/>
+      <register name="x7"/>
+      <register name="x8"/>
+      <register name="x9"/>
+      <register name="x10"/>
+      <register name="x11"/>
+      <register name="x12"/>
+      <register name="x13"/>
+      <register name="x14"/>
+      <register name="x15"/>
+      <register name="x16"/>
+      <register name="x17"/>
+      <register name="x18"/>
+      <register name="x19"/>
+      <register name="x20"/>
+      <register name="x21"/>
+      <register name="x22"/>
+      <register name="x23"/>
+      <register name="x24"/>
+      <register name="x26"/>
+      <register name="x28"/>
+      <register name="x29"/>
+      <register name="x30"/>
+      <register name="sp"/>
+    </unaffected>
+  </prototype>
+</specextensions>

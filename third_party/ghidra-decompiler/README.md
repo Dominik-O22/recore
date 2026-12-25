@@ -213,10 +213,10 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   The jump assists `byteCases` and `wordCases` say how C51 lists the cases of a `switch`;
   the engine reads a jump assist from the processor spec only. Marked with `recore:` comments.
 
-- `languages/x86-64-gcc.cspec` and `languages/AARCH64.cspec`: the prototype `golang`, Go's calling
-  convention for the functions of a program whose debug information says it has it, and
-  `golang_write_barrier`, that of `runtime.gcWriteBarrier1` to `8`. Upstream has Go's in compiler
-  specs of its own, which say nothing of how a struct is passed. Marked with `recore:` comments.
+- `languages/x86-64-golang.xml` and `languages/AARCH64-golang.xml`, which only a session of a Go
+  program reads: the prototype `golang`, Go's calling convention for the functions of a program whose
+  debug information says it has it, and `golang_write_barrier`, that of `runtime.gcWriteBarrier1` to
+  `8`. Upstream has Go's in compiler specs of its own, which say nothing of how a struct is passed.
 
 - `languages/keil-cx51.cspec`, each change marked with a `recore:` comment:
   - The stack is in `INTMEM`, where the language's pushes and calls keep it, with the stack

@@ -219,7 +219,7 @@ struct Reader<'a> {
 enum Calls {
     /// The way the target's C compilers do.
     AsC,
-    /// The way Go does where it passes arguments in registers: `golang` in the compiler specs.
+    /// The way Go does where it passes arguments in registers: the engine's prototype `golang`.
     AsGo,
     /// The way Go did before that, all on the stack. No prototype says so.
     AsOldGo,

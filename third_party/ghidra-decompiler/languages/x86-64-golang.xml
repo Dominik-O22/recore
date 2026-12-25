@@ -1,0 +1,247 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<specextensions>
+  <!-- Go's ABIInternal, from src/cmd/compile/abi-internal.md of Go 1.27. Each number and
+       pointer in a value takes a register of its own, and a value that finds too few, or holds an
+       array of several elements, goes on the stack whole. R14 holds the
+       goroutine and XMM15 is zero. -->
+  <prototype name="golang" extrapop="8" stackshift="8" strategy="register">
+    <input>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM0_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM1_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM2_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM3_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM4_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM5_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM6_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM7_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM8_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM9_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM10_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM11_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM12_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM13_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM14_Qa"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RAX"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RBX"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RCX"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RDI"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RSI"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="R8"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="R9"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="R10"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="R11"/>
+      </pentry>
+      <pentry minsize="1" maxsize="500" align="8">
+        <addr offset="8" space="stack"/>
+      </pentry>
+      <rule>
+        <datatype name="struct"/>
+        <join_per_primitive/>
+      </rule>
+      <rule>
+        <datatype name="array" maxelements="1"/>
+        <join_per_primitive/>
+      </rule>
+      <rule>
+        <datatype name="struct"/>
+        <goto_stack/>
+      </rule>
+      <rule>
+        <datatype name="array"/>
+        <goto_stack/>
+      </rule>
+    </input>
+    <output>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM0_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM1_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM2_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM3_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM4_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM5_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM6_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM7_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM8_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM9_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM10_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM11_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM12_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM13_Qa"/>
+      </pentry>
+      <pentry minsize="4" maxsize="8" metatype="float">
+        <register name="XMM14_Qa"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RAX"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RBX"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RCX"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RDI"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="RSI"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="R8"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="R9"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="R10"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8">
+        <register name="R11"/>
+      </pentry>
+      <rule>
+        <datatype name="struct"/>
+        <join_per_primitive/>
+      </rule>
+      <rule>
+        <datatype name="array" maxelements="1"/>
+        <join_per_primitive/>
+      </rule>
+    </output>
+    <killedbycall>
+      <register name="RAX"/>
+      <register name="RBX"/>
+      <register name="RCX"/>
+      <register name="RDX"/>
+      <register name="RDI"/>
+      <register name="RSI"/>
+      <register name="R8"/>
+      <register name="R9"/>
+      <register name="R10"/>
+      <register name="R11"/>
+      <register name="R12"/>
+      <register name="R13"/>
+      <register name="R15"/>
+      <register name="XMM0"/>
+      <register name="XMM1"/>
+      <register name="XMM2"/>
+      <register name="XMM3"/>
+      <register name="XMM4"/>
+      <register name="XMM5"/>
+      <register name="XMM6"/>
+      <register name="XMM7"/>
+      <register name="XMM8"/>
+      <register name="XMM9"/>
+      <register name="XMM10"/>
+      <register name="XMM11"/>
+      <register name="XMM12"/>
+      <register name="XMM13"/>
+      <register name="XMM14"/>
+    </killedbycall>
+    <unaffected>
+      <register name="RSP"/>
+      <register name="RBP"/>
+      <register name="R14"/>
+      <register name="XMM15"/>
+    </unaffected>
+  </prototype>
+  <!-- `runtime.gcWriteBarrier1` to `8`, which make room for pointers the garbage collector is
+       told of and keep every register but the one they return that room in. -->
+  <prototype name="golang_write_barrier" extrapop="8" stackshift="8">
+    <input/>
+    <output>
+      <pentry minsize="1" maxsize="8">
+        <register name="R11"/>
+      </pentry>
+    </output>
+    <unaffected>
+      <register name="RAX"/>
+      <register name="RBX"/>
+      <register name="RCX"/>
+      <register name="RDX"/>
+      <register name="RDI"/>
+      <register name="RSI"/>
+      <register name="R8"/>
+      <register name="R9"/>
+      <register name="R10"/>
+      <register name="R12"/>
+      <register name="R13"/>
+      <register name="R14"/>
+      <register name="R15"/>
+      <register name="RBP"/>
+      <register name="RSP"/>
+    </unaffected>
+  </prototype>
+</specextensions>

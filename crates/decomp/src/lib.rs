@@ -169,6 +169,15 @@ impl Target {
         }
     }
 
+    /// The file of Go's calling conventions among the language files.
+    fn go_conventions(self) -> Option<&'static str> {
+        match self {
+            Target::X86_64Gcc => Some("x86-64-golang.xml"),
+            Target::Aarch64 => Some("AARCH64-golang.xml"),
+            _ => None,
+        }
+    }
+
     /// The compiler spec file among the language files.
     fn compiler_spec(self) -> &'static str {
         match self {
@@ -496,12 +505,17 @@ impl Session {
         let loaded = facts::loaded(image);
         let sections: Vec<Section> = loaded.iter().map(|l| Section { addr: l.addr, data: &l.data, readonly: l.constant, code: l.code }).collect();
         let session_target = Target::of(image);
-        let mut session = Session::new(&vendored_spec_dir()?, session_target, &sections)?;
+        let spec_dir = vendored_spec_dir()?;
+        let mut session = Session::new(&spec_dir, session_target, &sections)?;
         // Apple's arm64 convention passes variadic arguments on the stack, where the engine does
         // not look for them.
         let variadic_on_stack = image.format == Format::MachO && image.machine == Machine::Aarch64;
         unsafe { ffi::rd_variadic_on_stack(session.raw.as_ptr(), variadic_on_stack.into()) };
-        unsafe { ffi::rd_counts_strings(session.raw.as_ptr(), image.is_go().into()) };
+        if image.is_go() {
+            let conventions = session_target.go_conventions().map(|file| CString::new(spec_dir.join(file).as_os_str().as_encoded_bytes())).transpose()?;
+            let conventions = conventions.as_ref().map_or(std::ptr::null(), |file| file.as_ptr());
+            check(|err, len| unsafe { ffi::rd_set_go(session.raw.as_ptr(), conventions, err, len) != 0 })?;
+        }
         // Banked code: every bank shows the code all banks share, which the image holds once,
         // as bank 0, and a trampoline entry stands for the function it reaches.
         let banking = &image.banking;
