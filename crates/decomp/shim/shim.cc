@@ -228,7 +228,13 @@ class SectionImage : public LoadImage {
          [](const Section &a, const Section &b) { return a.addr < b.addr; });
   }
 
-  bool mapped(uintb addr) const { return find(addr) != nullptr; }
+  // Memory the program has that no section holds bytes for: see rd_zero_filled.
+  vector<pair<uint64_t, uint64_t>> zero_filled;
+
+  // Whether `addr` is in the program's memory, or right past zero-filled memory, as `end` is.
+  bool mapped(uintb addr) const {
+    return find(addr) != nullptr || any_of(zero_filled.begin(), zero_filled.end(), [&](const pair<uint64_t, uint64_t> &range) { return addr >= range.first && addr <= range.second; });
+  }
 
   // Where the bytes at `addr` are kept, and in `room` how many lie there in a row.
   uintb kept(uintb addr, uintb &room) const {
@@ -566,6 +572,8 @@ class SectionArchitecture : public SleighArchitecture {
   bool returnsNoValue(Funcdata &data, ParamActive &active) override {
     return returns_no_value && returns_no_value(data, active);
   }
+
+  bool returns_as_entered = false;  // see rd_returns_as_entered
 
   // What the session makes of the registers at a function's returns first: see `drop_cleared`.
   std::function<void(Funcdata &, ParamActive &)> judged_returns;
@@ -1736,6 +1744,13 @@ void rd_runs_on(RdSession *session, uint64_t function) { session->image->runs_on
 // Says that the convention returns a result in the register it passes the first argument in.
 void rd_result_in_first_argument(RdSession *session, int shared) { session->result_in_first_argument = shared != 0; }
 
+// Says that a function may return what its caller left in the result register, though the default
+// convention passes no argument there.
+void rd_returns_as_entered(RdSession *session) { session->arch->returns_as_entered = true; }
+
+// Says that the loader fills [start, end) with zeros, for which the file holds no bytes.
+void rd_zero_filled(RdSession *session, uint64_t start, uint64_t end) { session->image->zero_filled.push_back({start, end}); }
+
 // Says that `len` bytes of data follow the call at `call`, and that it returns past them.
 void rd_call_skips(RdSession *session, uint64_t call, uint64_t len) { session->image->data_after[call] = (int4)len; }
 
@@ -2612,9 +2627,10 @@ static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) 
   VarnodeData lower, upper;
   bool whole;
   if (!upper_result_register(session->arch, upper) || !result_register(session->arch, TYPE_INT, lower, whole)) return;
-  ParamTrial *low = nullptr, *high = nullptr;
+  ParamTrial *low = nullptr, *high = nullptr, *result = nullptr;
   for (int4 i = 0; i < active.getNumTrials(); ++i) {
     ParamTrial &trial(active.getTrial(i));
+    if (trial.getAddress() == Address(lower.space, lower.offset)) result = &trial;
     if (!trial.isActive()) continue;
     if (trial.getAddress() == Address(lower.space, lower.offset)) low = &trial;
     if (trial.getAddress() == Address(upper.space, upper.offset)) high = &trial;
@@ -2628,15 +2644,20 @@ static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) 
   }
   if (both && !has_effect(fd)) return;
   high->markInactive();
-  if (!both) return;
-  low->markInactive();
+  if (both) low->markInactive();
   // Nor does the float register hold one where the function sets it to zero, as to clear memory, or
   // not at all.
   VarnodeData number;
   if (!result_register(session->arch, TYPE_FLOAT, number, whole)) return;
   for (int4 i = 0; i < active.getNumTrials(); ++i) {
     ParamTrial &trial(active.getTrial(i));
-    if (trial.getAddress() == Address(number.space, number.offset) && (bytes_returned(fd, trial, true) == 0 || may_be_as_entered(fd, trial))) trial.markInactive();
+    if (trial.getAddress() != Address(number.space, number.offset)) continue;
+    bool cleared = bytes_returned(fd, trial, false) == 0;
+    if (cleared && !both && bytes_callers_read(session, session->offset(fd.getAddress()), number, 1) != 0) return;
+    if (cleared || bytes_returned(fd, trial, true) == 0 || may_be_as_entered(fd, trial)) trial.markInactive();
+    // Code that clears it clears the integer register too, unless that holds the result, be it one
+    // a callee left there.
+    if (cleared && result != nullptr && !both && !may_be_as_entered(fd, *result)) result->markActive();
   }
 }
 
@@ -2645,6 +2666,7 @@ static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) 
 // x86-64 code pushes `rax` to align the stack and pops it before it returns a double in `xmm0`.
 void SectionArchitecture::judgedReturns(Funcdata &fd, ParamActive &active) {
   if (judged_returns) judged_returns(fd, active);
+  if (returns_as_entered) return;
   for (int4 i = 0; i < active.getNumTrials(); ++i) {
     ParamTrial &trial(active.getTrial(i));
     if (!trial.isActive() || trial.getAddress().isBigEndian() || defaultfp->possibleInputParam(trial.getAddress(), trial.getSize())) continue;

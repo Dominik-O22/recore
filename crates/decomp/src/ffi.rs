@@ -207,6 +207,8 @@ unsafe extern "C" {
     pub fn rd_variadic_on_stack(session: *mut RdSession, on: i32);
     pub fn rd_keep_prototypes_exact(session: *mut RdSession, exact: i32);
     pub fn rd_result_in_first_argument(session: *mut RdSession, shared: i32);
+    pub fn rd_returns_as_entered(session: *mut RdSession);
+    pub fn rd_zero_filled(session: *mut RdSession, start: u64, end: u64);
     pub fn rd_takes_variable_arguments(session: *mut RdSession, addr: u64);
     pub fn rd_saves_argument_registers(session: *mut RdSession, addr: u64);
     #[allow(clippy::too_many_arguments)]

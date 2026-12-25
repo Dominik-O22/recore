@@ -406,6 +406,13 @@ impl Image {
         index > 0 && addr < self.zero_filled[index - 1].1
     }
 
+    /// Whether Go's linker made the image. It puts a record of the build into the data of each,
+    /// which stripping leaves there, and which Go's own reader looks for in the same way.
+    pub fn is_go(&self) -> bool {
+        let mut data = self.sections.iter().filter(|section| section.writable && !section.executable);
+        data.any(|section| memchr::memmem::find_iter(&section.data, b"\xff Go buildinf:").any(|at| (section.addr + at as u64).is_multiple_of(16)))
+    }
+
     /// Whether the trap at `addr` is one a `BUG()` or `WARN()` wrote.
     pub fn is_bug_trap(&self, addr: u64) -> bool {
         self.bug_traps.binary_search(&addr).is_ok()

@@ -505,6 +505,13 @@ impl Session {
         // not look for them.
         let variadic_on_stack = image.format == Format::MachO && image.machine == Machine::Aarch64;
         unsafe { ffi::rd_variadic_on_stack(session.raw.as_ptr(), variadic_on_stack.into()) };
+        // Go passes its first argument in `rax`, where it also returns a result.
+        if image.machine == Machine::X86_64 && image.is_go() {
+            unsafe { ffi::rd_returns_as_entered(session.raw.as_ptr()) };
+        }
+        for &(start, end) in &image.zero_filled {
+            session.zero_filled(start, end);
+        }
         // Banked code: every bank shows the code all banks share, which the image holds once,
         // as bank 0, and a trampoline entry stands for the function it reaches.
         let banking = &image.banking;
@@ -538,6 +545,11 @@ impl Session {
     /// `end`, or to the end of the address space where `end` is 0.
     pub fn set_context(&mut self, name: &CStr, start: u64, end: u64, value: u32) -> Result<()> {
         check(|err, len| unsafe { ffi::rd_set_context(self.raw.as_ptr(), name.as_ptr(), start, end, value, err, len) != 0 })
+    }
+
+    /// Says that the loader fills `[start, end)` with zeros, for which the file holds no bytes.
+    pub fn zero_filled(&mut self, start: u64, end: u64) {
+        unsafe { ffi::rd_zero_filled(self.raw.as_ptr(), start, end) }
     }
 
     /// Says that the `len` bytes of code at `addr` are those at `target`: reading them reads
