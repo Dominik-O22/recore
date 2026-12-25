@@ -146,6 +146,9 @@ pub struct Image {
     /// indirect branch may reach starts with a marker instruction.
     pub branch_targets_marked: bool,
     pub entry: u64,
+    /// `DT_INIT` and `DT_FINI`, the functions an ELF file has the loader call before and after the
+    /// program, with the Thumb bit as the file gives them.
+    pub init_and_fini: Vec<u64>,
     /// Loaded sections, sorted by address.
     pub sections: Vec<Section>,
     /// `[start, end)` of memory the loader fills with zeros and the file holds no bytes for:
@@ -210,6 +213,12 @@ pub struct Image {
     /// mapping symbols, sorted: kCFI's type hash before each function, literal pools, tables.
     /// Without such marks, the kCFI hashes [`crate::kernel`] finds in the code.
     pub marked_data: Vec<(u64, u64)>,
+    /// `[start, end)` of the code a Linux kernel's alternatives overwrite, sorted: a `nop` there is
+    /// room for an instruction and not padding (see [`crate::kernel`]).
+    pub patched_code: Vec<(u64, u64)>,
+    /// Each jump label of a Linux kernel or module, sorted: an instruction the kernel turns from a
+    /// `nop` into a jump or back while it runs, and where it then jumps (see [`crate::kernel`]).
+    pub jump_labels: Vec<(u64, u64)>,
     /// `[start, end)` of the code a Linux kernel's alternatives keep among its code to write over
     /// other code, which never runs where it lies, sorted (see [`crate::kernel`]).
     pub replacement_code: Vec<(u64, u64)>,
@@ -233,6 +242,7 @@ impl Image {
             base: 0,
             branch_targets_marked: false,
             entry,
+            init_and_fini: Vec::new(),
             sections,
             zero_filled: Vec::new(),
             import_slots: FxHashMap::default(),
@@ -253,6 +263,8 @@ impl Image {
             kernel_image: false,
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
+            patched_code: Vec::new(),
+            jump_labels: Vec::new(),
             replacement_code: Vec::new(),
             bug_traps: Vec::new(),
             il2cpp: None,
@@ -369,6 +381,7 @@ impl Image {
             branch_targets_marked,
             name,
             entry: file.entry(),
+            init_and_fini: dynamic(&file, |tag| matches!(tag, object::elf::DT_INIT | object::elf::DT_FINI)).collect(),
             kernel_module: file.section_by_name(".modinfo").is_some(),
             kernel_image: false,
             sections,
@@ -388,6 +401,8 @@ impl Image {
             compiler: None,
             instruction_sets: Vec::new(),
             marked_data: Vec::new(),
+            patched_code: Vec::new(),
+            jump_labels: Vec::new(),
             replacement_code: Vec::new(),
             bug_traps: Vec::new(),
             il2cpp: None,
@@ -422,9 +437,26 @@ impl Image {
         data.any(|section| memchr::memmem::find_iter(&section.data, b"\xff Go buildinf:").any(|at| (section.addr + at as u64).is_multiple_of(16)))
     }
 
+    /// Where the jump label at `addr`, if there is one, jumps when it does.
+    pub fn jump_label(&self, addr: u64) -> Option<u64> {
+        self.jump_labels.binary_search_by_key(&addr, |&(label, _)| label).ok().map(|index| self.jump_labels[index].1)
+    }
+
     /// Whether the trap at `addr` is one a `BUG()` or `WARN()` wrote.
     pub fn is_bug_trap(&self, addr: u64) -> bool {
         self.bug_traps.binary_search(&addr).is_ok()
+    }
+
+    /// Where the jump at `addr` to `target` goes when it goes there, if the kernel overwrites it, so
+    /// that it may go on instead: as a jump label, or with an alternative's `nop`.
+    pub fn patched_jump(&self, addr: u64, target: u64) -> Option<u64> {
+        self.jump_label(addr).or_else(|| self.is_patched(addr).then_some(target))
+    }
+
+    /// Whether an alternative of a Linux kernel overwrites `addr`.
+    pub fn is_patched(&self, addr: u64) -> bool {
+        let index = self.patched_code.partition_point(|&(start, _)| start <= addr);
+        index > 0 && addr < self.patched_code[index - 1].1
     }
 
     pub fn is_code(&self, addr: u64) -> bool {
@@ -450,6 +482,17 @@ impl Image {
     pub fn text(&self) -> Option<&Section> {
         self.sections.iter().find(|s| s.name == ".text" || s.name == "__TEXT,__text")
     }
+}
+
+/// What the dynamic table gives for the tags `wanted`.
+pub(crate) fn dynamic(file: &object::File, wanted: impl Fn(object::elf::DynamicTag) -> bool) -> impl Iterator<Item = u64> {
+    let data = file.section_by_name(".dynamic").and_then(|section| section.data().ok()).unwrap_or_default();
+    let word = if file.is_64() { 8 } else { 4 };
+    let read = |bytes: &[u8]| bytes.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte));
+    data.chunks_exact(2 * word).filter_map(move |entry| {
+        let (tag, value) = entry.split_at(word);
+        wanted(object::elf::DynamicTag(read(tag).cast_signed())).then_some(read(value))
+    })
 }
 
 /// Imports, relocated pointers, exports, the extents of sized exports and unwind frames of an ELF

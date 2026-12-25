@@ -212,9 +212,10 @@ impl Target {
     /// Where prototypes are kept exact, whether one of a function that saves its argument
     /// registers where `va_arg` reads them is kept as the least a call passes instead, so that
     /// a call to it passes what the call site put in them. On six armhf programs this got
-    /// 0.4 points fewer parameter counts right, and on Cortex-M none fewer.
+    /// 0.4 points fewer parameter counts right, and on Cortex-M none fewer. On arm64 without it, a
+    /// call to a kernel's `snprintf`, which hands on what it is passed untouched, passes nothing.
     fn keeps_variadic_open(self) -> bool {
-        matches!(self, Target::Thumb)
+        matches!(self, Target::Thumb | Target::Aarch64)
     }
 
     fn callers_pass_what_is_read(self) -> bool {

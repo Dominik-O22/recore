@@ -188,3 +188,22 @@ fn named_structs_and_fields_reach_the_running_child() {
     edits.structs.insert("Connection".into(), grown);
     assert!(!worker.update(&edits, timeout));
 }
+
+/// In code with the shadow call stack every function that calls another reads `x18`, which is no
+/// parameter. Its callers pass what it was found to take, and one that takes a variable number of
+/// arguments what each call passes.
+#[test]
+fn a_call_in_code_with_the_shadow_call_stack_passes_what_its_callee_takes() {
+    let command = || {
+        let mut command = Command::new(RUNNER);
+        command.arg("worker");
+        command
+    };
+    let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/shadow_stack.elf");
+    let mut worker = Worker::new(command, &binary, &Options::default());
+    let mut c_of = |addr| worker.decompile(addr, Duration::from_secs(60)).1.unwrap();
+    let forwards = c_of(0x21019c);
+    assert!(forwards.contains("= func_0x00210178(param_1);"), "{forwards}");
+    let shows = c_of(0x210298);
+    assert!(shows.contains(",0x1000,\"value\",param_1->field_0x4);"), "{shows}");
+}
