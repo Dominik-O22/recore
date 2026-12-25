@@ -655,8 +655,8 @@ impl Arch for Arm64 {
         let mut formed = Vec::new();
         for section in image.sections.iter().filter(|section| section.executable) {
             let mut pages = [None; 32];
-            for (at, word) in section.data.chunks_exact(4).enumerate() {
-                let insn = Insn { word: u32::from_le_bytes(word.try_into().unwrap()), addr: section.addr + 4 * at as u64 };
+            for (at, word) in section.data.as_chunks().0.iter().enumerate() {
+                let insn = Insn { word: u32::from_le_bytes(*word), addr: section.addr + 4 * at as u64 };
                 let mut page = None;
                 match insn.pc_relative() {
                     Some((true, address)) => page = Some(address),
