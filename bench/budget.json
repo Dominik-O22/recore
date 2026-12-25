@@ -15,7 +15,7 @@
     "decompile": 229726768,
     "lookups": 36518899,
     "dataflow": 6006809358,
-    "diff": 3322274
+    "diff": 3368786
   },
   "corpus-arm64/bin/deb__git__git-imap-send": {
     "analysis": 327547838,
@@ -46,7 +46,7 @@
   },
   "corpus-arm64/bin/deb__re2c__re2rust": {
     "analysis": 115414549,
-    "again": 8042112,
+    "again": 8114491,
     "setup": 401059675,
     "decompile": 1009305108,
     "lookups": 78665294,
@@ -64,7 +64,7 @@
   },
   "corpus-armel/bin/deb__coreutils__expr": {
     "analysis": 15480006,
-    "again": 5558806,
+    "again": 5614394,
     "setup": 209539334,
     "decompile": 520197865,
     "lookups": 38849999,
@@ -77,7 +77,7 @@
     "setup": 451096558,
     "decompile": 1675224359,
     "lookups": 77649999,
-    "dataflow": 1048149999,
+    "dataflow": 1057583349,
     "diff": 724695769
   },
   "corpus-armel/bin/deb__gzip__gzip": {
@@ -117,8 +117,8 @@
     "diff": 3993551015
   },
   "corpus-armhf/bin/deb__coreutils__expr": {
-    "analysis": 16720889,
-    "again": 5698577,
+    "analysis": 16854656,
+    "again": 5749864,
     "setup": 209781913,
     "decompile": 308875333,
     "lookups": 37949999,
@@ -181,7 +181,7 @@
   },
   "corpus-pe/bin/mingw__bzip2.exe": {
     "analysis": 22954226,
-    "again": 4321553,
+    "again": 4356125,
     "setup": 412424813,
     "decompile": 1539301883,
     "lookups": 69953059,
@@ -194,7 +194,7 @@
     "setup": 991865238,
     "decompile": 2400667584,
     "lookups": 201028404,
-    "dataflow": 1372914048,
+    "dataflow": 1385270274,
     "diff": 2046334781
   },
   "corpus-pe/bin/obs__frontend-tools.dll": {
@@ -210,7 +210,7 @@
     "analysis": 179736186,
     "again": 9043785,
     "setup": 472940897,
-    "decompile": 736132439,
+    "decompile": 743493763,
     "lookups": 52194534,
     "dataflow": 667400000,
     "diff": 152662449
@@ -235,7 +235,7 @@
   },
   "corpus-pe32/bin/mingw__mujs.exe": {
     "analysis": 133200000,
-    "again": 5990263,
+    "again": 6044175,
     "setup": 446095397,
     "decompile": 1707611750,
     "lookups": 79366716,
@@ -247,13 +247,13 @@
     "again": 62686028,
     "setup": 3709850230,
     "decompile": 1038978924,
-    "lookups": 316992474,
+    "lookups": 320162399,
     "dataflow": 902911414,
     "diff": 2036651073
   },
   "corpus-pe32/bin/obs__inject-helper32.exe": {
     "analysis": 36248715,
-    "again": 4896528,
+    "again": 4935700,
     "setup": 357100923,
     "decompile": 489606770,
     "lookups": 37423729,
@@ -307,7 +307,7 @@
   },
   "corpus/bin/deb__fish__fish_key_reader": {
     "analysis": 212587354,
-    "again": 8801368,
+    "again": 8889382,
     "setup": 672846253,
     "decompile": 2629008866,
     "lookups": 109874276,
@@ -315,13 +315,13 @@
     "diff": 152836187
   },
   "corpus/bin/diffutils__cmp": {
-    "analysis": 10824430,
+    "analysis": 10911025,
     "again": 4156429,
     "setup": 407621191,
     "decompile": 1693717882,
     "lookups": 60823615,
     "dataflow": 7770443625,
-    "diff": 4376977
+    "diff": 4416370
   },
   "corpus/bin/fd__fd": {
     "analysis": 644521842,
@@ -334,7 +334,7 @@
   },
   "corpus/bin/htop__htop": {
     "analysis": 61241690,
-    "again": 6746947,
+    "again": 6807670,
     "setup": 437798704,
     "decompile": 853077805,
     "lookups": 64413841,
