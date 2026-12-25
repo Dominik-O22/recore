@@ -353,6 +353,23 @@ pub struct Callers {
     pub others: Others,
 }
 
+/// What [`Session::learn`] finds of a function for its callers. What it finds depends on what the
+/// session knows of other functions, so a function can be learned more than once, each time under a
+/// `depth` of its own.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct Learned {
+    pub function: u64,
+    pub depth: u32,
+}
+
+impl Learned {
+    /// What is learned of `function` first, at depth 0.
+    pub fn first(function: u64) -> Learned {
+        Learned { function, depth: 0 }
+    }
+}
+
 /// The calls to a function that are not among [`Callers::calls`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Others {
@@ -839,7 +856,7 @@ impl Session {
     }
 
     /// States that `function` returns what `callee` returns, because it ends by jumping to it.
-    /// `callee` is a function this session has learned, or an import, by its slot, whose
+    /// `callee` is a function that [`Session::see`] named, or an import, by its slot, whose
     /// prototype is declared. Says whether the callee returns a value; if it does, `function`
     /// is decompiled as returning one too, until the next call of this or of [`Session::see`].
     pub fn returns_like(&mut self, function: u64, callee: recore::report::CallTarget) -> bool {
@@ -864,18 +881,18 @@ impl Session {
         unsafe { ffi::rd_callers(self.raw.as_ptr(), function, callers.calls.as_ptr(), callers.calls.len(), callers.others as i32) }
     }
 
-    /// Whether `callers`, given as for [`Session::callers`], have `function` decompile otherwise than
-    /// it did when it was learned, without them.
-    pub fn callers_decide(&mut self, function: u64, callers: &Callers) -> bool {
-        self.callers(function, callers);
-        unsafe { ffi::rd_callers_decide(self.raw.as_ptr(), function) != 0 }
+    /// Whether `callers`, given as for [`Session::callers`], have the function of `learned` decompile
+    /// otherwise than it did when that was learned, without them.
+    pub fn callers_decide(&mut self, learned: Learned, callers: &Callers) -> bool {
+        self.callers(learned.function, callers);
+        unsafe { ffi::rd_callers_decide(self.raw.as_ptr(), learned) != 0 }
     }
 
     /// Has every later decompilation know of other functions what was declared, and what
-    /// [`Session::learn`] found of `functions`. So the C of a function depends on the functions
-    /// named here, and on nothing else the session did before.
-    pub fn see(&mut self, functions: &[u64]) {
-        unsafe { ffi::rd_see(self.raw.as_ptr(), functions.as_ptr(), functions.len()) }
+    /// [`Session::learn`] found as `learned`. So the C of a function depends on what is named here,
+    /// and on nothing else the session did before.
+    pub fn see(&mut self, learned: &[Learned]) {
+        unsafe { ffi::rd_see(self.raw.as_ptr(), learned.as_ptr(), learned.len()) }
     }
 
     /// With `keep`, every later [`Session::decompile`] prints each line of C after the address of
@@ -1144,24 +1161,25 @@ impl Session {
     /// pass it whole. For C51 [`Facts::storage`] says where each function takes its
     /// arguments before any is decompiled.
     pub fn decompile(&mut self, addr: u64) -> Result<Decompiled> {
-        self.run(addr, false)
+        self.run(addr, None)
     }
 
-    /// Decompiles the function at `addr` for its callers, which [`Session::see`] then lets know
+    /// Decompiles the function of `learned` for its callers, which [`Session::see`] then lets know
     /// what it takes and returns. Its own callers have no say in that. With `shown` the result is
     /// used as that of [`Session::decompile`], and [`Session::recovered`] and
     /// [`Session::structs_of`] go by it.
-    pub fn learn(&mut self, addr: u64, shown: bool) -> Result<Decompiled> {
+    pub fn learn(&mut self, learned: Learned, shown: bool) -> Result<Decompiled> {
+        let addr = learned.function;
         // SAFETY: as in `set_structs`.
         let before = unsafe { self.structs.as_mut() }.take_last(addr);
-        let decompiled = self.run(addr, true);
+        let decompiled = self.run(addr, Some(learned.depth));
         if !shown {
             unsafe { self.structs.as_mut() }.put_last(addr, before);
         }
         decompiled
     }
 
-    fn run(&mut self, addr: u64, learn: bool) -> Result<Decompiled> {
+    fn run(&mut self, addr: u64, learn: Option<u32>) -> Result<Decompiled> {
         let mut decompiled = self.run_with(addr, learn, None);
         // A table the engine was left to read is taken from recore after all if the engine
         // found other places than recore did, or none.
@@ -1202,13 +1220,13 @@ impl Session {
     /// Runs the session's [`Style`] on the function starting at `addr`, with its arguments where
     /// `storage` says, if it does, as [`Session::set_storage`] takes it. The function need not have
     /// been declared.
-    fn run_with(&mut self, addr: u64, learn: bool, storage: Option<&str>) -> Result<Decompiled> {
+    fn run_with(&mut self, addr: u64, learn: Option<u32>, storage: Option<&str>) -> Result<Decompiled> {
         // SAFETY: as in `set_structs`.
         unsafe { self.structs.as_mut() }.start();
         let storage = storage.map(CString::new).transpose()?;
         let storage = storage.as_ref().map_or(std::ptr::null(), |storage| storage.as_ptr());
         let mut out = std::mem::MaybeUninit::<ffi::RdDecompiled>::uninit();
-        check(|err, len| unsafe { ffi::rd_decompile(self.raw.as_ptr(), addr, learn.into(), storage, out.as_mut_ptr(), err, len) != 0 })?;
+        check(|err, len| unsafe { ffi::rd_decompile(self.raw.as_ptr(), addr, learn.map_or(-1, |depth| depth as i32), storage, out.as_mut_ptr(), err, len) != 0 })?;
         // Everything `out` points to lives in the session until its next call; copy it out now.
         unsafe {
             let out = out.assume_init();

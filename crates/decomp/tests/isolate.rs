@@ -68,8 +68,8 @@ fn a_new_child_learns_the_callees_the_lost_one_knew() {
         [ -n "$line" ] || continue
         echo "$line" >> "$0"
         case "$line" in
-            *Callees*) echo '{"Callees":[2,3,4]}' ;;
-            *:3}) exec sleep 600 ;;
+            *Callees*) echo '{"Callees":[{"function":2,"depth":0},{"function":3,"depth":0},{"function":4,"depth":0}]}' ;;
+            *:3,*) exec sleep 600 ;;
             *) printf '{"Done":{"record":%s,"c_text":null}}\n' "$1" ;;
         esac; done"#;
     let log = asked.clone();
@@ -84,7 +84,7 @@ fn a_new_child_learns_the_callees_the_lost_one_knew() {
 
     let requests = std::fs::read_to_string(&asked).unwrap();
     std::fs::remove_file(&asked).unwrap();
-    let learns = |function: u64| format!(r#"{{"Parameters":{function}}}"#);
+    let learns = |function: u64| format!(r#"{{"Parameters":{{"function":{function},"depth":0}}}}"#);
     let callees = r#"{"Callees":1}"#.to_string();
     let expected = ["start".into(), callees.clone(), learns(2), learns(3), "start".into(), callees, learns(2), learns(4), r#"{"Decompile":1}"#.into()];
     assert_eq!(requests.lines().collect::<Vec<_>>(), expected);
@@ -102,7 +102,7 @@ fn a_crash_is_tried_again_and_a_timeout_is_not() {
         let script = r#"echo '"Ready"'; while read -r line; do
             case "$line" in
                 "") continue ;;
-                *Callees*) echo '{"Callees":[2]}'; continue ;;
+                *Callees*) echo '{"Callees":[{"function":2,"depth":0}]}'; continue ;;
                 *Decompile*) [ -e "$0" ] || { : > "$0"; eval "$2"; } ;;
             esac
             printf '{"Done":{"record":%s,"c_text":null}}\n' "$1"; done"#;

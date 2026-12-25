@@ -45,6 +45,14 @@ const uint32_t RD_KIND_FLOAT = 2;
 const uint32_t RD_KIND_POINTER = 3;
 const uint32_t RD_KIND_AGGREGATE = 4;  // a struct, union or array by value
 
+// What was learned of the function at `function` by decompiling it for its callers. `depth` tells apart
+// what was learned of it knowing different things of others.
+struct RdLearned {
+  uint64_t function;
+  int depth;
+  bool operator<(const RdLearned &other) const { return tie(function, depth) < tie(other.function, other.depth); }
+};
+
 struct RdParam {
   const char *type_name;
   const char *storage;  // register name, or "<space>:<offset>"
@@ -1121,7 +1129,7 @@ struct RdSession {
   // Names given to variables, per function: the variable's place and its name.
   map<uint64_t, vector<pair<string, string>>> local_names;
   // Where and as what each function decompiled so far returns its value, if it returns one.
-  map<uint64_t, ParameterPieces> outputs;
+  map<RdLearned, ParameterPieces> outputs;
   // Functions the debug information says return a value and not of what size.
   set<uint64_t> returns_value;
   // The parameters debug information gives no more than room for, by function and index, each with
@@ -1133,12 +1141,14 @@ struct RdSession {
   bool settled = false;
   // Whether the decompilation under way is for the function's callers: see rd_decompile.
   bool learning = false;
+  // As what: its address and a depth.
+  RdLearned as = {0, 0};
   // The prototypes learned of functions, for the callers that rd_see lets see them.
-  map<uint64_t, FuncProto> learned;
-  // The functions whose learned prototypes a decompilation sees.
-  vector<uint64_t> seen;
+  map<RdLearned, FuncProto> learned;
+  // Those of them that a decompilation sees.
+  vector<RdLearned> seen;
   // What learning a function would have asked its callers.
-  map<uint64_t, vector<Question>> asked;
+  map<RdLearned, vector<Question>> asked;
   // The function rd_callers named and the calls to it it gave, for its next decompilation, and
   // what other calls there may be: RD_NO_OTHERS, RD_OTHERS_UNSEEN or RD_OTHERS_SEEN.
   pair<uint64_t, vector<uint64_t>> callers;
@@ -2807,8 +2817,8 @@ static void lock_output(FuncProto &proto, const ParameterPieces &piece) {
 
 // Declares that the function at `function` returns what the function at `callee` returns, as it
 // does when it ends by jumping there: the engine sees a call followed by a return and does not
-// connect the two. That holds until this or rd_see is called again. `callee` must have been learned
-// by this session, or be an import with a declared prototype if `import_slot` is set, in which case
+// connect the two. That holds until this or rd_see is called again. `callee` must be a function
+// that rd_see let be seen, or an import with a declared prototype if `import_slot` is set, in which case
 // `callee` is the slot. Answers 1 if the callee returns a value, which `function` then returns too,
 // and 0 if it does not.
 int rd_returns_like(RdSession *session, uint64_t function, uint64_t callee, int import_slot, char *err,
@@ -2825,7 +2835,9 @@ int rd_returns_like(RdSession *session, uint64_t function, uint64_t callee, int 
       piece.type = proto.getOutputType();
       piece.flags = 0;
     } else {
-      auto found = session->outputs.find(callee);
+      auto seen = find_if(session->seen.begin(), session->seen.end(), [&](const RdLearned &learned) { return learned.function == callee; });
+      if (seen == session->seen.end()) return;
+      auto found = session->outputs.find(*seen);
       if (found == session->outputs.end()) return;
       // A call fixup stands in for the callee, and what the function returns shows in that.
       if (session->function(callee)->getFuncProto().getInjectId() >= 0) return;
@@ -2947,51 +2959,79 @@ static bool gives_a_constant(const CollectPcode &emit, const CollectPcode::Op &o
 static const int4 UNDECIDED = -1;      // the code after some call does not show it
 static const int4 OTHERS_UNSEEN = -2;  // no call recore sees reads it, and there may be others
 
-// Code to read on from: where, and whether a jump or a branch went there.
+// Which bytes of `reg`, one bit each from its lowest offset, are part of `vn`.
+static uint8_t bytes_in(const VarnodeData &reg, const VarnodeData &vn) {
+  uint8_t bytes = 0;
+  if (vn.space != reg.space) return bytes;
+  for (uint4 i = 0; i < reg.size && i < 8; ++i)
+    if (reg.offset + i >= vn.offset && reg.offset + i < vn.offset + vn.size) bytes |= 1 << i;
+  return bytes;
+}
+
+// Code to read on from.
 struct ReadOn {
   uint64_t at;
-  bool jumped;
+  bool jumped;               // whether a jump or a branch went there
+  uint8_t left;              // the bytes of the result still in its register, as `bytes_in` has them
+  vector<uint64_t> returns;  // where the calls that led there come back to, the last one last
+  bool operator==(const ReadOn &other) const { return at == other.at && left == other.left && returns == other.returns; }
 };
 
 // How many of the low bytes of `result` the code at `from` reads of what a call left there, 0 where
-// it reads none, or UNDECIDED. It follows the code over jumps and stops at the first read of the
-// register, at a write to any of it, and at the next call, which reads it only where it may pass an
-// argument there. A return may pass the result on, so it leaves the call undecided, as do a jump to
-// another function, bytes that do not decode and the end of `left`, the instructions it may still
-// read. Where a branch goes is added to `branches`. A read counts where what was read reaches a
-// register, memory, a branch or a call: an address worked out from the register and used for
-// nothing, as a long `NOP` does, is no read. A push leaves the call undecided: compilers push a
-// register to keep the stack aligned for the arguments of the next call as often as to pass it.
-static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &result, CollectPcode &emit, int4 &left, vector<ReadOn> &branches) {
+// it reads none, or UNDECIDED. It follows the code over jumps, into the functions it calls and out
+// again, and stops at the first read of the register and once all of it was written. An import
+// overwrites it, as the convention says, but a function of the program need not: a compiler that sees
+// both keeps a value in a register that the callee leaves alone, or passes an argument in one the
+// convention does not name. Where the convention passes an argument in the register, the next call or
+// jump to another function may read it and leaves the call undecided. So do a system call there, a
+// return, which may pass the result on, a read once a part was overwritten, bytes that do not decode
+// and the end of `steps`, the instructions it may still read. Where a branch goes is added to
+// `branches`. A read counts where what was read reaches a register, memory, a branch or a call: an
+// address worked out from the register and used for nothing, as a long `NOP` does, is no read. A push
+// leaves the call undecided: compilers push a register to keep the stack aligned for the arguments of
+// the next call as often as to pass it. In a function called in 64-bit code it only does the former.
+static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &result, CollectPcode &emit, int4 &steps, vector<ReadOn> &branches) {
   const Translate *translate = session->arch->translate;
   AddrSpace *unique = translate->getUniqueSpace();
   AddrSpace *stack = session->arch->getStackSpace();
   const VarnodeData *pointer = stack != nullptr && stack->numSpacebase() > 0 ? &stack->getSpacebase(0) : nullptr;
+  const bool argument = session->arch->defaultfp->possibleInputParam(Address(result.space, result.offset), result.size);
+  const auto &entries = session->image->entries;
   // Temporaries of an instruction that hold something of the result, with how many of its bytes.
   vector<pair<uintb, int4>> holding;
-  while (left-- > 0) {
+  // How many instructions of a function it was called or jumped to were read, or -1 in any other code.
+  int4 entered = -1;
+  while (steps-- > 0) {
     // Code that runs on into another function, past no branch, follows a call that never comes
     // back, whatever recore's analysis made of the callee. The next function's code says nothing
     // of the result.
-    if (session->image->entries.count(from.at) != 0) return from.jumped ? UNDECIDED : 0;
+    if (entered != 0 && entries.count(from.at) != 0) return from.jumped ? UNDECIDED : 0;
     emit.clear();
+    uint64_t next;
     try {
-      from = {from.at + translate->oneInstruction(emit, session->address(from.at)), from.jumped};
+      next = from.at + translate->oneInstruction(emit, session->address(from.at));
     } catch (const LowlevelError &) {
-      return UNDECIDED;
+      return entered == 0 ? 0 : UNDECIDED;  // an import has no code here
     }
+    from.at = next;
+    // The stub of an import: a jump through its slot, if after a landing pad.
+    const bool stub = entered == 0 || (entered == 1 && emit.ops.size() == 1);
+    if (entered >= 0) ++entered;
     holding.clear();
-    bool written = false;
+    uint8_t written = 0;
     bool pushes = pointer != nullptr && any_of(emit.ops.begin(), emit.ops.end(), [&](const CollectPcode::Op &op) {
       return op.has_output && op.output.space == pointer->space && op.output.offset == pointer->offset;
     });
-    for (const CollectPcode::Op &op : emit.ops) {
+    bool moved = false;
+    for (size_t at = 0; at < emit.ops.size() && !moved; ++at) {
+      const CollectPcode::Op &op = emit.ops[at];
+      const uint8_t left = from.left & ~written;
       int4 read = 0;
       bool reads = false;
       if (!gives_a_constant(emit, op)) {
         for (size_t i = op.first; i < op.first + op.count; ++i) {
           const VarnodeData &input = emit.inputs[i];
-          int4 direct = written ? 0 : low_bytes(result, input);
+          int4 direct = (bytes_in(result, input) & left) != 0 ? low_bytes(result, input) : 0;
           int4 through = 0;
           if (input.space == unique)
             for (const pair<uintb, int4> &held : holding)
@@ -3001,33 +3041,60 @@ static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &
         }
       }
       if (reads) {
-        if (op.code == CPUI_STORE && pushes) return UNDECIDED;
-        if (!op.has_output || op.output.space != unique) return read;
-        holding.push_back({op.output.offset, read});
+        const bool aligns = !from.returns.empty() && !argument && session->arch->types->getSizeOfPointer() == 8;
+        if (op.code == CPUI_STORE && pushes && !aligns) return UNDECIDED;
+        if (op.code != CPUI_STORE || !pushes) {
+          if (!op.has_output || op.output.space != unique) return from.returns.empty() && left == bytes_in(result, result) ? read : UNDECIDED;
+          holding.push_back({op.output.offset, read});
+        }
       }
-      if (op.has_output && low_bytes(result, op.output) > 0) written = true;
+      if (op.has_output) written |= bytes_in(result, op.output);
+      if ((from.left & ~written) == 0) return 0;
       switch (op.code) {
-        case CPUI_CALL:
         case CPUI_CALLIND:
-          return written || !session->arch->defaultfp->possibleInputParam(Address(result.space, result.offset), result.size) ? 0 : UNDECIDED;
+          return argument ? UNDECIDED : 0;
+        case CPUI_CALLOTHER:
+          if (argument) return UNDECIDED;
+          break;
+        case CPUI_CALL:
+          if (argument) return UNDECIDED;
+          from.returns.push_back(from.at);
+          from.at = session->offset(emit.inputs[op.first].getAddr());
+          entered = 0;
+          moved = true;
+          break;
         case CPUI_BRANCH:
         case CPUI_CBRANCH: {
-          if (written) return 0;
           const VarnodeData &target = emit.inputs[op.first];
           if (target.space->getType() == IPTR_CONSTANT) return UNDECIDED;  // within the instruction
-          ReadOn there = {session->offset(target.getAddr()), true};
-          if (op.code == CPUI_BRANCH) from = there;
-          else branches.push_back(there);
+          ReadOn there = from;
+          there.at = session->offset(target.getAddr());
+          there.jumped = true;
+          there.left &= ~written;
+          if (op.code == CPUI_CBRANCH) {
+            branches.push_back(there);
+            break;
+          }
+          from = there;
+          written = 0;
+          entered = !argument && entries.count(from.at) != 0 ? 0 : -1;
+          moved = true;
           break;
         }
         case CPUI_RETURN:
+          if (from.returns.empty()) return UNDECIDED;
+          from.at = from.returns.back();
+          from.returns.pop_back();
+          entered = -1;
+          moved = true;
+          break;
         case CPUI_BRANCHIND:
-          return written ? 0 : UNDECIDED;
+          return stub && !argument ? 0 : UNDECIDED;
         default:
           break;
       }
     }
-    if (written) return 0;
+    from.left &= ~written;
   }
   return UNDECIDED;
 }
@@ -3035,7 +3102,7 @@ static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &
 // How many of the low bytes of `result` the code after the call at `call` reads of what the call
 // left there, 0 where no path from it reads any, or UNDECIDED: see `bytes_read_from`. A read past a
 // branch leaves it undecided, since the call may never come back on that path, as `error` does not
-// where its first argument is not zero. It reads 40 instructions at most.
+// where its first argument is not zero. It reads 80 instructions at most.
 static int4 bytes_read_after(RdSession *session, uint64_t call, const VarnodeData &result, CollectPcode &emit) {
   // The call itself only for its length, with the data the callee skips: see
   // SectionSleigh::oneInstruction.
@@ -3046,11 +3113,11 @@ static int4 bytes_read_after(RdSession *session, uint64_t call, const VarnodeDat
   } catch (const LowlevelError &) {
     return UNDECIDED;
   }
-  vector<ReadOn> paths = {{after, false}};
-  int4 left = 40;
+  vector<ReadOn> paths = {{after, false, bytes_in(result, result), {}}};
+  int4 steps = 80;
   for (size_t i = 0; i < paths.size(); ++i) {
-    if (any_of(paths.begin(), paths.begin() + i, [&](const ReadOn &path) { return path.at == paths[i].at; })) continue;
-    int4 read = bytes_read_from(session, paths[i], result, emit, left, paths);
+    if (find(paths.begin(), paths.begin() + i, paths[i]) != paths.begin() + i) continue;
+    int4 read = bytes_read_from(session, ReadOn(paths[i]), result, emit, steps, paths);
     if (read != 0) return paths.size() == 1 ? read : UNDECIDED;
   }
   return 0;
@@ -3088,7 +3155,7 @@ static int4 bytes_callers_read(RdSession *session, uint64_t function, const Varn
 // asks nothing and notes the question: see rd_callers_decide. Without callers none is answered yes.
 static bool callers_show(RdSession *session, uint64_t function, const VarnodeData &result, int4 enough, Shows shows) {
   if (session->learning) {
-    session->asked[function].push_back({result, enough, shows});
+    session->asked[session->as].push_back({result, enough, shows});
     return false;
   }
   int4 read = bytes_callers_read(session, function, result, enough);
@@ -3466,7 +3533,8 @@ static int4 returned(const RdSession *session, const Funcdata &fd, const Address
 // - or no more than the `int` of functions with a declared prototype, or whatever it last calculated.
 //   An `int` of the C library or the kernel mostly says whether a call worked, which is often left
 //   unread.
-// Where the register also passes the first argument, the first may be a function that returns it.
+// Where the register also passes the first argument, a function of the first kind may be one that
+// returns that argument, so there recore must see every call to it.
 static void drop_leftover(RdSession *session, Funcdata &fd) {
   uint64_t function = session->offset(fd.getAddress());
   FuncProto &proto = fd.getFuncProto();
@@ -3650,19 +3718,19 @@ void rd_callers(RdSession *session, uint64_t function, const uint64_t *calls, si
 
 // Whether the callers that rd_callers gave for the function at `function` have it decompile otherwise
 // than it did when it was learned, without them.
-int rd_callers_decide(RdSession *session, uint64_t function) {
+int rd_callers_decide(RdSession *session, RdLearned learned) {
   bool decide = false;
   guarded(nullptr, 0, [&] {
-    for (const Question &question : session->asked[function])
-      decide = decide || callers_show(session, function, question.result, question.enough, question.shows);
+    for (const Question &question : session->asked[learned])
+      decide = decide || callers_show(session, learned.function, question.result, question.enough, question.shows);
   });
   return decide;
 }
 
-// Has the decompilations from here on see what was learned of the `count` functions at `functions`, and
-// of no other. What rd_returns_like said ends with it.
-void rd_see(RdSession *session, const uint64_t *functions, size_t count) {
-  session->seen.assign(functions, functions + count);
+// Has the decompilations from here on see the `count` things learned of functions at `learned`, and
+// nothing of any other. What rd_returns_like said ends with it.
+void rd_see(RdSession *session, const RdLearned *learned, size_t count) {
+  session->seen.assign(learned, learned + count);
   session->returns_like.second.type = nullptr;
 }
 
@@ -4892,10 +4960,10 @@ class Worn {
 
  public:
   Worn(RdSession *session, uint64_t decompiled) {
-    for (uint64_t function : session->seen) {
-      auto found = session->learned.find(function);
-      if (function == decompiled || found == session->learned.end()) continue;
-      worn.push_back({session->function(function), &found->second});
+    for (const RdLearned &seen : session->seen) {
+      auto found = session->learned.find(seen);
+      if (seen.function == decompiled || found == session->learned.end()) continue;
+      worn.push_back({session->function(seen.function), &found->second});
       worn.back().first->getFuncProto().swap(*worn.back().second);
     }
   }
@@ -4905,8 +4973,9 @@ class Worn {
 };
 
 // Decompiles the function at `addr`, knowing of other functions what was declared and what was learned
-// of those that rd_see named. With `learn` that is for its callers' sake: they are asked nothing, and
-// the session keeps what a call to the function passes and returns. `storage`, if not null, is where it
+// of those that rd_see named. With `learn` not negative that is for its callers' sake: they are asked
+// nothing, and the session keeps what a call to the function passes and returns, as learned at the depth
+// `learn`. `storage`, if not null, is where it
 // takes its arguments, as for rd_set_storage, for this once.
 int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *storage, RdDecompiled *out, char *err, size_t errlen) {
   Funcdata *fd = nullptr;
@@ -4918,8 +4987,9 @@ int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *stora
   bool declared = false;
   bool spills = false;
   bool inlined = false;
-  session->learning = learn != 0;
-  if (session->learning) session->asked.erase(addr);
+  session->learning = learn >= 0;
+  session->as = {addr, learn};
+  if (session->learning) session->asked.erase(session->as);
   session->settled = false;
   session->result_from_callers = false;
   session->arch->result_at = Address();
@@ -5111,7 +5181,7 @@ int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *stora
     out->jump_counts = session->jump_counts.data();
     out->jump_table_count = session->jump_addrs.size();
     out->jump_targets = session->jump_targets.data();
-    if (session->learning) session->outputs.erase(addr);
+    if (session->learning) session->outputs.erase(session->as);
     // Debug information may say that there is a result and not of what size. What this makes of that is
     // a guess where the register also passes an argument, so one that jumps here is told nothing of it.
     if (session->learning && proto.getOutputType()->getMetatype() != TYPE_VOID && !session->result_from_callers) {
@@ -5122,7 +5192,7 @@ int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *stora
       // A recovered struct covers what this function reads of it, not what another one would.
       if (mentions_recovered(session, piece.type)) piece.type = arch->types->getBase(piece.type->getSize(), TYPE_UNKNOWN);
       piece.flags = 0;
-      session->outputs[addr] = piece;
+      session->outputs[session->as] = piece;
     }
     out->flow = session->flow.c_str();
     out->members = session->members.c_str();
@@ -5171,7 +5241,7 @@ int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *stora
   if (fd != nullptr) guarded(nullptr, 0, [&] { arch->clearAnalysis(fd); });
   global->forget_guesses();
   if (inlined) fd->getFuncProto().setInline(true);
-  if (ok && session->learning) guarded(nullptr, 0, [&] { session->learned[addr].copyApart(fd->getFuncProto()); });
+  if (ok && session->learning) guarded(nullptr, 0, [&] { session->learned[session->as].copyApart(fd->getFuncProto()); });
   session->learning = false;
   return ok;
 }

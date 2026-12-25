@@ -27,7 +27,7 @@ use recore::edits::Edits;
 use recore::structs::{Recovered, auto_function};
 
 use crate::members::Access;
-use crate::{Callers, Converged, Decompiled, Facts, Flow, Instruction, Local, Others, Session, Shape, StructReport, Style};
+use crate::{Callers, Converged, Decompiled, Facts, Flow, Instruction, Learned, Local, Others, Session, Shape, StructReport, Style};
 
 /// Where switch targets come from.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,7 +135,7 @@ enum Event {
     Ready,
     Done { record: Box<FunctionRecord>, c_text: Option<String> },
     /// The functions a function calls whose parameters the session does not hold yet.
-    Callees(Vec<u64>),
+    Callees(Vec<Learned>),
     Listing(Result<Vec<Instruction>, String>),
     Register(Result<(String, u64, u32), String>),
     Flow(Result<Flow, String>),
@@ -155,7 +155,7 @@ enum Request {
     /// The same, without the names of parameters in front of a call's arguments.
     DecompileUnnamed(u64),
     /// Decompile the function for its parameters only, which the session keeps for its callers.
-    Parameters(u64),
+    Parameters(Learned),
     /// List the functions to ask [`Request::Parameters`] for, in this order, before the function is
     /// decompiled, those done left out.
     Callees(u64),
@@ -191,7 +191,7 @@ impl Request {
     /// The function the request decompiles, if it decompiles one.
     fn function(&self) -> Option<u64> {
         match self {
-            Request::Decompile(addr) | Request::DecompileUnnamed(addr) | Request::Parameters(addr) | Request::Flow(addr) | Request::Locals(addr) | Request::Addressed(addr) | Request::Structs(addr) => Some(*addr),
+            Request::Decompile(addr) | Request::DecompileUnnamed(addr) | Request::Parameters(Learned { function: addr, .. }) | Request::Flow(addr) | Request::Locals(addr) | Request::Addressed(addr) | Request::Structs(addr) => Some(*addr),
             Request::Recovered(name) => auto_function(name),
             _ => None,
         }
@@ -222,7 +222,12 @@ pub fn returning_callers(program: &Program, entry: u64) -> Callers {
     let mut next = 0;
     while let Some(&function) = reached.get(next) {
         next += 1;
-        let sites = program.call_indices_to(function);
+        // A shared library may call a function it exports as it does an import, so that another's of
+        // that name can take its place.
+        let exported = program.image.symbol_names.get(&function).filter(|_| program.image.exports.contains(&function));
+        let by_name = exported.into_iter().flat_map(|name| program.image.import_slots.iter().filter(move |&(_, import)| import == name)).flat_map(|(&slot, _)| program.call_indices_to(slot));
+        let mut sites: Vec<usize> = program.call_indices_to(function).iter().chain(by_name).copied().collect();
+        sites.sort_unstable();
         let room = CALLER_SAMPLE - callers.calls.len();
         if next > 1 && sites.len() > room {
             callers.others = Others::Seen;
@@ -534,11 +539,11 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     let small = |function: &u64| sizes.get(function).is_some_and(|&size| size <= CALLEE_LIMIT);
     // What the session may know of other functions as it decompiles one goes by the program alone, and
     // not by which it decompiled before, so that a function's C is the same in whatever order they are
-    // asked for. For its callers' sake a function is learned knowing only the functions it jumps to:
-    // it passes on what those take and return, and without them seems to pass on every register.
+    // asked for. For its callers' sake a function is learned at one of two depths. At depth 0 it knows
+    // only the functions it jumps to: it passes on what those take and return, and without them seems to
+    // pass on every register. At depth 1 it knows that much of each other function it calls or jumps to.
     let jumps = |entry: u64| tail_targets(&tail_callees, entry, &small);
-    // Decompiled to be shown, it knows each other function it calls or jumps to.
-    let shown_with = |entry: u64| {
+    let called = |entry: u64| {
         let mut seen: Vec<u64> = if callees_first { callees(entry).filter(small).collect() } else { Vec::new() };
         seen.extend(tail_callees.get(&entry).into_iter().flatten().filter_map(|target| if let CallTarget::Function(callee) = target { Some(*callee) } else { None }).filter(small));
         seen.retain(|&callee| callee != entry);
@@ -546,8 +551,16 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         seen.dedup();
         seen
     };
-    // The functions learned so far, or that could not be.
-    let mut learned: HashSet<u64> = HashSet::new();
+    let knows = |learned: Learned| -> Vec<Learned> {
+        let others = if learned.depth == 0 { jumps(learned.function) } else { called(learned.function) };
+        others.into_iter().map(Learned::first).collect()
+    };
+    // Decompiled to be shown, it knows the most that is learned of each, which for one that calls
+    // nothing it does not jump to is found at depth 0.
+    let most = |function: u64| Learned { function, depth: (called(function) != jumps(function)).into() };
+    let shown_with = |entry: u64| -> Vec<Learned> { called(entry).into_iter().map(most).collect() };
+    // What was learned so far, or could not be.
+    let mut learned: HashSet<Learned> = HashSet::new();
     // Before a function is decompiled, each call in it that passes a format is given the
     // arguments the format asks for. Told beforehand it costs nothing; the engine left to find
     // out for itself gets a good many wrong, and correcting one means decompiling again.
@@ -587,7 +600,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // gone in first; the arguments of the formats its calls pass; what was learned of the functions
     // `seen`; and what it returns if it ends by jumping to one of those or an import, which the
     // engine does not see.
-    let mut prepare = |session: &mut Session, importer: &mut Option<crate::types::Importer>, edits: &Edits, entry: u64, seen: &[u64]| {
+    let mut prepare = |session: &mut Session, importer: &mut Option<crate::types::Importer>, edits: &Edits, entry: u64, seen: &[Learned]| {
         if let Some(importer) = importer {
             importer.functions(session, std::iter::once(entry).chain(callees(entry)));
             let given = if lazy_globals { importer.globals_at(session, referred(entry)) } else { Vec::new() };
@@ -599,7 +612,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         }
         session.see(seen);
         for &callee in tail_callees.get(&entry).into_iter().flatten() {
-            if (matches!(callee, CallTarget::Import(_)) || matches!(callee, CallTarget::Function(callee) if seen.contains(&callee))) && session.returns_like(entry, callee) {
+            if session.returns_like(entry, callee) {
                 break;
             }
         }
@@ -628,7 +641,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     };
     // Results of functions learned knowing all that they are shown with, which are as good as asked for
     // unless their callers, who had no say in them, decide otherwise.
-    let mut ready: HashMap<u64, Event> = HashMap::new();
+    let mut ready: HashMap<Learned, Event> = HashMap::new();
 
     let mut out = std::io::stdout().lock();
     let mut send = |event: &Event| -> Result<()> {
@@ -646,8 +659,8 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         let addr = match request {
             Request::Callees(addr) => {
                 let mut wanted = Vec::new();
-                shown_with(addr).into_iter().for_each(|callee| jumped_to_first(callee, &jumps, &mut wanted));
-                wanted.retain(|function| !learned.contains(function));
+                let mut listed = HashSet::new();
+                shown_with(addr).into_iter().for_each(|callee| known_first(callee, &knows, &mut |next| !learned.contains(&next) && listed.insert(next), &mut wanted));
                 send(&Event::Callees(wanted))?;
                 continue;
             }
@@ -722,7 +735,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             Request::Edit(changed) => {
                 let done = edit_in_place(&mut session, &analysis, &aliases, &edits, &changed).unwrap_or(false);
                 // Results kept for later show the names as they were.
-                learned.retain(|function| !ready.contains_key(function));
+                learned.retain(|learned| !ready.contains_key(learned));
                 ready.clear();
                 edits = changed;
                 send(&Event::Edited(done))?;
@@ -732,26 +745,27 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                 given.insert(function, callers);
                 continue;
             }
-            Request::Decompile(addr) | Request::DecompileUnnamed(addr) | Request::Parameters(addr) => addr,
+            Request::Decompile(addr) | Request::DecompileUnnamed(addr) | Request::Parameters(Learned { function: addr, .. }) => addr,
         };
-        let mut run = |session: &mut Session, addr: u64, seen: &[u64], learn: Option<bool>| {
+        let mut run = |session: &mut Session, addr: u64, seen: &[Learned], learn: Option<(Learned, bool)>| {
             let start = Instant::now();
             session.keep_prototypes(callees_first || (jumped_to.contains(&addr) && !hands_on_registers));
             prepare(session, &mut importer, &edits, addr, seen);
             let result = match learn {
-                Some(shown) => session.learn(addr, shown),
+                Some((learned, shown)) => session.learn(learned, shown),
                 None => decompile(session, &given, addr),
             };
-            done(addr, result, start.elapsed(), options.emit_c && learn != Some(false))
+            done(addr, result, start.elapsed(), options.emit_c && learn.is_none_or(|(_, shown)| shown))
         };
         let for_callers = matches!(request, Request::Parameters(_));
+        let as_learned = if let Request::Parameters(learned) = request { learned } else { most(addr) };
         if !matches!(request, Request::DecompileUnnamed(_)) {
-            let seen = jumps(addr);
+            let seen = knows(as_learned);
             let as_shown = seen == shown_with(addr);
-            if (for_callers || as_shown) && learned.insert(addr) {
-                let event = run(&mut session, addr, &seen, Some(as_shown));
+            if (for_callers || as_shown) && learned.insert(as_learned) {
+                let event = run(&mut session, addr, &seen, Some((as_learned, as_shown)));
                 if as_shown {
-                    ready.insert(addr, event);
+                    ready.insert(as_learned, event);
                 }
             }
             if for_callers {
@@ -760,8 +774,8 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                 send(&Event::Callees(Vec::new()))?;
                 continue;
             }
-            if let Some(event) = ready.remove(&addr)
-                && !given.get(&addr).is_some_and(|callers| session.callers_decide(addr, callers))
+            if let Some(event) = ready.remove(&as_learned)
+                && !given.get(&addr).is_some_and(|callers| session.callers_decide(as_learned, callers))
             {
                 send(&event)?;
                 continue;
@@ -910,11 +924,11 @@ fn takes_argument_list(import: &str) -> bool {
 /// How many functions may be reached from one by jumps alone for what it jumps to to be learned first.
 const TAIL_REACH: usize = 32;
 
-/// Adds `function` to `order`, after those it is learned with, which `jumps` gives, and theirs.
-fn jumped_to_first(function: u64, jumps: &impl Fn(u64) -> Vec<u64>, order: &mut Vec<u64>) {
-    if !order.contains(&function) {
-        jumps(function).into_iter().for_each(|target| jumped_to_first(target, jumps, order));
-        order.push(function);
+/// Adds `learned` to `order` if `wanted`, after what `knows` says it is learned knowing.
+fn known_first(learned: Learned, knows: &impl Fn(Learned) -> Vec<Learned>, wanted: &mut impl FnMut(Learned) -> bool, order: &mut Vec<Learned>) {
+    if wanted(learned) {
+        knows(learned).into_iter().for_each(|other| known_first(other, knows, wanted, order));
+        order.push(learned);
     }
 }
 
@@ -1245,14 +1259,14 @@ impl Worker {
         }
         'child: loop {
             let Ok(Event::Callees(mut callees)) = self.ask(Request::Callees(addr), timeout) else { return 0 };
-            callees.retain(|callee| !self.avoid.contains(callee));
+            callees.retain(|callee| !self.avoid.contains(&callee.function));
             for (index, &callee) in callees.iter().enumerate() {
                 if self.out_of_time() {
                     self.callees_left = callees.len() - index;
                     return index;
                 }
                 if self.ask(Request::Parameters(callee), timeout).is_err() {
-                    self.avoid.insert(callee);
+                    self.avoid.insert(callee.function);
                     continue 'child;
                 }
             }

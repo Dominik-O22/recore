@@ -238,8 +238,8 @@ unsafe extern "C" {
     pub fn rd_set_param_count(session: *mut RdSession, addr: u64, count: usize, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_returns_like(session: *mut RdSession, function: u64, callee: u64, import_slot: i32, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_callers(session: *mut RdSession, function: u64, calls: *const u64, count: usize, others: i32);
-    pub fn rd_callers_decide(session: *mut RdSession, function: u64) -> i32;
-    pub fn rd_see(session: *mut RdSession, functions: *const u64, count: usize);
+    pub fn rd_callers_decide(session: *mut RdSession, learned: crate::Learned) -> i32;
+    pub fn rd_see(session: *mut RdSession, learned: *const crate::Learned, count: usize);
     pub fn rd_set_flow(session: *mut RdSession, on: i32);
     pub fn rd_set_members(session: *mut RdSession, on: i32);
     pub fn rd_set_addresses(session: *mut RdSession, on: i32);
