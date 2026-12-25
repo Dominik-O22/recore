@@ -6,6 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use recore::program::Program;
+use recore::report::CallTarget;
 use recore_decomp::isolate::{Options, Status, Worker, returning_callers};
 use recore_decomp::{Decompiled, Kind, Section, Session, Shape, Target, vendored_spec_dir};
 
@@ -354,4 +355,50 @@ fn a_function_that_jumps_to_one_that_copies_its_result_returns_the_call() {
     code.extend([0x31, 0xc9, 0x83, 0x3f, 0x00, 0x0f, 0x94, 0xc1, 0x89, 0xc8, 0xc3]);
     let (_, c_text) = decompiled_by_worker("jumps-to-copy", &code);
     assert!(c_text.contains("bVar1 = (bool)func_0x00001020(param_1);\n  return bVar1;"), "{c_text}");
+}
+
+#[test]
+fn a_function_that_jumps_to_another_on_one_path_alone_returns_nothing() {
+    // cmp dword [rdi], 0; je ret; jmp 0x1020; ret. The function at 0x1020 returns a value: mov eax,
+    // [rdi]; ret. On the other path rax is what the caller left there.
+    let mut code = calling(&[0xc3], &[0x83, 0x3f, 0x00, 0x74, 0x02, 0xeb, 0x09, 0xc3]);
+    code.resize(0x20, 0xcc);
+    code.extend([0x8b, 0x07, 0xc3]);
+    let (returns, c_text) = decompiled_by_worker("jumps-on-one-path", &code);
+    assert!(!returns, "{c_text}");
+}
+
+/// Whether the function at 0x1010, `inc dword [rdi]; jmp 0x1020`, returns a value where the one at
+/// 0x1020 has the given prototype, and whether it still does once its caller at 0x1000 is given,
+/// which goes on with `after`.
+fn passing_on(declaration: &str, after: &[u8]) -> (bool, bool) {
+    let mut code = calling(after, &[0xff, 0x07, 0xeb, 0x0c]);
+    code.resize(0x20, 0xcc);
+    code.extend([0x8b, 0x07, 0xc3]);
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::X86_64Gcc, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
+    session.name_function(0x1020, "callee").unwrap();
+    session.add_function(0x1020, false).unwrap();
+    session.declare(declaration).unwrap();
+    session.override_tail_call(0x1010, 0x1012).unwrap();
+    session.decompile(0x1020).unwrap();
+    assert!(session.returns_like(0x1010, CallTarget::Function(0x1020)));
+    let alone = session.decompile(0x1010).unwrap().returns_value;
+    session.callers(0x1010, &[0x1000]);
+    session.returns_like(0x1010, CallTarget::Function(0x1020));
+    let function = session.decompile(0x1010).unwrap();
+    println!("{}", function.c_text);
+    (alone, function.returns_value)
+}
+
+#[test]
+fn a_function_that_passes_on_an_int_returns_nothing_where_no_caller_reads_it() {
+    let reads = [0x83, 0xc0, 0x01, 0xc3]; // add eax, 1; ret
+    let clears = [0x31, 0xc0, 0xc3]; // xor eax, eax; ret
+    assert_eq!(passing_on("extern int4 callee(int4 *at);", &reads), (true, true));
+    assert_eq!(passing_on("extern int4 callee(int4 *at);", &clears), (true, false));
+    // A pointer is what a function is called for.
+    assert_eq!(passing_on("extern char *callee(int4 *at);", &clears), (true, true));
+    // The count `printf` returns is not.
+    assert_eq!(passing_on("extern int4 callee(char *format, ...);", &clears), (false, false));
+    assert_eq!(passing_on("extern int4 callee(char *format, ...);", &reads), (false, true));
 }

@@ -692,9 +692,11 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
             Request::Decompile(addr) | Request::DecompileUnnamed(addr) | Request::Parameters(addr) => addr,
         };
         if let (Request::Decompile(_), Some((event, with_callers))) = (&request, ready.remove(&addr)) {
-            // One that came out void before its callers were given returns a value if they read it.
+            // One that came out void before its callers were given returns a value if they read it,
+            // and one that passes on a callee's result may return nothing if they do not.
             let void = matches!(&event, Event::Done { record, .. } if !record.returns_value);
-            if with_callers || !void || !given.get(&addr).is_some_and(|calls| session.callers_read(addr, calls)) {
+            let overturned = |session: &mut Session, calls: &Vec<u64>| if void { session.callers_read(addr, calls) } else { session.callers_ignore(addr, calls) };
+            if with_callers || !given.get(&addr).is_some_and(|calls| overturned(&mut session, calls)) {
                 send(&event)?;
                 continue;
             }

@@ -811,6 +811,14 @@ impl Session {
         unsafe { ffi::rd_callers_read(self.raw.as_ptr(), function) != 0 }
     }
 
+    /// Whether `function`, last decompiled without its callers as returning what the function it
+    /// jumps to does, returns nothing: none of `calls`, given as for [`Session::callers`], reads
+    /// it. Its next decompilation says so.
+    pub fn callers_ignore(&mut self, function: u64, calls: &[u64]) -> bool {
+        self.callers(function, calls);
+        unsafe { ffi::rd_callers_ignore(self.raw.as_ptr(), function) != 0 }
+    }
+
     /// With `keep`, every later [`Session::decompile`] prints each line of C after the address of
     /// the instruction the line came from, in a column, where it came from one.
     pub fn keep_addresses(&mut self, keep: bool) {
