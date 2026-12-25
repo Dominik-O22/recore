@@ -326,8 +326,24 @@ impl Insn {
         }
     }
 
+    /// The offset and size of what a load or store of general registers reads or writes at an
+    /// immediate offset from its base: two of them for a pair.
+    pub(crate) fn offsets(self) -> impl Iterator<Item = (i64, u64)> {
+        let word = self.word;
+        let (first, size, count) = if word & 0x3F00_0000 == 0x3900_0000 {
+            let size = 1 << (word >> 30);
+            (i64::from(word >> 10 & 0xFFF) * size, size, 1)
+        } else if word & 0x3F80_0000 == 0x2900_0000 {
+            let size = if word >> 31 == 1 { 8 } else { 4 };
+            (i64::from((word << 10) as i32 >> 25) * size, size, 2)
+        } else {
+            (0, 0, 0)
+        };
+        (0..count).map(move |index| (first + index * size, size as u64))
+    }
+
     /// `mov xd, xm`, encoded as `orr xd, xzr, xm`.
-    fn register_move(self) -> Option<usize> {
+    pub(crate) fn register_move(self) -> Option<usize> {
         (self.word & 0x7FE0_FFE0 == 0x2A00_03E0).then(|| self.rm())
     }
 }
