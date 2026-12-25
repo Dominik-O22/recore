@@ -10,7 +10,7 @@
   },
   "corpus-arm64/bin/deb__coreutils__seq": {
     "analysis": 9879901,
-    "again": 4227906,
+    "again": 4253273,
     "setup": 376101698,
     "decompile": 229726768,
     "lookups": 36518899,
@@ -37,7 +37,7 @@
   },
   "corpus-arm64/bin/deb__openssh-client__ssh-agent": {
     "analysis": 44301314,
-    "again": 5975615,
+    "again": 6011468,
     "setup": 404939062,
     "decompile": 705734386,
     "lookups": 63344118,
@@ -67,7 +67,7 @@
     "again": 5501702,
     "setup": 209539334,
     "decompile": 520197865,
-    "lookups": 38473281,
+    "lookups": 38849999,
     "dataflow": 3908577218,
     "diff": 10841282
   },
@@ -76,8 +76,8 @@
     "again": 79249371,
     "setup": 451096558,
     "decompile": 1675224359,
-    "lookups": 76922145,
-    "dataflow": 1042266168,
+    "lookups": 77649999,
+    "dataflow": 1048149999,
     "diff": 724695769
   },
   "corpus-armel/bin/deb__gzip__gzip": {
@@ -121,7 +121,7 @@
     "again": 5698577,
     "setup": 209781913,
     "decompile": 308875333,
-    "lookups": 37646937,
+    "lookups": 37949999,
     "dataflow": 4172569033,
     "diff": 11723477
   },
@@ -153,7 +153,7 @@
     "diff": 79715419
   },
   "corpus-armhf/bin/deb__re2c__re2rust": {
-    "analysis": 224793066,
+    "analysis": 226250000,
     "again": 44145796,
     "setup": 311217237,
     "decompile": 1034084891,
@@ -175,8 +175,8 @@
     "again": 21232917,
     "setup": 590075204,
     "decompile": 864642194,
-    "lookups": 93364476,
-    "dataflow": 949389254,
+    "lookups": 94050000,
+    "dataflow": 954650000,
     "diff": 510994561
   },
   "corpus-pe/bin/mingw__bzip2.exe": {
@@ -292,7 +292,7 @@
     "again": 4737954,
     "setup": 440043514,
     "decompile": 2466435008,
-    "lookups": 93664354,
+    "lookups": 94250000,
     "dataflow": 6453235283,
     "diff": 18403313
   },

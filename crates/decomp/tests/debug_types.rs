@@ -96,6 +96,25 @@ fn unnamed_members_without_end_are_followed_so_far() {
 }
 
 #[test]
+fn a_parameter_keeps_the_name_of_its_typedef() {
+    let path = fixture("types.elf");
+    let image = recore::Image::load(&path).unwrap();
+    let analysis = recore::analyze(&image);
+    let mut debug = types::load(&path, &image).unwrap();
+    let total = debug.functions.iter().find(|function| function.name == "total").unwrap().clone();
+    let Type::Function(mut prototype) = debug.get(total.prototype).clone() else { panic!("not a function type") };
+    let (amount, _) = debug.named(types::Named::Typedef, "amount_t", 4);
+    debug.set_target(amount, prototype.params[1].1);
+    prototype.params[1].1 = amount;
+    let prototype = debug.add(Type::Function(prototype));
+    debug.functions = vec![types::Function { prototype, ..total }];
+    let mut session = Session::from_image(&image, &analysis).unwrap();
+    Importer::new(&debug, Default::default()).functions(&mut session, [total.addr]);
+    let c_text = session.decompile(total.addr).unwrap().c_text;
+    assert!(c_text.contains("(node *list,amount_t scale)"), "{c_text}");
+}
+
+#[test]
 fn dwarf_gives_fields_their_names() {
     let (c_text, layout) = decompiled("types.elf", "draw", "shape");
     assert!(c_text.contains("(shape *shape)\n"), "{c_text}");
@@ -278,6 +297,12 @@ fn a_go_function_takes_and_returns_what_its_source_says() {
     assert!(boxed.contains(" = \"some\";"), "{boxed}");
     // The bytes of the number beside a 3 would read `XWV`.
     assert!(!boxed.contains("XWV"), "{boxed}");
+    // A method of an interface is called through a table, as Go's own function with two results.
+    let reads = c_of("main.reads");
+    assert!(reads.contains("(r.data,n)") && !reads.contains("RBX"), "{reads}");
+    // X15 is always zero.
+    let clear = c_of("main.clear");
+    assert!(clear.contains("->len = 0;"), "{clear}");
     // Each copy of a generic function has a type called `.param0`, and each its own.
     let (int, string) = (c_of("main.both[int]"), c_of("main.both[string]"));
     assert!(int.starts_with("\n(int, int) ") && int.contains("(int8 x)"), "{int}");
@@ -311,6 +336,9 @@ fn a_go_program_shows_no_string_or_prototype_it_does_not_have() {
     // Its argument is on the stack.
     let wrapped = c_of("main.wrapped.abi0");
     assert!(!wrapped.contains("int8 n"), "{wrapped}");
+    // Assembly that calls C through a pointer, with its first two arguments the other way round.
+    let random = c_of("runtime.vgetrandom1");
+    assert!(random.contains(")(param_2,param_1,param_3)"), "{random}");
     // The number after a string of C is not its length.
     let reports = c_of("reports");
     assert!(reports.contains("\"the disk is nearly full\""), "{reports}");

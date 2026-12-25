@@ -6,15 +6,23 @@ use std::process::Command;
 
 use recore_decomp::btf;
 
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
+}
+
 fn module() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/module-btf.o")
+    fixture("module-btf.o")
 }
 
 /// What `recore-decompile` prints for the first function of that name.
 fn decompiled(function: &str) -> String {
-    let analysis = recore::analyze(&recore::Image::load(&module()).unwrap());
+    decompiled_in(&module(), function)
+}
+
+fn decompiled_in(module: &Path, function: &str) -> String {
+    let analysis = recore::analyze(&recore::Image::load(module).unwrap());
     let addr = analysis.functions.iter().find(|found| found.name.as_deref() == Some(function)).unwrap().addr;
-    let output = Command::new(env!("CARGO_BIN_EXE_recore-decompile")).arg("function").arg(module()).arg(format!("{addr:#x}")).output().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_recore-decompile")).arg("function").arg(module).arg(format!("{addr:#x}")).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     String::from_utf8(output.stdout).unwrap()
 }
@@ -59,6 +67,23 @@ fn an_enum_and_a_nameless_typedef_print_without_a_warning_or_a_made_up_name() {
 fn a_size_handed_on_to_the_kernel_stays_whole() {
     let c_text = decompiled("widget_free");
     assert!(c_text.contains("gen_pool_free_owner(widget,at,bytes_held,"), "{c_text}");
+}
+
+/// A byte or two is all there is of a type only where no function of the module reads more of one,
+/// and a bit read does not say how many more there are.
+#[test]
+fn a_parameter_the_btf_gives_no_size_has_the_bytes_the_code_reads() {
+    let c_text = decompiled("widget_request");
+    assert!(c_text.contains("(widget *widget,uint1 param_2,uint2 param_3,uint4 param_4,undefined8 at)"), "{c_text}");
+}
+
+/// Were the flags a byte for the bit tested, the call would lose the others.
+#[test]
+fn a_flag_that_is_the_highest_bit_of_a_byte_does_not_make_a_byte_of_the_flags() {
+    for module in ["module-btf.o", "module-btf-x86.o"] {
+        let c_text = decompiled_in(&fixture(module), "widget_flags");
+        assert!(c_text.contains("widget_flag(widget,0x12380);"), "{c_text}");
+    }
 }
 
 #[test]

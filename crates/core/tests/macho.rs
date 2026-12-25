@@ -134,3 +134,24 @@ fn a_slot_past_the_end_of_memory_is_left_out() {
     // The lazily bound ones are in a stream of their own.
     assert_eq!(slot_of(&image, "puts"), 0x100003018);
 }
+
+/// Go's linker writes an exports trie of no bytes. That one, or one that is damaged, costs no more
+/// than the names only the trie has.
+#[test]
+fn an_image_loads_without_a_trie_of_its_exports() {
+    let whole = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shapes-x86_64")).unwrap();
+    let command = whole.windows(4).position(|bytes| bytes == macho::LC_DYLD_INFO_ONLY.0.to_le_bytes()).unwrap();
+    // The last two fields of the command are the offset and the size of the trie.
+    let trie = command + size_of::<macho::DyldInfoCommand<object::Endianness>>() - 8;
+    let offset = u32::from_le_bytes(whole[trie..trie + 4].try_into().unwrap()) as usize;
+    let mut empty = whole.clone();
+    empty[trie..trie + 8].fill(0);
+    let mut damaged = whole;
+    damaged[offset..offset + 8].fill(0xff);
+    for file in [empty, damaged] {
+        let image = Image::parse("shapes".into(), file).unwrap();
+        assert_eq!(image.symbol_names[&0x100000b40], "main");
+        assert_eq!(slot_of(&image, "puts"), 0x100003018);
+        assert_eq!(recore::analyze(&image).functions.len(), recore::analyze(&fixture("shapes-x86_64")).functions.len());
+    }
+}
