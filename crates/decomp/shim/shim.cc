@@ -5224,6 +5224,10 @@ int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *stora
       fd->getFuncProto().setInputLock(true);
       fd->getFuncProto().setDotdotdot(session->kept_are_lower_bounds || session->variadic.count(addr) != 0);
       session->kept.insert(addr);
+    } else {
+      // A step above may have locked the parameters to decompile with them, and a caller passes
+      // a callee whatever is locked.
+      fd->getFuncProto().setInputLock(false);
     }
   }
   if (fd != nullptr && session->settled && !session->keep_prototypes && session->result_in_first_argument) {
