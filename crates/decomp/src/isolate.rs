@@ -333,7 +333,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // after it in the same call: a worker that stopped here would leave every function of the
     // binary undecompiled.
     refused("functions", session.add_functions(&facts));
-    refused("strings", session.add_strings(&analysis));
+    refused("strings", session.add_strings(&image, &analysis));
     refused("classes", session.add_classes(&analysis));
     refused("Objective-C references", session.add_objc(&image));
     let recores = image.format == Format::Pe || matches!(image.machine, Machine::I8051 | Machine::Thumb | Machine::Arm);

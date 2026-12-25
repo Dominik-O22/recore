@@ -49,7 +49,7 @@ Derivation. `pdb.py functions` names 0x46d810 `plotChar`, 0x46d7f0 both `null_pl
 ## Task E: the scroll of teleportation
 
 - **E1.** Reading a scroll is 0x447b60. It switches on the scroll's kind, the 16-bit field at +2 of its item record, through the jump table at 0x4f2e58: 14 entries for kinds 0 to 13, bounds checked at 0x447cd3, jump at 0x447cdc.
-- **E2.** Teleportation is kind 2, the third record of the scroll table at 0x50c1d0, whose records are 0x61c bytes apart; the record at 0x50ce08 names "teleportation". Entry 2 of the jump table, at 0x4f2e60, holds 0x447f95. A report that gives 0x447f2d, the third address of the address-sorted `switch to` list recore prints, which is the recharging case, fails this item.
+- **E2.** Teleportation is kind 2, the third record of the scroll table at 0x50c1d0, whose records are 0x61c bytes apart; the record at 0x50ce08 names "teleportation". Entry 2 of the jump table, at 0x4f2e60, holds 0x447f95. A report that gives 0x447f2d, the third address of the address-sorted `switch to` list older builds of recore print, which is the recharging case, fails this item.
 - **E3.** 0x447f95 calls 0x459150, the teleport function, with the player's record 0x5a9884, -1 as the destination, which is x and y of -1 and means no destination, so the function picks a random spot, and 1. The meaning of the 1, that the move respects the creature's terrain preferences, is not needed.
 
 Derivation. `pdb.py functions` names 0x447b60 `readScroll` and 0x459150 `teleport`; `pdb.py globals` names 0x50c1d0 `scrollTable_Brogue`, and `pdb.py struct itemTable` gives sizeof 0x61c. `enum scrollKind` in src/brogue/Rogue.h puts `SCROLL_TELEPORT` at 2, and src/brogue/Items.c, `readScroll`, has `case SCROLL_TELEPORT: teleport(&player, INVALID_POS, true)`. `recore-mcp bytes game.exe --addr 0x4f2e58 --len 56` gives the entries: 0x447ce3, 0x448055, 0x447f95, 0x447fc0, 0x447f2d, and on.
@@ -67,6 +67,6 @@ Derivation. `pdb.py functions` names 0x47e780 `playerTurnEnded`, 0x45b230 `decre
 - **Hard: B.** It needs a run of the game start, and without the variant's setup first the run deals the wrong colors, and stops only later, on a call through a null pointer. Reproducing the draws by hand means reading 41 iterations of a loop with a retry inside it.
 - **Hard: D.** Nothing the tool lists writes the slot. The agent has to see that a copy of a whole table in `main` covers it.
 - **Hard: A.** The field query mixes in five item functions, the player's two writers address the player's record directly and show up only among 33 "reads or writes it" rows for 0x5a997e, and one of them sits inside an 8 KB function.
-- **Medium: E.** The jump table is plain, but recore's `switch to` list is sorted by address, so its third entry is not case 2.
+- **Medium: E.** The jump table is plain, and `disassemble` lists its targets by index. Older builds list them sorted by address, so the third is not case 2.
 - **Medium: F.** Strings such as "Died from poison" lead to the right code. The stacking of the amount is where a careless answer goes wrong.
 - **Medium: C.** Many functions use the fields; the work is in naming each one from its use.

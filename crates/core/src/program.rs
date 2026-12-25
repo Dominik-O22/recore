@@ -8,8 +8,9 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail};
 
 use crate::Image;
+use crate::cfg::Cfg;
 use crate::image::Machine;
-use crate::report::{Analysis, AnalyzedFunction, CallSite, CallTarget, DataRef, MessageSend, StringLiteral};
+use crate::report::{Analysis, AnalyzedFunction, CallSite, CallTarget, DataRef, JumpTable, MessageSend, StringLiteral};
 
 /// Part of a function's body.
 struct Extent {
@@ -113,10 +114,11 @@ impl Program {
             .iter()
             .flat_map(|f| f.ranges.iter().map(move |&(start, end)| (start, end, f.fragment_of.unwrap_or(f.addr))))
             .collect();
-        extents.sort_unstable();
+        // Stable sorts, for these lists are long runs in order and only those make use of it.
+        extents.sort();
         extents.dedup();
         let mut by_owner: Vec<(u64, u64, u64)> = extents.iter().map(|&(start, end, owner)| (owner, start, end)).collect();
-        by_owner.sort_unstable();
+        by_owner.sort();
         let extents: Vec<Extent> = extents.into_iter().map(|(start, end, owner)| Extent { start, end, owner }).collect();
         let reach = extents
             .iter()
@@ -188,6 +190,44 @@ impl Program {
         loads.sort_unstable();
         loads.dedup();
         loads
+    }
+
+    /// The jump tables among the code that hold `addr`, each with the entry it is in, counted from
+    /// 0. Several jumps may read one table. For a byte of the table of indexes that MSVC puts right
+    /// after a jump table, that jump table with the entry the byte names. No entry of a jump table when
+    /// `addr` is in a function's code.
+    pub fn table_entries(&self, addr: u64) -> Vec<(&JumpTable, usize)> {
+        let mut tables: Vec<_> = self.analysis.jump_tables.iter().filter_map(|table| Some((table, table.entry_at(addr)?))).collect();
+        // Asked last: few addresses are in a table, and `owners` may go over many functions.
+        if !tables.is_empty() && (!self.image.is_code(addr) || !self.owners(addr).is_empty()) {
+            tables.clear();
+        }
+        if tables.is_empty() {
+            tables.extend(self.index_byte(addr));
+        }
+        tables
+    }
+
+    /// The jump table that the bytes up to `addr` hold indexes into, and the index at `addr`. In
+    /// 64-bit code the analysis has those bytes for code of the function.
+    fn index_byte(&self, addr: u64) -> Option<(&JumpTable, usize)> {
+        if !matches!(self.image.machine, Machine::X86 | Machine::X86_64) || !self.image.is_code(addr) {
+            return None;
+        }
+        let table = self.analysis.jump_tables.iter().filter(|table| table.end() <= addr).max_by_key(|table| table.end())?;
+        let indexes = self.image.bytes_from(table.end())?.get(..=(addr - table.end()) as usize)?;
+        if indexes.iter().any(|&index| usize::from(index) >= table.order.len()) {
+            return None;
+        }
+        let graph = crate::cfg::cfg(&self.image, &self.analysis, &self.body(*self.owners(table.jump).first()?));
+        (self.index_bytes(&graph, table)? == table.end()).then_some((table, usize::from(*indexes.last()?)))
+    }
+
+    /// The table of bytes that a switch of the function with the blocks `graph` reads its index
+    /// into `table` from, as MSVC compiles one with few targets for its cases.
+    pub fn index_bytes(&self, graph: &Cfg, table: &JumpTable) -> Option<u64> {
+        let block = graph.blocks.iter().find(|block| (block.start..block.end).contains(&table.jump))?;
+        crate::x86::index_bytes(&self.image, block.start, table)
     }
 
     /// The body of the function at `entry` as `[start, end)` ranges, sorted: its own ranges and
@@ -326,7 +366,20 @@ impl Program {
             found => return Err(several(found, "names")),
         }
         let lowered = name.to_lowercase();
-        let partial: Vec<(u64, &str)> = named().filter(|(_, candidate)| candidate.to_lowercase().contains(&lowered)).collect();
+        // Every call that gives an address comes here first and goes over every name, so one copy
+        // and one searcher serve them all.
+        let part = memchr::memmem::Finder::new(&lowered);
+        let mut copy = String::new();
+        let mut holds = |candidate: &str| {
+            if !candidate.is_ascii() {
+                return part.find(candidate.to_lowercase().as_bytes()).is_some();
+            }
+            copy.clear();
+            copy.push_str(candidate);
+            copy.make_ascii_lowercase();
+            part.find(copy.as_bytes()).is_some()
+        };
+        let partial: Vec<(u64, &str)> = named().filter(|&(_, candidate)| holds(candidate)).collect();
         match partial.as_slice() {
             [(entry, _)] => Ok(*entry),
             [] => bail!("no function is named `{name}`; the `functions` tool lists the names this binary carries"),
@@ -361,6 +414,14 @@ mod tests {
         let error = program.function_named("Raycast").unwrap_err().to_string();
         assert!(error.starts_with("`Raycast` names 2 functions: 0x20(Raycast) 0x30(Raycast);"), "{error}");
         assert!(program.names_function("Raycast") && !program.names_function("Ray"));
+    }
+
+    #[test]
+    fn a_part_of_a_name_in_any_case_finds_the_one_function_that_has_it() {
+        let program = program(&[("Create", false), ("RayCast", false), ("ÖffneDatei", false)]);
+        assert_eq!(["raycast", "YCA", "öffne", "eat"].map(|part| program.function_named(part).unwrap()), [0x10, 0x10, 0x20, 0]);
+        assert!(program.function_named("at").unwrap_err().to_string().contains("matches 2 functions"));
+        assert!(program.function_named("RayCasts").unwrap_err().to_string().contains("no function is named"));
     }
 
     #[test]

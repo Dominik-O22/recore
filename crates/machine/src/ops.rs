@@ -9,6 +9,8 @@ pub enum Code {
     Mult, Div, Rem, SDiv, SRem, BoolNegate, BoolXor, BoolAnd, BoolOr,
     FEqual, FNotEqual, FLess, FLessEqual, FNan, FAdd, FDiv, FMult, FSub, FNeg, FAbs, FSqrt,
     Int2Float, Float2Float, Trunc, Ceil, Floor, Round, PopCount, LzCount,
+    /// Not of p-code: a float as the nearest signed integer, the even one of two as near.
+    Nearest,
     /// An instruction the processor specification gives no semantics: see `rd_listing`.
     Unimplemented,
 }
@@ -162,6 +164,7 @@ pub fn compute(code: Code, size: usize, inputs: &[(u128, usize)], arm: bool) -> 
         Int2Float => float_bits(sa as f64, size)?,
         Float2Float => float_bits(float(a, a_size)?, size)?,
         Trunc => float_to_int(float(a, a_size)?, size, arm),
+        Nearest => float_to_int(float(a, a_size)?.round_ties_even(), size, arm),
         Ceil => float_bits(float(a, a_size)?.ceil(), size)?,
         Floor => float_bits(float(a, a_size)?.floor(), size)?,
         Round => float_bits((float(a, a_size)? + 0.5).floor(), size)?,
@@ -219,6 +222,9 @@ mod tests {
         let (one, two) = (u128::from(1.0f32.to_bits()), u128::from(2.0f32.to_bits()));
         assert_eq!(run(Code::FAdd, 4, &[(one, 4), (one, 4)]), two);
         assert_eq!(run(Code::Trunc, 4, &[(u128::from((-2.5f32).to_bits()), 4)]), 0xffff_fffe);
+        for (value, nearest) in [(-2.5, -2), (3.5, 4), (0.49999999999999994, 0), (3e9, i32::MIN), (f64::NAN, i32::MIN)] {
+            assert_eq!(run(Code::Nearest, 4, &[(u128::from(f64::to_bits(value)), 8)]) as i32, nearest, "{value}");
+        }
         assert_eq!(compute(Code::FAdd, 2, &[(0, 2), (0, 2)], false), Err("floating point of 2 bytes is not run".into()));
     }
 

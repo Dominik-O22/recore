@@ -2,11 +2,12 @@
 
 use rustc_hash::FxHashMap;
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, MemorySize, Mnemonic, OpAccess, OpKind, Register, UsedRegister};
 
 use crate::arch::{Arch, Decoded, FieldUse, Flow, Table};
-use crate::image::{Format, Image};
+use crate::image::{Format, Image, Machine};
 use crate::jumptable::State;
+use crate::report::JumpTable;
 
 /// x86 in 64-bit or 32-bit mode, under the Windows or the System V calling convention.
 ///
@@ -431,4 +432,40 @@ fn opens_function(first: &Instruction, second: Option<&Instruction>) -> bool {
         Mnemonic::Push if saves(first) => second.is_some_and(|next| saves(next) || reserves_stack(next)),
         _ => false,
     }
+}
+
+/// The table of bytes that the block at `start`, which ends in the jump of `table`, reads its index
+/// into `table` from: `MOVZX EAX, byte ptr [EAX + bytes]; JMP [EAX*4 + table]`, or in 64-bit code
+/// both as offsets from the image's base in one register, with moves and sums between the two.
+pub(crate) fn index_bytes(image: &Image, start: u64, table: &JumpTable) -> Option<u64> {
+    let bits = match image.machine {
+        Machine::X86 => 32,
+        Machine::X86_64 => 64,
+        _ => return None,
+    };
+    let block: Vec<Instruction> = Decoder::with_ip(bits, image.bytes_from(start)?, start, DecoderOptions::NONE).into_iter().take_while(|instr| instr.ip() <= table.jump).collect();
+    let base = |instr: &Instruction| if instr.memory_base() == Register::None { 0 } else { image.base };
+    let reads_entry = |instr: &Instruction| {
+        instr.memory_index() != Register::None && instr.memory_index_scale() == u32::from(table.entry_size) && base(instr).wrapping_add(instr.memory_displacement64()) == table.table
+    };
+    let entry = block.iter().rposition(reads_entry)?;
+    let based = block[entry].memory_base();
+    let mut index = block[entry].memory_index().full_register();
+    let mut info = InstructionInfoFactory::new();
+    for instr in block[..entry].iter().rev() {
+        let writes = |used: &UsedRegister| used.register().full_register() == index && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess | OpAccess::None);
+        if !info.info(instr).used_registers().iter().any(writes) {
+            continue;
+        }
+        match (instr.mnemonic(), instr.op1_kind()) {
+            (Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsxd, OpKind::Register) => index = instr.op1_register().full_register(),
+            (Mnemonic::Movzx, OpKind::Memory) if instr.memory_size() == MemorySize::UInt8 => {
+                let bytes = if based == Register::None { 0 } else { image.base }.wrapping_add(instr.memory_displacement64());
+                let same_base = based == Register::None || [instr.memory_base(), instr.memory_index()].contains(&based);
+                return (same_base && image.section_at(bytes).is_some()).then_some(bytes);
+            }
+            _ => return None,
+        }
+    }
+    None
 }

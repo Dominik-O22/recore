@@ -1,6 +1,7 @@
 //! A loaded executable: its mapped bytes and the metadata that survives stripping.
 
 use rustc_hash::FxHashMap;
+use std::ops::Range;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -179,14 +180,14 @@ pub struct Image {
     pub frames_merge: bool,
     /// `[start, end)` of every function of an ELF `.dynsym` with a size, in the order of that
     /// table: in a linked image its exports, in a kernel module, which recore links into a
-    /// `.dynsym` of its own, the functions of `.symtab`. Ranges overlap where hand-written code
-    /// names an entry inside a routine.
+    /// `.dynsym` of its own, the functions of `.symtab`, and in a Go program those too. Ranges
+    /// overlap where hand-written code names an entry inside a routine.
     pub symbol_extents: Vec<(u64, u64)>,
     /// Pointers stored in data by relative relocations, as `(slot address, target)`. Targets in
     /// code are function pointers or, in computed-goto tables, labels. Not those of a Linux
     /// kernel's jump labels, which point inside functions (see [`crate::kernel`]).
     pub relative_targets: Vec<(u64, u64)>,
-    /// The global offset table of a 32-bit ARM image, which its code adds offsets to.
+    /// The global offset table of a 32-bit ELF image, which its code adds offsets to.
     pub got: Option<u64>,
     /// An ELF image the loader may place anywhere, so its code holds no address itself.
     pub position_independent: bool,
@@ -439,6 +440,7 @@ impl Image {
         match machine {
             Machine::Arm => crate::arm::load(&file, &mut image),
             Machine::Aarch64 => image.marked_data = crate::arm64::marked_data(&file),
+            Machine::X86 if !is_pe => image.got = dynamic(&file, |tag| tag == object::elf::DT_PLTGOT).next(),
             _ => {}
         }
         if !is_pe {
@@ -490,6 +492,15 @@ impl Image {
     pub fn is_patched(&self, addr: u64) -> bool {
         let index = self.patched_code.partition_point(|&(start, _)| start <= addr);
         index > 0 && addr < self.patched_code[index - 1].1
+    }
+
+    /// Where a Go program keeps its constants, as its linker's symbols and section names say. No
+    /// string there ends in a zero.
+    pub fn go_constants(&self) -> Vec<Range<u64>> {
+        let named = |name: &str| self.symbol_names.iter().find(|named| named.1 == name).map(|named| *named.0);
+        // Where the constants end with their section, nothing names the end.
+        let constants = named("runtime.rodata").filter(|_| self.is_go()).and_then(|start| Some(start..named("runtime.erodata").unwrap_or(self.section_at(start)?.end())));
+        constants.into_iter().chain(self.sections.iter().filter(|section| section.name.starts_with(".go.")).map(|section| section.addr..section.end())).collect()
     }
 
     pub fn is_code(&self, addr: u64) -> bool {
