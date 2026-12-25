@@ -961,6 +961,32 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_part_behind_the_function_the_loader_calls_first_is_followed() {
+        let section = |name: &str, addr: u64, words: &[u32]| {
+            let data = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            crate::image::Section { name: name.into(), addr, data, file_offset: None, executable: true, writable: false }
+        };
+        // `DT_FINI`, alone in its section: bl 0x400c; ret.
+        let alone = section(".fini", 0x3000, &[0x9400_0403, 0xD65F_03C0]);
+        let words = [
+            // 0x4000, `DT_INIT`, which never returns: mov w0, #1; bl 0x4018.
+            0x5280_0020, 0x9400_0005,
+            // 0x4008, the cold part of the next function: bl 0x4018.
+            0x9400_0004,
+            // 0x400c: cbz w0, 0x4008; ret; nop.
+            0x34FF_FFE0, 0xD65F_03C0, 0xD503_201F,
+            // 0x4018: b 0x4018.
+            0x1400_0000,
+        ];
+        let sections = vec![alone, section(".text", 0x4000, &words)];
+        let mut image = Image::bare(String::new(), crate::image::Format::Elf, crate::image::Machine::Aarch64, 0x400c, sections);
+        image.init_and_fini = vec![0x4000, 0x3000];
+        let analysis = crate::analyze(&image);
+        assert_eq!(analysis.functions[0].ranges, [(0x400c, 0x4014), (0x4008, 0x400c)]);
+        assert_eq!(analysis.calls.iter().map(|call| call.at).collect::<Vec<_>>(), [0x4004, 0x4008]);
+    }
+
+    #[test]
     fn a_jump_tables_base_starts_no_function() {
         let words: [u32; 29] = [
             // 0x4000, with the base after the `br`, as GCC may put it: cmp w0, #2; b.hi 0x4028;

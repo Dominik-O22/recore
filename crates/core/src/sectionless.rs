@@ -261,12 +261,14 @@ impl<'a> Elf<'a> {
             EM_ARM => (found(4, &|o| word(o) == Some(0xE52D_E004) && word(o + 4) == Some(0xE59F_E004))?, 0),
             // `stp x16, x30, [sp, #-16]!`, then 32 bytes in all, and 16 for each stub. Where
             // branch targets are marked, `bti c` opens the first entry, and in a program each
-            // stub too, which makes it 24.
+            // stub too, which makes it 24. lld's are 24 there without it, so the second stub's
+            // `adrp x16` is not where one of 16 has it.
             EM_AARCH64 => {
                 let marked = |offset: usize| word(offset) == Some(0xD503_245F);
                 let push = found(4, &|o| word(o) == Some(0xA9BF_7BF0))?;
                 let start = push.checked_sub(4).filter(|&before| marked(before)).unwrap_or(push);
-                let stub = if marked(start + 32) { 24 } else { 16 };
+                let loads_page = |offset: usize| word(offset).is_some_and(|word| word & 0x9F00_001F == 0x9000_0010);
+                let stub = if marked(start + 32) || count > 1 && !loads_page(start + 48) { 24 } else { 16 };
                 (start, count.saturating_mul(stub).saturating_add(32))
             }
             // `push [rip+a]; jmp [rip+b]`, or `push [ebx+4]; jmp [ebx+8]` in 32-bit PIC: 16 bytes each.
@@ -486,22 +488,25 @@ mod tests {
     use super::*;
 
     /// After a `.init` of one `ret`: the PLT's first entry of 32 bytes and two stubs, without
-    /// branch targets marked, as a library marks them, and as a program does.
+    /// branch targets marked, as GNU ld marks them in a library and in a program, and as lld does.
     #[test]
     fn a_plt_on_aarch64_reaches_from_its_marker_to_its_last_stub() {
         const RET: u32 = 0xD65F_03C0;
         const BTI_C: u32 = 0xD503_245F;
         const PUSH: u32 = 0xA9BF_7BF0;
-        const ADRP: u32 = 0x9000_0010;
-        let plt = |entry: &[u32], stub: u32| {
-            let words = [&[RET][..], entry, &vec![ADRP; 8 - entry.len()], &[stub], &[ADRP; 32]].concat();
+        const NOP: u32 = 0xD503_201F;
+        // adrp x16, page; ldr x17, [x16]; add x16, x16, #0; br x17.
+        const JUMP: [u32; 4] = [0x9000_0010, 0xF940_0211, 0x9100_0210, 0xD61F_0220];
+        let plt = |entry: &[u32], stub: &[u32]| {
+            let words = [&[RET][..], entry, &vec![NOP; 8 - entry.len()], stub, stub, &[NOP; 8]].concat();
             let data: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
             let size = data.len() as u64;
             let text = Segment { kind: PT_LOAD, flags: PF_X, offset: 0, addr: 0x1000, filesz: size, memsz: size };
             Elf { data: &data, wide: true, machine: EM_AARCH64, shnum: 0, segments: vec![text] }.plt(0x1000, 2)
         };
-        assert_eq!(plt(&[PUSH], ADRP), Some((0x1004, 32 + 2 * 16)));
-        assert_eq!(plt(&[BTI_C, PUSH], ADRP), Some((0x1004, 32 + 2 * 16)));
-        assert_eq!(plt(&[BTI_C, PUSH], BTI_C), Some((0x1004, 32 + 2 * 24)));
+        assert_eq!(plt(&[PUSH], &JUMP), Some((0x1004, 32 + 2 * 16)));
+        assert_eq!(plt(&[BTI_C, PUSH], &JUMP), Some((0x1004, 32 + 2 * 16)));
+        assert_eq!(plt(&[BTI_C, PUSH], &[&[BTI_C][..], &JUMP, &[NOP]].concat()), Some((0x1004, 32 + 2 * 24)));
+        assert_eq!(plt(&[BTI_C, PUSH], &[&JUMP[..], &[NOP, NOP]].concat()), Some((0x1004, 32 + 2 * 24)));
     }
 }

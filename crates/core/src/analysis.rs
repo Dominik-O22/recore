@@ -339,13 +339,18 @@ fn walk(function: &Function, noreturn: &FxHashSet<u64>, program: &Program, only_
 
     let mut result = Walk { may_return: false, reach_end: function.start, complete: true, left_extent: false };
     let mut pending = vec![function.start];
+    // The last extent a jump out of this one led into, which the next is likely to as well.
+    let mut elsewhere = 0..0;
     while let Some(addr) = pending.pop() {
         // Everything up to the next control instruction falls through, unless another
         // function's entry comes first.
         let mut index = controls.first_from(addr);
         let boundary = program.next_start(addr);
         // A jump can land outside known code, and the next control after it is not its own.
-        let covered = in_extent(addr) || program.is_covered(addr);
+        let covered = in_extent(addr) || elsewhere.contains(&addr) || {
+            elsewhere = program.extents.last_upto(addr).filter(|&&(_, end)| addr < end).map_or(0..0, |&(start, end)| start..end);
+            !elsewhere.is_empty()
+        };
         let mut run_start = addr;
         // The last control passed.
         let mut before: Option<Flow> = None;
@@ -685,12 +690,13 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         } else {
             // Elsewhere an extent reaches as far as the next entry, which leaves the code of a
             // section before its first: the cold parts at the top of a module's `.text.unlikely`.
-            // Nothing jumps into `DT_INIT` and `DT_FINI`, which are sections of their own.
+            // A section that holds nothing but `DT_INIT` or `DT_FINI` is left out: nothing jumps
+            // into it.
             let before_first = image.sections.iter().filter(|section| is_function_section(section)).filter_map(|section| {
                 let first = starts.get(starts.partition_point(|&start| start < section.addr)).map_or(section.end(), |&start| start.min(section.end()));
-                (first > section.addr).then_some((section.addr, first))
+                (first > section.addr && !(first == section.end() && image.init_and_fini.contains(&section.addr))).then_some((section.addr, first))
             });
-            intersect(&discovery.code, &before_first.collect::<Vec<_>>()).into_iter().filter(|(start, _)| !image.init_and_fini.contains(start)).map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls, &marks)).collect()
+            intersect(&discovery.code, &before_first.collect::<Vec<_>>()).into_iter().map(|(start, end)| decode::<A>(image, start, end, false, inline_tables, register_calls, &marks)).collect()
         };
         // The size of the code. A later round decodes only what changed.
         marks = Vec::new();
