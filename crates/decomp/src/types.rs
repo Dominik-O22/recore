@@ -142,6 +142,9 @@ pub struct Types {
     /// modules, and the pointers to one. Of such a type an entry says at most how large it is, until
     /// something else tells which it is: see [`Types::learn`].
     pub elsewhere: HashSet<TypeId>,
+    /// The types a parameter has one byte or two of where its function reads no more, whatever size
+    /// the type has here: [`crate::compiled::size_parameters`] says which.
+    pub open: HashSet<TypeId>,
     /// The structs and unions the table has the members of and not the name, which the file that
     /// holds the types [`Types::elsewhere`] stands for has. They too are named by
     /// [`Types::learn`].
@@ -171,7 +174,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), conventions: HashMap::new(), go_strings: None, globals: Vec::new(), globals_by_reference: false, functions_by_name: false, records: HashMap::new(), current: None, elsewhere: HashSet::new(), nameless: HashSet::new(), pointer, names, made_up: HashMap::new(), next: HashMap::new() }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), conventions: HashMap::new(), go_strings: None, globals: Vec::new(), globals_by_reference: false, functions_by_name: false, records: HashMap::new(), current: None, elsewhere: HashSet::new(), open: HashSet::new(), nameless: HashSet::new(), pointer, names, made_up: HashMap::new(), next: HashMap::new() }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
@@ -814,7 +817,12 @@ impl<'a> Writer<'a> {
             // Two parameters of one name would be one variable to the engine.
             let unique = !name.is_empty() && !prototype.params[..index].iter().any(|earlier| earlier.0 == *name);
             let name = if unique { escaped(name) } else { format!("param_{}", index + 1).into() };
-            let _ = write!(self.out, r#"<p name="{name}">"#);
+            let _ = write!(self.out, r#"<p name="{name}""#);
+            let resolved = self.types.untypedef(*kind);
+            if self.types.open.contains(&resolved) {
+                let _ = write!(self.out, r#" open="{resolved}""#);
+            }
+            self.out.push('>');
             self.reference(if self.is_bytes(*kind) { UNKNOWN } else { *kind });
             self.out.push_str("</p>");
         }
