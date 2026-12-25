@@ -24,7 +24,7 @@ pub enum Evidence {
     /// Both have the body, and no other function of either build does.
     Body,
     /// Both have the shape, which is the instructions without the numbers in them, and no other
-    /// function of either build does.
+    /// function of either build does. Neither is very short.
     Shape,
     /// The same call, counted from the start, of two functions already paired goes to them.
     Callee,
@@ -182,7 +182,7 @@ impl Pairing {
 /// Pairs, in address order, the unpaired functions that lie between two neighbouring pairs on
 /// both sides, where both sides have as many. Says whether it paired any.
 fn pair_in_order(old: &Side, new: &Side, pairing: &mut Pairing) -> bool {
-    let new_entries: Vec<u64> = new.entries().collect();
+    let left: Vec<u64> = new.entries().filter(|entry| !pairing.new.contains(entry)).collect();
     let mut found = Vec::new();
     // The unpaired old functions since the last pair, and the new address of that pair.
     let (mut run, mut after) = (Vec::new(), 0);
@@ -195,12 +195,14 @@ fn pair_in_order(old: &Side, new: &Side, pairing: &mut Pairing) -> bool {
             Some(Ok(paired)) => paired,
             None => u64::MAX,
         };
-        let (first, end) = (new_entries.partition_point(|&entry| entry < after), new_entries.partition_point(|&entry| entry < before));
-        let candidates: Vec<u64> = new_entries[first..end.max(first)].iter().filter(|entry| !pairing.new.contains(*entry)).copied().collect();
-        if candidates.len() == run.len() {
-            found.extend(run.iter().copied().zip(candidates));
+        if !run.is_empty() {
+            let (first, end) = (left.partition_point(|&entry| entry < after), left.partition_point(|&entry| entry < before));
+            let candidates = &left[first..end.max(first)];
+            if candidates.len() == run.len() {
+                found.extend(run.iter().copied().zip(candidates.iter().copied()));
+            }
+            run.clear();
         }
-        run.clear();
         after = before;
     }
     found.into_iter().fold(false, |any, (old, new)| pairing.pair(old, new, Evidence::Order) | any)
@@ -242,8 +244,10 @@ fn switches(old: &Program, new: &Program, pairs: &[Pair]) -> BTreeMap<u64, Vec<S
         by_function
     };
     let (mut before, mut after) = (uses(old, &names_before), uses(new, &names_after));
-    // In a pair of which only one uses any, none took the place of another.
-    let used: Vec<(&Pair, Vec<u64>, Vec<u64>)> = pairs.iter().filter_map(|pair| Some((pair, before.remove(&pair.old)?, after.remove(&pair.new)?))).collect();
+    // In a pair of which only one uses any, none took the place of another. The weaker evidence
+    // may pair two functions that differ in nothing but the variable they use, crosswise.
+    let certain = |pair: &&Pair| matches!(pair.evidence, Evidence::Name | Evidence::Body | Evidence::Callee);
+    let used: Vec<(&Pair, Vec<u64>, Vec<u64>)> = pairs.iter().filter(certain).filter_map(|pair| Some((pair, before.remove(&pair.old)?, after.remove(&pair.new)?))).collect();
 
     // Use by use, which variable of the new build stands where one of the old did, in a function
     // whose instructions did not change.
@@ -285,14 +289,13 @@ fn switches(old: &Program, new: &Program, pairs: &[Pair]) -> BTreeMap<u64, Vec<S
 
     // In code that changed, a variable gone is taken to be replaced by one of its name that came.
     let replaced = |before: &[u64], after: &[u64]| -> BTreeSet<(u64, u64)> {
-        let came_in: BTreeSet<u64> = after.iter().copied().filter(|addr| came.get(addr).is_none_or(|from| !before.contains(from))).collect();
-        let mut gone: BTreeSet<u64> = before.iter().copied().filter(|addr| moved.get(addr).is_none_or(|to| !after.contains(to))).collect();
-        let replaces = |to: u64| {
-            let from = gone.iter().copied().find(|from| names_before[from] == names_after[&to])?;
-            gone.remove(&from);
-            Some((from, to))
-        };
-        came_in.into_iter().filter_map(replaces).collect()
+        let [had, has] = [before, after].map(|used| used.iter().copied().collect::<FxHashSet<u64>>());
+        let mut gone: FxHashMap<&str, BTreeSet<u64>> = FxHashMap::default();
+        for &from in had.iter().filter(|addr| moved.get(addr).is_none_or(|to| !has.contains(to))) {
+            gone.entry(names_before[&from]).or_default().insert(from);
+        }
+        let came_in: BTreeSet<u64> = has.iter().copied().filter(|addr| came.get(addr).is_none_or(|from| !had.contains(from))).collect();
+        came_in.into_iter().filter_map(|to| Some((gone.get_mut(names_after[&to])?.pop_first()?, to))).collect()
     };
     // Of two variables that no function pairs with others, nothing says that they are not one.
     let another = |&(from, to): &(u64, u64)| moved.get(&from) != Some(&to) && (moved.contains_key(&from) || came.contains_key(&to));
@@ -303,6 +306,11 @@ fn switches(old: &Program, new: &Program, pairs: &[Pair]) -> BTreeMap<u64, Vec<S
     };
     used.iter().filter_map(switches_of).collect()
 }
+
+/// The fewest bytes of code in functions paired by their shape: shorter ones have the same few
+/// instructions without being the same function. Of the least sizes tried on two releases each of
+/// six Debian libraries and programs for five processors, the largest that lost no right pair.
+const LEAST_SHAPED: u64 = 24;
 
 /// Pairs the functions of `old` with those of `new`.
 pub fn diff(old: &Program, new: &Program) -> Diff {
@@ -365,7 +373,10 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
         // Last, since two functions left over can swap shapes, where a compiler arranged their
         // code otherwise, and their order then still tells them apart.
         if !progress && old.entries().any(|entry| open_old(&pairing, &entry)) && new.entries().any(|entry| open_new(&pairing, &entry)) {
-            let shapes = |side: &Side| -> Vec<(u64, u64)> { side.bodies.iter().map(|(&entry, hashes)| (hashes.1, entry)).collect() };
+            let shapes = |side: &Side| -> Vec<(u64, u64)> {
+                let sizes = side.program.sizes();
+                side.bodies.iter().filter(|(entry, _)| sizes.get(entry).is_some_and(|&size| size >= LEAST_SHAPED)).map(|(&entry, hashes)| (hashes.1, entry)).collect()
+            };
             progress = pairing.pair_unique(shapes(&old).into_iter(), shapes(&new).into_iter(), Evidence::Shape);
         }
         if !progress {
@@ -396,7 +407,7 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
 mod tests {
     use super::*;
     use crate::image::{Format, Image, Machine, Section};
-    use crate::report::{Analysis, CallSite};
+    use crate::report::{Analysis, CallSite, DataRef};
 
     /// A program of `code` at 0 that is one function, `main`.
     fn program(machine: Machine, code: Vec<u8>) -> Program {
@@ -420,21 +431,49 @@ mod tests {
 
     #[test]
     fn a_function_left_over_is_paired_by_instructions_no_other_has() {
-        // Functions of two instructions, `mov r0, #n`, `add r0, r0, #n` or `sub r0, r0, #n`, and
-        // `bx lr`. Nothing calls them, and the later build has one more, so their order pairs none.
-        let build = |words: &[u32]| {
-            let code = words.iter().flat_map(|&word| [word, 0xE12F_FF1E].into_iter().flat_map(u32::to_le_bytes)).collect();
+        // Each word is a function: that instruction as often as given, and `bx lr`. Nothing calls
+        // them, so only their code and their order can pair them.
+        let build = |times: usize, words: &[u32]| {
+            let code = words.iter().flat_map(|&word| std::iter::repeat_n(word, times).chain([0xE12F_FF1E]).flat_map(u32::to_le_bytes)).collect();
             let Program { image, mut analysis, .. } = program(Machine::Arm, code);
             let main = analysis.functions[0].clone();
-            analysis.functions = (0..words.len() as u64).map(|index| AnalyzedFunction { addr: index * 8, ranges: vec![(index * 8, index * 8 + 8)], name: None, ..main.clone() }).collect();
+            let size = times as u64 * 4 + 4;
+            analysis.functions = (0..words.len() as u64).map(|index| AnalyzedFunction { addr: index * size, ranges: vec![(index * size, index * size + size)], name: None, ..main.clone() }).collect();
             Program::new(image, analysis)
         };
+        // The place of each paired function among those of its build, and why it is paired.
+        let paired = |times: usize, before: &[u32], after: &[u32]| -> Vec<(u64, u64, Evidence)> {
+            let size = times as u64 * 4 + 4;
+            diff(&build(times, before), &build(times, after)).pairs.iter().map(|pair| (pair.old / size, pair.new / size, pair.evidence)).collect()
+        };
+        // mov r0, #n; add r0, r0, #n; and sub r0, r0, #n.
         let (mov, add, sub) = (0xE3A0_0000, 0xE280_0000, 0xE240_0000);
-        let paired = |before: &[u32], after: &[u32]| diff(&build(before), &build(after)).pairs;
-        let pair = Pair { old: 0, new: 8, evidence: Evidence::Shape, change: Change::Numbers };
-        assert_eq!(paired(&[mov | 1], &[add | 1, mov | 2]), [pair]);
-        // Two that move a number are told apart by nothing.
-        assert_eq!(paired(&[mov | 1], &[add | 1, mov | 2, sub | 1, mov | 3]), []);
+        assert_eq!(paired(5, &[mov | 1], &[add | 1, mov | 2]), [(0, 1, Evidence::Shape)]);
+        // Two instructions are too few to go by.
+        assert_eq!(paired(1, &[mov | 1], &[add | 1, mov | 2]), []);
+        // Another function has them too, though that one is paired.
+        assert_eq!(paired(5, &[mov | 9, mov | 1], &[add | 1, mov | 9, mov | 2, sub | 1]), [(0, 1, Evidence::Body)]);
+        // Where both builds have as many, their order goes before their instructions.
+        assert_eq!(paired(5, &[mov | 1, add | 1], &[add | 2, mov | 2]), [(0, 0, Evidence::Order), (1, 1, Evidence::Order)]);
+    }
+
+    #[test]
+    fn functions_paired_by_order_do_not_say_which_variable_is_which() {
+        // Two source files, each with a static `count`, a static function that reads it and a
+        // named one that sets it. The linker of the later build put the two that read it, alike
+        // but for the variable, the other way round.
+        let build = |read: [u64; 2]| {
+            // mov eax, [rip]; ret
+            let Program { mut image, mut analysis, .. } = program(Machine::X86_64, [0x8B, 5, 0, 0, 0, 0, 0xC3, 0xCC].repeat(4));
+            let main = analysis.functions[0].clone();
+            analysis.functions = [None, None, Some("set_a"), Some("set_b")].into_iter().zip((0..).step_by(8)).map(|(name, addr)| AnalyzedFunction { addr, ranges: vec![(addr, addr + 7)], name: name.map(Into::into), ..main.clone() }).collect();
+            image.symbol_names.extend([(0x100, "count".into()), (0x104, "count".into())]);
+            analysis.data_refs = [read[0], read[1], 0x100, 0x104].into_iter().zip((0..).step_by(8)).map(|(to, from)| DataRef { from, to, access: true }).collect();
+            Program::new(image, analysis)
+        };
+        let found = diff(&build([0x100, 0x104]), &build([0x104, 0x100]));
+        assert_eq!(found.pairs[0].evidence, Evidence::Order);
+        assert_eq!(found.switched, BTreeMap::new());
     }
 
     #[test]

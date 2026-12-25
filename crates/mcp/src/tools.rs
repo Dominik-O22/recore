@@ -394,11 +394,30 @@ fn changed_lines(old: &mut Binary, new: &mut Binary, pair: &Pair, paired: &FxHas
     Ok(merged)
 }
 
-/// What a function uses in place of another variable of the same name, which its C shows alike.
-fn switched(switch: &Switch) -> String {
-    let Switch { name, before, moved, after } = switch;
-    let now = moved.map_or_else(String::new, |moved| format!(" (after: {moved:#x})"));
-    format!("now uses another {name}: {after:#x}, where it used {before:#x}{now}")
+/// Lists, after `indent`, what the function at `entry` of the earlier build uses in place of other
+/// variables of the same name, which its C shows alike: `most` of it.
+fn write_switched(out: &mut String, found: &recore::diff::Diff, entry: u64, indent: &str, most: usize) -> Result<()> {
+    let switches = found.switched.get(&entry).map_or(&[][..], Vec::as_slice);
+    for Switch { name, before, moved, after } in switches.iter().take(most) {
+        let now = moved.map_or_else(String::new, |moved| format!(" (after: {moved:#x})"));
+        writeln!(out, "{indent}now uses another {name}: {after:#x}, where it used {before:#x}{now}")?;
+    }
+    if switches.len() > most {
+        writeln!(out, "{indent}...{}", cut(most, switches.len(), "variables ", format_args!("`diff` with `function` {entry:#x} and a `limit` shows more")))?;
+    }
+    Ok(())
+}
+
+/// Why two functions are taken for the same one.
+fn paired_by(evidence: Evidence) -> &'static str {
+    match evidence {
+        Evidence::Name => "same name",
+        Evidence::Body => "same code",
+        Evidence::Shape => "the only two with these instructions",
+        Evidence::Callee => "called from the same place",
+        Evidence::Callers => "same callers",
+        Evidence::Order => "same place among its neighbours",
+    }
 }
 
 /// The C of one function before and after, as the lines that went and the lines that came.
@@ -418,9 +437,7 @@ fn diff_function(old: &mut Binary, new: &mut Binary, function: &str, page: Page,
     let merged = changed_lines(old, new, pair, &paired, timeout, page.from > 1)?;
     let mut out = String::new();
     writeln!(out, "{} -> {}", old.program.label(pair.old), new.program.label(pair.new))?;
-    for switch in found.switched.get(&pair.old).into_iter().flatten() {
-        writeln!(out, "{}", switched(switch))?;
-    }
+    write_switched(&mut out, &found, pair.old, "", page.usual(USERS_SHOWN).most())?;
     let changed: Vec<usize> = merged.iter().enumerate().filter(|(_, line)| line.0 != ' ').map(|(index, _)| index).collect();
     if changed.is_empty() {
         let how = match pair.change {
@@ -512,9 +529,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
     };
     // Lists what only the earlier build of a function refers to, and what only the later does.
     let references = |out: &mut String, pair: &Pair| -> Result<()> {
-        for switch in found.switched.get(&pair.old).into_iter().flatten() {
-            writeln!(out, "    {}", switched(switch))?;
-        }
+        write_switched(out, &found, pair.old, "    ", USERS_SHOWN)?;
         let (calls_before, strings_before) = refers(old, pair.old, &|callee| paired.get(&callee).copied());
         let (calls_after, strings_after) = refers(new, pair.new, &|callee| Some(callee));
         for (what, before, after) in [("calls", &calls_before, &calls_after), ("uses", &strings_before, &strings_after)] {
@@ -529,17 +544,10 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
         Ok(())
     };
     let (listed, cut_off) = rows(&changed, page, ANSWER / 2, |out, pair| {
-        let how = match pair.evidence {
-            Evidence::Name => "same name",
-            Evidence::Body => "same code",
-            Evidence::Shape => "same instructions",
-            Evidence::Callee => "called from the same place",
-            // Being called from the same places does not make it the same function.
-            Evidence::Callers => "same callers: this function changed, or another took its place",
-            Evidence::Order => "same place among its neighbours",
-        };
+        // Being called from the same places does not make it the same function.
+        let doubt = if pair.evidence == Evidence::Callers { ": this function changed, or another took its place" } else { "" };
         let listed = table_names(new, pair.new).first().map_or_else(String::new, |(_, name)| format!(", listed as {name:?}"));
-        writeln!(out, "{} {} -> {} {}  ({how}{listed})", old.label(pair.old), size(&old_sizes, &pair.old), new.label(pair.new), size(&new_sizes, &pair.new))?;
+        writeln!(out, "{} {} -> {} {}  ({}{doubt}{listed})", old.label(pair.old), size(&old_sizes, &pair.old), new.label(pair.new), size(&new_sizes, &pair.new), paired_by(pair.evidence))?;
         references(out, pair)?;
         if let Some(lines) = in_c.get(&pair.old) {
             for line in lines.iter().take(LINES) {
@@ -572,7 +580,7 @@ fn diff(cache: &mut Cache, path: PathBuf, args: Diff) -> Result<String> {
             let (before, after) = (numbers(old, &old_slots, pair.old), numbers(new, &new_slots, pair.new));
             let differ: Vec<String> = if before.len() == after.len() { before.iter().zip(&after).filter(|(a, b)| a != b).map(|(a, b)| format!("{} -> {}", number(a), number(b))).collect() } else { Vec::new() };
             let listed = differ.iter().take(NUMBERS).cloned().collect::<Vec<_>>().join(", ");
-            writeln!(out, "{} -> {}  {listed}{}", old.label(pair.old), new.label(pair.new), cut(NUMBERS, differ.len(), "", format_args!("`diff` with `function` {:#x} shows the C", pair.old)))?;
+            writeln!(out, "{} -> {}  ({})  {listed}{}", old.label(pair.old), new.label(pair.new), paired_by(pair.evidence), cut(NUMBERS, differ.len(), "", format_args!("`diff` with `function` {:#x} shows the C", pair.old)))?;
             references(out, pair)
         })?;
         writeln!(out, "\nchanged in numbers only, {}{cut_off}: the same instructions with other constants or offsets, as when a structure gained a field or an assertion moved to another line of the source; after each, the numbers that differ, before -> after", renumbered.len())?;
