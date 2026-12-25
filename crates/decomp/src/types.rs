@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use object::{Object, ObjectSection};
@@ -105,6 +106,8 @@ pub struct Types {
     pub functions: Vec<Function>,
     /// The calling conventions of functions of which no more is known, by address.
     pub conventions: HashMap<u64, &'static str>,
+    /// Where Go's linker put the text of its strings, and nothing else.
+    pub go_strings: Option<Range<u64>>,
     pub globals: Vec<Global>,
     /// Whether code reaches each global by its own address, as an IL2CPP build's code reaches
     /// its usage slots, so that the addresses a function's code refers to name every global it
@@ -134,7 +137,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), conventions: HashMap::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, pointer, names }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), conventions: HashMap::new(), go_strings: None, globals: Vec::new(), globals_by_reference: false, functions_by_name: false, pointer, names }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
@@ -770,6 +773,11 @@ impl<'a> Writer<'a> {
         let _ = writeln!(self.out, r#"<function addr="{addr:x}" model="{convention}"/>"#);
     }
 
+    /// Writes where the text of Go's strings is.
+    fn go_strings(&mut self, strings: &Range<u64>) {
+        let _ = writeln!(self.out, r#"<gostrings addr="{:x}" end="{:x}"/>"#, strings.start, strings.end);
+    }
+
     /// Writes the global variable `global` and the types it is built from.
     pub fn global(&mut self, global: &Global) {
         if self.types.size(global.kind) == 0 {
@@ -812,7 +820,11 @@ pub struct Importer<'a> {
 
 impl<'a> Importer<'a> {
     pub fn new(types: &'a Types, stubs: HashMap<u64, u64>) -> Importer<'a> {
-        Importer { types, writer: Writer::new(types), compiler: None, stubs, given: HashSet::new(), given_globals: HashSet::new() }
+        let mut writer = Writer::new(types);
+        if let Some(strings) = &types.go_strings {
+            writer.go_strings(strings);
+        }
+        Importer { types, writer, compiler: None, stubs, given: HashSet::new(), given_globals: HashSet::new() }
     }
 
     /// Has each prototype that is a function's by its name alone checked against the function's

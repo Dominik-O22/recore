@@ -12,9 +12,10 @@
 #   func imaginary(c complex128) float64 { return imag(c) }
 #   func packed(a, b, c, d, e, f, g, h, i int, x, y uint8) uint8 { return x + y }
 #   func boxes(p *any) { *p = "none" }
-#   func boxed() any { return "some" }
 #   func clear(p *string) { log(nil, 0); *p = "" }
 #   func reads(r interface{ read(int) (int, *uint8) }, n int) int { m, bad := r.read(n); if bad != nil { return 0 }; return m }
+#   func boxed() any { return struct{ s string; p *uint64; n int }{"some", &number, 3} }
+#   func both[T any](x T) (T, int) { return x, 1 }
 #   func wrapped(n int) int { return n }
 # called with its argument on the stack, and `reports`, of C, which calls
 #   func log(b *_Ctype_char, n int) {}
@@ -47,7 +48,7 @@ first:
     call pick
     test cl, cl
     jne 1f
-    lea rax, none[rip]
+    lea rax, .Lnone[rip]
     mov ebx, 4
     pop rbp
     ret
@@ -94,7 +95,7 @@ same:
 same_end:
 name:
     mov qword ptr [rax + 8], 4
-    lea rcx, some[rip]
+    lea rcx, .Lsome[rip]
     mov [rax], rcx
     ret
 name_end:
@@ -134,8 +135,11 @@ boxed:
     sub rsp, 8
     call allocated
     mov qword ptr [rax + 8], 4
-    lea rcx, some[rip]
+    lea rcx, .Lsome[rip]
     mov [rax], rcx
+    lea rcx, number[rip]
+    mov [rax + 16], rcx
+    mov qword ptr [rax + 24], 3
     mov rbx, rax
     lea rax, word_type[rip]
     add rsp, 8
@@ -164,6 +168,14 @@ reads:
 1:  add rsp, 8
     ret
 reads_end:
+both_int:
+    mov ebx, 1
+    ret
+both_int_end:
+both_string:
+    mov ecx, 1
+    ret
+both_string_end:
 main.wrapped.abi0:
 wrapped:
     mov rax, [rsp + 8]
@@ -205,15 +217,19 @@ runtime.rodata:
 word_type:
     .quad 0
 header:
-    .quad none, 4
+    .quad .Lnone, 4
     # The address of `none` is `A!@` and zeros.
     .org 0x141
-none:
+"go:string.*":
+.Lnone:
     .ascii "none"
-some:
+.Lsome:
     .ascii "some of the strings that follow"
+"runtime.gcbits.*":
+number:
+    .ascii "XWVUTSRQ"
     .balign 8
-    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, boxed, clear, reads, wrapped, reports
+    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, boxed, clear, reads, both_int, both_string, wrapped, reports
 runtime.erodata:
 full:
     .asciz "the disk is nearly full"
@@ -243,6 +259,7 @@ full:
     abbrev 13, 0x05, 0, 0x31, 0x13
     abbrev 14, 0x2e, 0, 3, 8, 0x11, 1, 0x12, 7, 0x3a, 11
     abbrev 15, 0x0f, 0, 3, 8
+    abbrev 16, 0x16, 0, 3, 8, 0x49, 0x13
     .byte 0
 
     .section .debug_line, "", @progbits
@@ -439,6 +456,17 @@ first_xs:
     parameter "n", 0, int
     parameter "~r0", 1, int
     .byte 0
+    .macro both type, start
+    function "main.both[\type]", \start
+1:  named 16, ".param0"
+    .4byte \type - info
+    parameter "x", 0, 1b
+    parameter "~r0", 1, 1b
+    parameter "~r1", 1, int
+    .byte 0
+    .endm
+    both int, both_int
+    both string, both_string
     function "main.wrapped", wrapped
     parameter "n", 0, int
     parameter "~r0", 1, int
