@@ -464,27 +464,14 @@ const ON_ONE_PATH: [u8; 8] = [0x83, 0x3f, 0x00, 0x74, 0x02, 0xeb, 0x09, 0xc3];
 fn a_function_returns_what_a_caller_reads_though_one_path_returns_nothing() {
     // C lets a function return nothing on a path whose result its caller leaves alone.
     let passes_on = |after: &[u8]| ending_in(Target::X86_64Gcc, INT, &ON_ONE_PATH, 0x1015, &calling(after, &[]), Others::Unseen);
-    assert_eq!(passes_on(&CLEARS), (false, false));
-    assert_eq!(passes_on(&READS), (false, true));
+    assert_eq!(passes_on(&CLEARS), (true, false));
+    assert_eq!(passes_on(&READS), (true, true));
     // test ecx, ecx; je past the read.
-    assert_eq!(passes_on(&[&[0x85, 0xc9, 0x74, 0x04][..], &READS, &[0xc3]].concat()), (false, true));
-}
-
-#[test]
-fn a_caller_shows_the_result_it_reads_of_a_function_that_returns_nothing_on_one_path() {
-    let mut code = calling(&READS, &ON_ONE_PATH);
-    code.resize(0x20, 0xcc);
-    code.extend([0x8b, 0x07, 0xc3]);
-    let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::X86_64Gcc, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
-    for entry in [0x1010, 0x1020] {
-        session.add_function(entry, false).unwrap();
-    }
-    session.override_tail_call(0x1010, 0x1015).unwrap();
-    session.decompile(0x1020).unwrap();
-    assert!(session.returns_like(0x1010, CallTarget::Function(0x1020)));
-    assert!(!session.decompile(0x1010).unwrap().returns_value);
-    let caller = session.decompile(0x1000).unwrap().c_text;
-    assert!(caller.contains("iVar1 = func_0x00001010(") && !caller.contains("extraout"), "{caller}");
+    assert_eq!(passes_on(&[&[0x85, 0xc9, 0x74, 0x04][..], &READS, &[0xc3]].concat()), (true, true));
+    // add rsp, 24; ret: the caller may return it.
+    assert_eq!(passes_on(&[0x48, 0x83, 0xc4, 0x18, 0xc3]), (true, true));
+    // Some call to it was not given, as one of its own is not.
+    assert_eq!(ending_in(Target::X86_64Gcc, INT, &ON_ONE_PATH, 0x1015, &calling(&CLEARS, &[]), Others::Seen), (true, true));
 }
 
 #[test]

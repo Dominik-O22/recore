@@ -1090,11 +1090,8 @@ struct RdSession {
   // Functions whose result rd_returns_like has locked.
   set<uint64_t> settled;
   // Functions decompiled without their callers that return nothing where those ignore the result,
-  // and whether all each could return is a count of characters: see `callers_ignore`.
+  // and whether that takes no more than that no call seen may read it: see `callers_ignore`.
   map<uint64_t, bool> left_to_callers;
-  // Functions that return nothing on some path, as `drop_leftover` found it before it was known that
-  // a caller reads what the others return, each with that result.
-  map<uint64_t, ParameterPieces> dropped;
   // The function rd_callers named and the calls to it it gave, for its next decompilation, and
   // what other calls there may be: RD_NO_OTHERS, RD_OTHERS_UNSEEN or RD_OTHERS_SEEN.
   pair<uint64_t, vector<uint64_t>> callers;
@@ -2907,9 +2904,8 @@ static bool gives_a_constant(const CollectPcode &emit, const CollectPcode::Op &o
 
 // What `bytes_read_after` and `bytes_callers_read` answer where nothing is seen to read a result:
 // 0 says that nothing does, and these that something may.
-static const int4 UNDECIDED = -1;         // the code after some call does not show it
-static const int4 OTHERS_UNSEEN = -2;     // no call recore sees reads it, and there may be others
-static const int4 READ_PAST_BRANCH = -3;  // some call's result is read on one path from the call
+static const int4 UNDECIDED = -1;      // the code after some call does not show it
+static const int4 OTHERS_UNSEEN = -2;  // no call recore sees reads it, and there may be others
 
 // Code to read on from: where, and whether a jump or a branch went there.
 struct ReadOn {
@@ -2997,10 +2993,9 @@ static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &
 }
 
 // How many of the low bytes of `result` the code after the call at `call` reads of what the call
-// left there, 0 where no path from it reads any, READ_PAST_BRANCH or UNDECIDED: see
-// `bytes_read_from`. A read past a branch does not count its bytes, since the call may never come
-// back on that path, as `error` does not where its first argument is not zero. It reads 40
-// instructions at most.
+// left there, 0 where no path from it reads any, or UNDECIDED: see `bytes_read_from`. A read past a
+// branch leaves it undecided, since the call may never come back on that path, as `error` does not
+// where its first argument is not zero. It reads 40 instructions at most.
 static int4 bytes_read_after(RdSession *session, uint64_t call, const VarnodeData &result, CollectPcode &emit) {
   // The call itself only for its length, with the data the callee skips: see
   // SectionSleigh::oneInstruction.
@@ -3013,22 +3008,20 @@ static int4 bytes_read_after(RdSession *session, uint64_t call, const VarnodeDat
   }
   vector<ReadOn> paths = {{after, false}};
   int4 left = 40;
-  bool decided = true;
   for (size_t i = 0; i < paths.size(); ++i) {
     if (any_of(paths.begin(), paths.begin() + i, [&](const ReadOn &path) { return path.at == paths[i].at; })) continue;
     int4 read = bytes_read_from(session, paths[i], result, emit, left, paths);
-    if (read > 0) return paths.size() == 1 ? read : READ_PAST_BRANCH;
-    decided = decided && read == 0;
+    if (read != 0) return paths.size() == 1 ? read : UNDECIDED;
   }
-  return decided ? 0 : UNDECIDED;
+  return 0;
 }
 
 // How many low bytes of `result`, a register the default convention returns a value in, the
 // callers of the function at `function` read after their calls to it, as `bytes_read_after`
 // decides it for the calls rd_callers gave: 0 if none reads it and nothing else calls the function,
-// OTHERS_UNSEEN if something else may, READ_PAST_BRANCH if that is all that is seen to read it, and
-// UNDECIDED if a call is, or rd_callers left one out or gave none for the function. Reading stops
-// once a caller reads `enough`. Each function's callers are read once a session.
+// OTHERS_UNSEEN if something else may, and UNDECIDED if a call is, or rd_callers left one out or gave
+// none for the function. Reading stops once a caller reads `enough`. Each function's callers are read
+// once a session.
 static int4 bytes_callers_read(RdSession *session, uint64_t function, const VarnodeData &result, int4 enough) {
   auto known = session->read_by_callers.find({function, result.offset});
   if (known != session->read_by_callers.end()) return known->second;
@@ -3041,7 +3034,7 @@ static int4 bytes_callers_read(RdSession *session, uint64_t function, const Varn
   int4 none = session->other_callers == RD_NO_OTHERS ? 0 : session->other_callers == RD_OTHERS_UNSEEN ? OTHERS_UNSEEN : UNDECIDED;
   for (size_t i = 0; i < session->callers.second.size() && bytes < enough; ++i) {
     int4 read = bytes_read_after(session, session->callers.second[i], result, emit);
-    if (read == READ_PAST_BRANCH || (read == UNDECIDED && none != READ_PAST_BRANCH)) none = read;
+    if (read == UNDECIDED) none = UNDECIDED;
     bytes = max(bytes, read);
   }
   if (bytes == 0) bytes = none;
@@ -3408,25 +3401,25 @@ static int4 returned(const RdSession *session, const Funcdata &fd, const Address
 }
 
 // Whether the callers of `function` show that it returns nothing. It ends in a call whose result is
-// left in the register at `result`, whether it returns that or not. `prints` says that this is the
-// count a function like `printf` gives. Hardly any function returns that, so for one that does not
-// it is enough that no call recore sees may read the count. Any other result is one that nothing
-// reads only where recore sees every call.
-static bool callers_ignore(RdSession *session, uint64_t function, const VarnodeData &result, bool prints) {
+// left in the register at `result`, whether it returns that or not. `hardly` says that hardly any
+// function returns such a result. Then it is enough that no call recore sees may read it. Any other
+// is one that nothing reads only where recore sees every call.
+static bool callers_ignore(RdSession *session, uint64_t function, const VarnodeData &result, bool hardly) {
   int4 read = bytes_callers_read(session, function, result, 1);
-  if (session->read_by_callers.count({function, result.offset}) == 0) session->left_to_callers[function] = prints;
-  return read == 0 || (prints && read == OTHERS_UNSEEN);
+  if (session->read_by_callers.count({function, result.offset}) == 0) session->left_to_callers[function] = hardly;
+  return read == 0 || (hardly && read == OTHERS_UNSEEN);
 }
 
 // A function that ends by jumping to another leaves that one's result in the register, whether it
-// returns it or nothing: see rd_returns_like. It returns nothing where
-// - it also comes back with the register as it was on some path, and no caller is seen to read the
-//   result. C lets a function return nothing on a path whose result its caller leaves alone,
-// - all it could return is the count a function like `printf` gives, or the `int` of functions with a
-//   declared prototype, or whatever it last calculated, and its callers ignore that. An `int` of the
-//   C library or the kernel mostly says whether a call worked, which is often left unread.
-// Where the register also passes the first argument, the first may be a function that returns it, so
-// there its callers have to ignore that too.
+// returns it or nothing: see rd_returns_like. It returns nothing where its callers ignore what it
+// could return, and that is
+// - on some path the register as it was. C lets a function return nothing on a path whose result its
+//   caller leaves alone, but hardly any does,
+// - or no more than the count a function like `printf` gives, which hardly any function returns,
+// - or no more than the `int` of functions with a declared prototype, or whatever it last calculated.
+//   An `int` of the C library or the kernel mostly says whether a call worked, which is often left
+//   unread.
+// Where the register also passes the first argument, the first may be a function that returns it.
 static void drop_leftover(RdSession *session, Funcdata &fd) {
   uint64_t function = session->offset(fd.getAddress());
   FuncProto &proto = fd.getFuncProto();
@@ -3435,50 +3428,15 @@ static void drop_leftover(RdSession *session, Funcdata &fd) {
   if (!settled_here(session, function, proto) || !proto.isOutputLocked() || proto.getOutputType()->getMetatype() == TYPE_VOID) return;
   if (!result_register(session->arch, TYPE_INT, result, whole) || proto.getOutput()->getAddress() != Address(result.space, result.offset)) return;
   int4 found = returned(session, fd, proto.getOutput()->getAddress());
+  bool entered = (found & AS_ENTERED) != 0;
+  bool hardly = (entered && !whole) || ((found & PRINTED) != 0 && (found & ~(PRINTED | AS_ENTERED)) == 0);
   bool pointer = proto.getOutputType()->getMetatype() == TYPE_PTR;
-  int4 read = (found & AS_ENTERED) != 0 && !whole ? bytes_callers_read(session, function, result, 1) : 1;
-  bool nothing = read <= 0 && read != READ_PAST_BRANCH;
-  if (nothing) {
-    session->dropped[function] = {proto.getOutput()->getAddress(), proto.getOutputType(), 0};
-  } else {
-    bool prints = (found & PRINTED) != 0 && (found & ~(PRINTED | AS_ENTERED)) == 0;
-    bool unread = (found & AS_ENTERED) != 0 ? !pointer : (found & (PRINTED | DECLARED_INT)) != 0 && (found & (OTHER_RESULT | CONSTANT)) == 0;
-    if (!prints && !unread) return;
-    nothing = callers_ignore(session, function, result, prints);
-    if (nothing) session->ignored_result = {proto.getOutput()->getAddress(), proto.getOutputType(), 0};
-  }
-  if (!nothing) return;
+  bool unread = entered ? !pointer : (found & (PRINTED | DECLARED_INT)) != 0 && (found & (OTHER_RESULT | CONSTANT)) == 0;
+  if ((!hardly && !unread) || !callers_ignore(session, function, result, hardly)) return;
+  session->ignored_result = {proto.getOutput()->getAddress(), proto.getOutputType(), 0};
   for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op)
     while (!(*op)->isDead() && (*op)->numInput() > 1) fd.opRemoveInput(*op, (*op)->numInput() - 1);
   lock_output(proto, {Address(), session->arch->types->getTypeVoid(), 0});
-}
-
-// Gives each call whose result `drop_leftover` dropped, though the code after the call reads it, that
-// result back. Returns whether there was one, which shows once the function is decompiled again.
-static bool reads_dropped(RdSession *session, Funcdata *fd) {
-  bool changed = false;
-  for (int4 i = 0; i < fd->numCalls(); ++i) {
-    FuncCallSpecs *call = fd->getCallSpecs(i);
-    if (call->getEntryAddress().isInvalid()) continue;
-    auto found = session->dropped.find(session->offset(call->getEntryAddress()));
-    if (found == session->dropped.end() || call->getOutputType()->getMetatype() != TYPE_VOID) continue;
-    const ParameterPieces &result = found->second;
-    CollectPcode emit;
-    int4 read = bytes_read_after(session, session->offset(call->getOp()->getAddr()), {result.addr.getSpace(), result.addr.getOffset(), (uint4)result.type->getSize()}, emit);
-    if (read <= 0 && read != READ_PAST_BRANCH) continue;
-    FuncProto *proto = new FuncProto();
-    proto->setInternal(session->arch->getModel(call->getModelName()), session->arch->types->getTypeVoid());
-    PrototypePieces pieces;
-    call->getPieces(pieces);
-    pieces.outtype = result.type;
-    proto->setPieces(pieces);
-    proto->setInputLock(call->isInputLocked());
-    proto->setDotdotdot(call->isDotdotdot());
-    proto->setNoReturn(call->isNoReturn());
-    fd->getOverride().insertProtoOverride(call->getOp()->getAddr(), proto);
-    changed = true;
-  }
-  return changed;
 }
 
 // Has each return of `fd` pass the low `bytes` of what it held for `trial`, which are at `low`, as
@@ -3643,18 +3601,15 @@ void rd_callers(RdSession *session, uint64_t function, const uint64_t *calls, si
   session->other_callers = others;
 }
 
-// Whether the code after one of the calls rd_callers gave for the function at `function`, last
-// decompiled as returning nothing, reads the result register, without decompiling it. Its next
-// decompilation reads none of them again.
+// Whether the code after one of the calls rd_callers gave for the function at `function` reads
+// the result register, without decompiling it. Its next decompilation reads none of them again.
 int rd_callers_read(RdSession *session, uint64_t function) {
   bool read = false;
   guarded(nullptr, 0, [&] {
     for (type_metatype kind : {TYPE_INT, TYPE_FLOAT}) {
       VarnodeData result;
       bool whole;
-      if (read || !result_register(session->arch, kind, result, whole)) continue;
-      int4 bytes = bytes_callers_read(session, function, result, whole ? 1 : (int4)result.size);
-      read = bytes > 0 || (bytes == READ_PAST_BRANCH && session->dropped.count(function) != 0);
+      read = read || (result_register(session->arch, kind, result, whole) && bytes_callers_read(session, function, result, whole ? 1 : (int4)result.size) > 0);
     }
   });
   return read;
@@ -3669,9 +3624,9 @@ int rd_callers_ignore(RdSession *session, uint64_t function) {
     bool whole;
     auto left = session->left_to_callers.find(function);
     if (left == session->left_to_callers.end() || !result_register(session->arch, TYPE_INT, result, whole)) return;
-    bool prints = left->second;
+    bool hardly = left->second;
     session->left_to_callers.erase(left);
-    ignore = callers_ignore(session, function, result, prints);
+    ignore = callers_ignore(session, function, result, hardly);
   });
   return ignore;
 }
@@ -4884,7 +4839,6 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
   bool inlined = false;
   session->result_from_callers = false;
   session->ignored_result.type = nullptr;
-  session->dropped.erase(addr);
   session->arch->result_at = Address();
   bool ok = guarded(err, errlen, [&] {
     fd = session->function(addr);
@@ -4951,8 +4905,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     }
 
     bool narrowed = narrow_parameters(session, fd);
-    bool given_back = reads_dropped(session, fd);
-    if (follow_formats(session, fd) || narrowed || given_back) {
+    if (follow_formats(session, fd) || narrowed) {
       arch->clearAnalysis(fd);
       root->reset(*fd);
       if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
