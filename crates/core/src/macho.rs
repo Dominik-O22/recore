@@ -284,6 +284,7 @@ pub fn load(name: String, file: &[u8]) -> Result<Image> {
         sections,
         zero_filled,
         import_slots,
+        own_slots: Vec::new(),
         exports,
         symbol_names,
         claimed_functions: Vec::new(),

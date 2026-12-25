@@ -1127,6 +1127,8 @@ struct RdSession {
   // Imported functions have no code in the image, so each gets a made-up address outside it.
   uint64_t next_external = 0;  // set once the address space is known
   map<string, uint64_t> externals;  // import name to its made-up address
+  // The operations that p-code names for a `lock` prefix, which touch no register.
+  set<uintb> lock_prefixes;
   map<uint64_t, uint64_t> slots;    // GOT slot to the made-up address of its import
 
   ~RdSession() {
@@ -2187,6 +2189,10 @@ RdSession *rd_session_new(const char *spec_dir, const char *language, const RdSe
     session->image = new SectionImage(language, sections, count);
     session->arch = new SectionArchitecture(session->image, &session->messages);
     session->arch->init(session->store);
+    vector<string> operations;
+    session->arch->translate->getUserOpNames(operations);
+    for (size_t i = 0; i < operations.size(); ++i)
+      if (operations[i] == "LOCK" || operations[i] == "UNLOCK") session->lock_prefixes.insert(i);
     session->arch->start_types = [session](Funcdata &fd) {
       drop_leftover(session, fd);
       type_kernel_values(session, fd);
@@ -2927,17 +2933,17 @@ struct ReadOn {
 
 // How many of the low bytes of `result` the code at `from` reads of what a call left there, 0 where
 // it reads none, or UNDECIDED. It follows the code over jumps, into the functions it calls and out
-// again, and stops at the first read of the register and once all of it was written. An import
-// overwrites it, as the convention says, but a function of the program need not: a compiler that sees
-// both keeps a value in a register that the callee leaves alone, or passes an argument in one the
-// convention does not name. Where the convention passes an argument in the register, the next call or
-// jump to another function may read it and leaves the call undecided. So do a system call there, a
-// return, which may pass the result on, a read once a part was overwritten, bytes that do not decode
-// and the end of `steps`, the instructions it may still read. Where a branch goes is added to
-// `branches`. A read counts where what was read reaches a register, memory, a branch or a call: an
-// address worked out from the register and used for nothing, as a long `NOP` does, is no read. A push
-// leaves the call undecided: compilers push a register to keep the stack aligned for the arguments of
-// the next call as often as to pass it. In a function called in 64-bit code it only does the former.
+// again, and stops at the first read of the register and once all of it was written. An import and a
+// function called through a pointer overwrite it, as the convention says, but one called directly need
+// not: a compiler that sees both keeps a value in a register that the callee leaves alone, or passes an
+// argument in one the convention does not name. Where the convention passes an argument in the
+// register, the next call or jump to another function may read it and leaves the call undecided. So do
+// a return, which may pass the result on, an operation the p-code only names, as a system call is, a
+// read once a part was overwritten, bytes that do not decode and the end of `steps`, the instructions
+// it may still read. Where a branch goes is added to `branches`. A read counts where what was read
+// reaches a register, memory, a branch or a call: an address worked out from the register and used for
+// nothing, as a long `NOP` does, is no read. A push leaves the call undecided: compilers push a register
+// to keep the stack aligned as often as to pass it or to have it back later.
 static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &result, CollectPcode &emit, int4 &steps, vector<ReadOn> &branches) {
   const Translate *translate = session->arch->translate;
   AddrSpace *unique = translate->getUniqueSpace();
@@ -2947,24 +2953,24 @@ static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &
   const auto &entries = session->image->entries;
   // Temporaries of an instruction that hold something of the result, with how many of its bytes.
   vector<pair<uintb, int4>> holding;
-  // How many instructions of a function it was called or jumped to were read, or -1 in any other code.
-  int4 entered = -1;
+  // Whether `from` is the entry of a function that was called or jumped to.
+  bool entered = false;
   while (steps-- > 0) {
     // Code that runs on into another function, past no branch, follows a call that never comes
     // back, whatever recore's analysis made of the callee. The next function's code says nothing
     // of the result.
-    if (entered != 0 && entries.count(from.at) != 0) return from.jumped ? UNDECIDED : 0;
+    if (!entered && entries.count(from.at) != 0) return from.jumped || !from.returns.empty() ? UNDECIDED : 0;
     emit.clear();
     uint64_t next;
     try {
       next = from.at + translate->oneInstruction(emit, session->address(from.at));
+    } catch (const DataUnavailError &) {
+      return entered && !argument ? 0 : UNDECIDED;  // the made-up address of an import holds no code
     } catch (const LowlevelError &) {
-      return entered == 0 ? 0 : UNDECIDED;  // an import has no code here
+      return UNDECIDED;
     }
     from.at = next;
-    // The stub of an import: a jump through its slot, if after a landing pad.
-    const bool stub = entered == 0 || (entered == 1 && emit.ops.size() == 1);
-    if (entered >= 0) ++entered;
+    entered = false;
     holding.clear();
     uint8_t written = 0;
     bool pushes = pointer != nullptr && any_of(emit.ops.begin(), emit.ops.end(), [&](const CollectPcode::Op &op) {
@@ -2989,30 +2995,28 @@ static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &
         }
       }
       if (reads) {
-        const bool aligns = !from.returns.empty() && !argument && session->arch->types->getSizeOfPointer() == 8;
-        if (op.code == CPUI_STORE && pushes && !aligns) return UNDECIDED;
-        if (op.code != CPUI_STORE || !pushes) {
-          if (!op.has_output || op.output.space != unique) return from.returns.empty() && left == bytes_in(result, result) ? read : UNDECIDED;
-          holding.push_back({op.output.offset, read});
-        }
+        if (op.code == CPUI_STORE && pushes) return UNDECIDED;
+        if (!op.has_output || op.output.space != unique) return from.returns.empty() && from.left == bytes_in(result, result) ? read : UNDECIDED;
+        holding.push_back({op.output.offset, read});
       }
       if (op.has_output) written |= bytes_in(result, op.output);
-      if ((from.left & ~written) == 0) return 0;
+      const bool gone = (from.left & ~written) == 0;
       switch (op.code) {
         case CPUI_CALLIND:
-          return argument ? UNDECIDED : 0;
+          return gone || !argument ? 0 : UNDECIDED;
         case CPUI_CALLOTHER:
-          if (argument) return UNDECIDED;
+          if (!gone && session->lock_prefixes.count(emit.inputs[op.first].offset) == 0) return UNDECIDED;
           break;
         case CPUI_CALL:
+          if (gone) return 0;
           if (argument) return UNDECIDED;
           from.returns.push_back(from.at);
           from.at = session->offset(emit.inputs[op.first].getAddr());
-          entered = 0;
-          moved = true;
+          entered = moved = true;
           break;
         case CPUI_BRANCH:
         case CPUI_CBRANCH: {
+          if (gone) return 0;
           const VarnodeData &target = emit.inputs[op.first];
           if (target.space->getType() == IPTR_CONSTANT) return UNDECIDED;  // within the instruction
           ReadOn there = from;
@@ -3025,24 +3029,30 @@ static int4 bytes_read_from(RdSession *session, ReadOn from, const VarnodeData &
           }
           from = there;
           written = 0;
-          entered = !argument && entries.count(from.at) != 0 ? 0 : -1;
+          entered = !argument && entries.count(from.at) != 0;
           moved = true;
           break;
         }
         case CPUI_RETURN:
+          if (gone) return 0;
           if (from.returns.empty()) return UNDECIDED;
           from.at = from.returns.back();
           from.returns.pop_back();
-          entered = -1;
           moved = true;
           break;
-        case CPUI_BRANCHIND:
-          return stub && !argument ? 0 : UNDECIDED;
+        case CPUI_BRANCHIND: {
+          // The stub of an import jumps through its slot.
+          bool stub = any_of(emit.inputs.begin(), emit.inputs.end(), [&](const VarnodeData &input) {
+            return input.space == session->arch->getDefaultDataSpace() && session->slots.count(session->offset(input.getAddr())) != 0;
+          });
+          return gone || (stub && !argument) ? 0 : UNDECIDED;
+        }
         default:
           break;
       }
     }
     from.left &= ~written;
+    if (from.left == 0) return 0;
   }
   return UNDECIDED;
 }

@@ -226,11 +226,10 @@ pub fn returning_callers(program: &Program, entry: u64) -> Callers {
     let mut next = 0;
     while let Some(&function) = reached.get(next) {
         next += 1;
-        // A shared library may call a function it exports as it does an import, so that another's of
-        // that name can take its place.
-        let exported = program.image.symbol_names.get(&function).filter(|_| program.image.exports.contains(&function));
-        let by_name = exported.into_iter().flat_map(|name| program.image.import_slots.iter().filter(move |&(_, import)| import == name)).flat_map(|(&slot, _)| program.call_indices_to(slot));
-        let mut sites: Vec<usize> = program.call_indices_to(function).iter().chain(by_name).copied().collect();
+        // A shared library may call its own function as it does an import: see `Image::own_slots`.
+        let slots = &program.image.own_slots;
+        let own = slots[slots.partition_point(|slot| slot.0 < function)..].iter().take_while(|slot| slot.0 == function).flat_map(|&(_, slot)| program.call_indices_to(slot));
+        let mut sites: Vec<usize> = program.call_indices_to(function).iter().chain(own).copied().collect();
         sites.sort_unstable();
         let room = CALLER_SAMPLE - callers.calls.len();
         if next > 1 && sites.len() > room {
