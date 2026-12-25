@@ -99,6 +99,30 @@ impl<const BITS: u32, const WINDOWS: bool> Arch for X86<BITS, WINDOWS> {
         }
     }
 
+    fn formed_addresses(image: &Image) -> Vec<u64> {
+        let mut formed = Vec::new();
+        if BITS == 32 {
+            return formed;
+        }
+        for section in image.sections.iter().filter(|section| section.executable) {
+            for (at, bytes) in section.data.windows(7).enumerate() {
+                // `lea reg, [rip+disp]`
+                if bytes[1] == 0x8D && bytes[0] & 0xFB == 0x48 && bytes[2] & 0xC7 == 0x05 {
+                    let offset = i32::from_le_bytes(bytes[3..].try_into().unwrap());
+                    formed.push((section.addr + at as u64 + 7).wrapping_add_signed(offset.into()));
+                }
+                // `[base + index*4 + disp]` and `[base + index + disp]`, with the image's base in
+                // `base`: how MSVC reads its tables.
+                if WINDOWS && bytes[0] & 0xC7 == 0x84 && matches!(bytes[1] >> 6, 0 | 2) {
+                    formed.push(image.base.wrapping_add(u32::from_le_bytes(bytes[2..6].try_into().unwrap()).into()));
+                }
+            }
+        }
+        formed.sort_unstable();
+        formed.dedup();
+        formed
+    }
+
     fn based_data_address(insn: &Instruction, state: &State) -> Option<(u64, u64)> {
         state.based_address(insn)
     }

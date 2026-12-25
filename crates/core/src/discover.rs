@@ -4,6 +4,7 @@
 //! when present. Follows calls and jumps, takes `lea`-computed code addresses as entry points,
 //! then fills the gaps that nothing referenced.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -333,6 +334,34 @@ enum Evidence {
     Sure,
 }
 
+/// Where a pass ends the tables that the code reads without a bounds check.
+enum TableEnds<'a> {
+    /// A first pass guesses: at the next of the [`Arch::formed_addresses`], found when first
+    /// needed. Where it reads every table to the length it learns in the end, no other pass is
+    /// needed.
+    Guessed(&'a OnceCell<Vec<u64>>),
+    /// The entry count of each table address, learned from an earlier pass.
+    Learned(FxHashMap<u64, usize>),
+}
+
+/// A table that a first pass read without a bounds check.
+struct Guess {
+    address: u64,
+    entry_size: u64,
+    /// How many entries were plausible.
+    plausible: usize,
+    /// How many of them it was cut to, if any address ends it.
+    cut: Option<usize>,
+}
+
+/// How many entries a table of `plausible` ones has when the first of `addresses`, sorted, after
+/// it ends it: tables are laid out back to back.
+fn length_before_next(addresses: &[u64], table: u64, entry_size: u64, plausible: usize) -> Option<usize> {
+    let next = addresses.get(addresses.partition_point(|&addr| addr <= table))?;
+    let length = ((next - table) / entry_size) as usize;
+    (length <= plausible).then_some(length)
+}
+
 struct Explorer<'a, A: Arch> {
     image: &'a Image,
     regions: Vec<Region<'a>>,
@@ -364,8 +393,9 @@ struct Explorer<'a, A: Arch> {
     pointer_slots: &'a FxHashMap<u64, u64>,
     /// Every value a relocation stores, for telling addresses from look-alike constants.
     pointer_values: &'a FxHashSet<u64>,
-    /// Entry counts of tables that have no bounds check, learned from an earlier pass.
-    known_lengths: FxHashMap<u64, usize>,
+    table_ends: TableEnds<'a>,
+    /// Every table that a first pass read without a bounds check.
+    guesses: Vec<Guess>,
     /// `[start, end)` ranges from `.eh_frame`. Nothing strictly inside one becomes an entry point.
     frames: &'a [(u64, u64)],
     /// The sized symbols of [`Image::symbol_extents`] in function sections, sorted.
@@ -378,12 +408,12 @@ struct Explorer<'a, A: Arch> {
     /// The gap search comes to them one after the other, and each holds as the gap did, so
     /// the gap is decoded once and not once for each.
     tiled: Vec<u64>,
-    /// Whether what this pass finds will be reported. A first pass that has learned a table's
-    /// length is followed by a second, and only its lengths are read: from then on it stops
-    /// recording references and what is referenced, which decide nothing while exploring.
+    /// Whether what this pass finds will be reported. A first pass that has learned the length of
+    /// a table it did not cut is followed by a second, and only its lengths are read: from then on
+    /// it stops recording references and what is referenced, which decide nothing while exploring.
     recording: bool,
-    /// How many tables without a bounds check a first pass has resolved.
-    unbounded: u32,
+    /// How many tables without a bounds check a first pass has read and not cut.
+    uncut: u32,
     /// `[start, end)` of the literals the code reads, in no order.
     literals: Vec<(u64, u64)>,
     /// See [`Discovery::register_calls`].
@@ -714,9 +744,11 @@ impl<'a, A: Arch> Explorer<'a, A> {
                         let resolved = A::resolve_table(&state, self.image, self.pointer_slots, insn, &|target| {
                             self.is_case_target(jump, target)
                         }, &|target| self.is_case_code(target));
-                        let resolved = resolved.map(|table| self.apply_known_length(table));
                         match resolved {
-                            Some(table) => self.accept_table(jump, table, A::after_jump(state, insn), trusted, speculative),
+                            Some(table) => {
+                                let table = self.end_table(table);
+                                self.accept_table(jump, table, A::after_jump(state, insn), trusted, speculative);
+                            }
                             None => {
                                 self.unresolved.insert(jump);
                                 self.regions[index].unresolved_near[offset / RETRY_REACH as usize] = true;
@@ -814,9 +846,22 @@ impl<'a, A: Arch> Explorer<'a, A> {
         }
     }
 
-    /// Cuts a table without a bounds check to the length an earlier pass worked out for it.
-    fn apply_known_length(&self, mut table: Table) -> Table {
-        if let (false, Some(&length)) = (table.bounded, self.known_lengths.get(&table.address)) {
+    /// Cuts a table without a bounds check to the length an earlier pass worked out for it, or
+    /// to the one a first pass guesses.
+    fn end_table(&mut self, mut table: Table) -> Table {
+        if table.bounded {
+            return table;
+        }
+        let length = match &self.table_ends {
+            TableEnds::Learned(lengths) => lengths.get(&table.address).copied(),
+            TableEnds::Guessed(formed) => {
+                let (address, entry_size, plausible) = (table.address, table.entry_size, table.entries.len());
+                let cut = length_before_next(formed.get_or_init(|| A::formed_addresses(self.image)), address, entry_size, plausible);
+                self.guesses.push(Guess { address, entry_size, plausible, cut });
+                cut
+            }
+        };
+        if let Some(length) = length {
             table.entries.truncate(length);
             table.bounded = true;
             // What a read without a bound ran on into is no table after all. The end stays where
@@ -836,18 +881,13 @@ impl<'a, A: Arch> Explorer<'a, A> {
         data_refs
     }
 
-    /// The length of each table that has no bounds check but is followed by another data
-    /// address the code refers to. Tables are laid out back to back, so that address ends it.
+    /// The length of each table that a first pass read without a bounds check and that another
+    /// data address the code refers to follows.
     fn learned_lengths(&self) -> FxHashMap<u64, usize> {
         let data_refs = self.sorted_data_refs();
-        self.tables
+        self.guesses
             .iter()
-            .filter(|(_, table)| !table.bounded)
-            .filter_map(|(_, table)| {
-                let next = data_refs.get(data_refs.partition_point(|&addr| addr <= table.address))?;
-                let length = ((next - table.address) / table.entry_size) as usize;
-                (length <= table.entries.len()).then_some((table.address, length))
-            })
+            .filter_map(|guess| Some((guess.address, length_before_next(&data_refs, guess.address, guess.entry_size, guess.plausible)?)))
             .collect()
     }
 
@@ -878,15 +918,15 @@ impl<'a, A: Arch> Explorer<'a, A> {
             // the code.
             self.data_ref_sites.push((jump, table.address, true));
         }
-        let first_pass = self.known_lengths.is_empty();
-        let unbounded = !table.bounded;
+        let uncut = !table.bounded && matches!(self.table_ends, TableEnds::Guessed(_));
         self.tables.push((jump, table));
         // A length learned now is still learned when the pass ends: data addresses only get
         // closer to a table. Asking sorts all of them, so it is asked ever more rarely.
-        if self.recording && first_pass && unbounded {
-            self.unbounded += 1;
-            if self.unbounded.is_power_of_two() && !self.learned_lengths().is_empty() {
-                self.recording = false;
+        if self.recording && uncut {
+            self.uncut += 1;
+            if self.uncut.is_power_of_two() {
+                let lengths = self.learned_lengths();
+                self.recording = !self.guesses.iter().any(|guess| guess.cut.is_none() && lengths.contains_key(&guess.address));
             }
         }
     }
@@ -909,7 +949,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                         self.is_case_target(jump, target)
                     }, &|target| self.is_case_code(target));
                     if let Some(table) = resolved {
-                        let table = self.apply_known_length(table);
+                        let table = self.end_table(table);
                         self.accept_table(jump, table, A::after_jump(state, &insn), true, false);
                     }
                     return;
@@ -1755,24 +1795,26 @@ pub fn symbol_holding(symbols: &[(u64, u64)], addr: u64) -> Option<(u64, u64)> {
 /// `symbols` are the sized symbols of [`Image::symbol_extents`] in function sections, sorted.
 pub fn discover<A: Arch>(image: &Image, frames: &[(u64, u64)], symbols: &[(u64, u64)]) -> Discovery {
     // A table with no bounds check is read until something implausible, which can run into the
-    // next table and send decoding to addresses that are not code. The first pass learns where
-    // such tables really end; the second starts clean with that knowledge.
+    // next table and send decoding to addresses that are not code. The first pass guesses where
+    // such tables end and learns where they really do; where a guess was wrong, a second starts
+    // clean with that knowledge.
     let _phase = phase::scope("discover");
     let pointers = {
         let _phase = phase::scope("discover/pointers");
         Pointers::new(image)
     };
-    // A first pass that learns a length stops recording what only a last pass has to report.
+    let formed = OnceCell::new();
     let run = |rejected: &FxHashSet<u64>| {
-        let first = explore::<A>(image, frames, symbols, &pointers, FxHashMap::default(), rejected.clone());
+        let first = explore::<A>(image, frames, symbols, &pointers, TableEnds::Guessed(&formed), rejected.clone());
         let lengths = first.learned_lengths();
-        debug_assert!(first.recording || !lengths.is_empty());
-        if lengths.is_empty() {
+        let right = first.guesses.iter().all(|guess| guess.cut == lengths.get(&guess.address).copied());
+        debug_assert!(first.recording || !right);
+        if right {
             first
         } else {
             // Its maps of the code are as large as the second pass's.
             drop(first);
-            explore::<A>(image, frames, symbols, &pointers, lengths, rejected.clone())
+            explore::<A>(image, frames, symbols, &pointers, TableEnds::Learned(lengths), rejected.clone())
         }
     };
     let mut explorer = run(&FxHashSet::default());
@@ -1883,7 +1925,7 @@ fn initial_flags(marked: &[(u64, u64)], symbols: &[(u64, u64)], section: &Sectio
     flags
 }
 
-fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a [(u64, u64)], pointers: &'a Pointers, known_lengths: FxHashMap<u64, usize>, rejected: FxHashSet<u64>) -> Explorer<'a, A> {
+fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a [(u64, u64)], pointers: &'a Pointers, table_ends: TableEnds<'a>, rejected: FxHashSet<u64>) -> Explorer<'a, A> {
     // The replacement code a kernel keeps among its code never runs where it lies: it is data here.
     let marked: std::borrow::Cow<[(u64, u64)]> = if image.replacement_code.is_empty() {
         std::borrow::Cow::Borrowed(&image.marked_data)
@@ -1924,12 +1966,13 @@ fn explore<'a, A: Arch>(image: &'a Image, frames: &'a [(u64, u64)], symbols: &'a
         uncertain_ref_sites: Vec::new(),
         pointer_slots: &pointers.slots,
         pointer_values: &pointers.values,
-        known_lengths,
+        table_ends,
+        guesses: Vec::new(),
         frames,
         symbols,
         clock: 0,
         recording: true,
-        unbounded: 0,
+        uncut: 0,
         literals: Vec::new(),
         register_calls: FxHashMap::default(),
         calls: Vec::new(),

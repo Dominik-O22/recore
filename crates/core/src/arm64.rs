@@ -649,6 +649,29 @@ impl Arch for Arm64 {
         }
     }
 
+    /// Of `adr`, and of `adrp` with each `add` to its register, up to where the register is
+    /// written again.
+    fn formed_addresses(image: &Image) -> Vec<u64> {
+        let mut formed = Vec::new();
+        for section in image.sections.iter().filter(|section| section.executable) {
+            let mut pages = [None; 32];
+            for (at, word) in section.data.chunks_exact(4).enumerate() {
+                let insn = Insn { word: u32::from_le_bytes(word.try_into().unwrap()), addr: section.addr + 4 * at as u64 };
+                let mut page = None;
+                match insn.pc_relative() {
+                    Some((true, address)) => page = Some(address),
+                    Some((false, address)) => formed.push(address),
+                    None => formed.extend(insn.add_immediate().zip(pages[insn.rn()]).map(|(immediate, page)| u64::wrapping_add(page, immediate))),
+                }
+                // Most forms write the register in the low bits. One that does not only ends a guess.
+                pages[(insn.word & 31) as usize] = page;
+            }
+        }
+        formed.sort_unstable();
+        formed.dedup();
+        formed
+    }
+
     /// `adr` forms the address of any byte, but only one on a word can be code.
     fn code_pointer(_: &Image, target: u64) -> bool {
         target.is_multiple_of(4)
