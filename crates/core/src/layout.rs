@@ -454,6 +454,8 @@ impl Layout {
             claimed_functions: Vec::new(),
             frames: Vec::new(),
             relative_targets: Vec::new(),
+            got: None,
+            position_independent: false,
             relocations_stripped: false,
             version_resource: None,
             // An 8051 reads its constants and its switch tables from the code space, a Cortex-M

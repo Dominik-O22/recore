@@ -70,6 +70,18 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   that register's trial active, so the function returns a value in the same decompilation.
   Upstream has no way to take what the callers show. Marked with `recore:` comments.
 
+- `cpp/architecture.hh`, `cpp/printc.hh` and `cpp/printc.cc`, `Architecture::isLeftOut`: a
+  virtual method, which says no in the engine, that `PrintC::skipUnnamed` and
+  `PrintC::pushPartialSymbol` ask of each struct or union on the way to a member. The three
+  places that printed a bitfield behind a pointer share `PrintC::pushBitField`, which asks too. `crates/decomp`
+  leaves the unnamed ones out, as C does: `regs->user_regs.regs[5]`, not
+  `(regs->anon_0).user_regs.regs[5]`. Marked with `recore:` comments.
+
+- `cpp/architecture.hh` and `cpp/printc.cc`, `Architecture::argumentNames`: a virtual method,
+  which names nothing in the engine, that `PrintC::opCall` asks for a name to print as a comment
+  in front of each argument of a call. `crates/decomp` names the numbers a call passes to a
+  function whose prototype has names. Marked with `recore:` comments.
+
 - `cpp/funcdata_varnode.cc`, `Funcdata::onlyOpUse`: a value that reaches one of the function's
   returns is still taken for what it returns when a call that never returns, to a function
   whose prototype is not locked, also reads it. Upstream counts any call that reads the value
@@ -146,6 +158,11 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   struct is loaded and stored back through one pointer, the load and the store share the operations
   that compute it. Upstream frees them for the load and then reads them for the store. Marked with a
   `recore:` comment.
+
+- `cpp/merge.hh` and `cpp/merge.cc`, `Merge::mergeOp`: after each input it trims, it first tests the
+  pair of variables that intersected before, in the new method `mergeTestOp`. Upstream tests every
+  pair again, which takes the cube of the number of inputs for a join of hundreds. The result is the
+  same. Marked with a `recore:` comment.
 
 - `languages/cip-51.sla`: built from `slaspec/`, upstream's `cip-51.slaspec` and
   `8051_main.sinc` with six changes, each marked with a `recore:` comment. To rebuild, run

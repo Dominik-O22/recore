@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
@@ -16,6 +17,13 @@ use recore_decomp::{Flow, Instruction, Local, StructReport};
 
 /// How long the decompiler process gets for a request that is not a decompilation.
 pub const QUICK: Duration = Duration::from_secs(30);
+
+/// How long a request goes on beginning decompilations, unless it gives one of them longer. Then
+/// it answers with what it has and says what is missing.
+pub const REQUEST: Duration = Duration::from_secs(60);
+
+/// Functions of a binary whose C is kept for its later parts: as many as one answer cuts.
+const TEXTS: usize = 8;
 
 /// Binaries kept at once. Each holds its analysis and a decompiler process.
 const KEPT: usize = 8;
@@ -44,6 +52,29 @@ pub struct Binary {
     /// The objects of a kernel image that hold functions, and the struct each is, read from its
     /// BTF when first asked for.
     objects: std::cell::OnceCell<recore_decomp::btf::Objects>,
+    parts: Parts,
+    /// The callees left out of the kept answer given last: see [`Binary::callees_left`].
+    kept_left: Option<usize>,
+}
+
+/// What the functions asked for last came out as, for the later parts of one too long for one
+/// answer. Decompiled again it can come out otherwise, and then the parts would not join. An
+/// edit ends them.
+#[derive(Default)]
+struct Parts {
+    c_text: Vec<Made<Text>>,
+    /// Without the names of parameters in front of arguments.
+    unnamed: Vec<Made<Text>>,
+    addressed: Vec<Made<Rc<String>>>,
+    flow: Vec<Made<Rc<Flow>>>,
+}
+
+type Text = (FunctionRecord, Rc<String>);
+
+struct Made<T> {
+    addr: u64,
+    what: T,
+    callees_left: usize,
 }
 
 /// The decompiler process for the binary at `path`, started now or by its first request.
@@ -82,7 +113,7 @@ impl Binary {
         let program = Program::new(image, analysis);
         // What loading freed would otherwise be held while queries are answered.
         recore_decomp::give_back_freed_memory();
-        Ok(Binary { key, stamp, program, edits, edits_file, edits_stamp, found_names, analysis_ms, worker, objects: std::cell::OnceCell::new() })
+        Ok(Binary { key, stamp, program, edits, edits_file, edits_stamp, found_names, analysis_ms, worker, objects: std::cell::OnceCell::new(), parts: Parts::default(), kept_left: None })
     }
 
     /// Changes the binary's edits as saved now, which may hold edits another process saved since
@@ -114,6 +145,7 @@ impl Binary {
             return;
         }
         self.edits = edits;
+        self.parts = Parts::default();
         for (function, found) in self.program.analysis.functions.iter_mut().zip(&self.found_names) {
             function.name.clone_from(found);
         }
@@ -148,11 +180,48 @@ impl Binary {
         self.worker.register(name, QUICK).map_err(anyhow::Error::msg)
     }
 
+    /// Lets the request under way go on beginning decompilations for `time` from now.
+    pub fn give(&mut self, time: Duration) {
+        self.kept_left = None;
+        // A time past the end of the clock is no limit.
+        self.worker.until(Instant::now().checked_add(time));
+    }
+
+    /// Whether the request has had its time, and begins no more decompilations.
+    pub fn out_of_time(&self) -> bool {
+        self.worker.out_of_time()
+    }
+
+    /// What to say of the last function decompiled if the request had no time for all the
+    /// functions it calls, which then come first when it is asked for again.
+    pub fn callees_left(&self) -> Option<String> {
+        let left = self.kept_left.unwrap_or(self.worker.callees_left());
+        (left > 0).then(|| format!("the request ran out of time before {left} of the functions this one calls were decompiled, so a call to one of them may show other arguments than it takes; asked for again from its start, it gets further"))
+    }
+
     /// Gives the decompiler process the calls to the function at `addr`, from this binary's
     /// index of them, before it decompiles the function: see [`Worker::callers`].
     fn give_callers(&mut self, addr: u64) {
         let program = &self.program;
         self.worker.callers(addr, || returning_callers(program, addr));
+    }
+
+    /// What `make` makes of the function at `addr`. A `later` part comes from what the first was
+    /// made from, if that is still kept: `kept` holds the last `most`.
+    fn part<T: Clone, E>(&mut self, kept: fn(&mut Parts) -> &mut Vec<Made<T>>, most: usize, addr: u64, later: bool, make: impl FnOnce(&mut Worker) -> Result<T, E>) -> Result<T, E> {
+        let made = kept(&mut self.parts);
+        if let Some(made) = made.iter().find(|made| later && made.addr == addr) {
+            self.kept_left = Some(made.callees_left);
+            return Ok(made.what.clone());
+        }
+        self.kept_left = None;
+        made.retain(|made| made.addr != addr);
+        self.give_callers(addr);
+        let what = make(&mut self.worker)?;
+        let made = kept(&mut self.parts);
+        made.insert(0, Made { addr, what: what.clone(), callees_left: self.worker.callees_left() });
+        made.truncate(most);
+        Ok(what)
     }
 
     /// The data flow of the function at `addr`, which costs one decompilation.
@@ -161,10 +230,16 @@ impl Binary {
         self.worker.flow(addr, timeout).map_err(anyhow::Error::msg)
     }
 
-    /// The C of the function at `addr` with the address of its instruction before each line.
-    pub fn addressed(&mut self, addr: u64, timeout: Duration) -> Result<String> {
-        self.give_callers(addr);
-        self.worker.addressed(addr, timeout).map_err(anyhow::Error::msg)
+    /// As [`Binary::flow`], for an answer that may be a `later` part.
+    pub fn flow_part(&mut self, addr: u64, timeout: Duration, later: bool) -> Result<Rc<Flow>> {
+        // The flow of a long function takes tens of megabytes.
+        self.part(|parts| &mut parts.flow, 1, addr, later, |worker| worker.flow(addr, timeout).map(Rc::new).map_err(anyhow::Error::msg))
+    }
+
+    /// The C of the function at `addr` with the address of its instruction before each line, for
+    /// an answer that may be a `later` part.
+    pub fn addressed(&mut self, addr: u64, timeout: Duration, later: bool) -> Result<Rc<String>> {
+        self.part(|parts| &mut parts.addressed, TEXTS, addr, later, |worker| worker.addressed(addr, timeout).map(Rc::new).map_err(anyhow::Error::msg))
     }
 
     /// The variables of the function at `addr`, which costs one decompilation.
@@ -200,10 +275,27 @@ impl Binary {
     }
 
     /// Decompiles the function at `addr` in the child process. A crash or a function that runs
-    /// past `timeout` costs that child and is reported in the record.
-    pub fn decompile(&mut self, addr: u64, timeout: Duration) -> (FunctionRecord, Option<String>) {
-        self.give_callers(addr);
-        self.worker.decompile(addr, timeout)
+    /// past `timeout` costs that child and is reported in the record. The answer may be a `later`
+    /// part.
+    pub fn decompile(&mut self, addr: u64, timeout: Duration, later: bool) -> (FunctionRecord, Option<Rc<String>>) {
+        self.text(|parts| &mut parts.c_text, Worker::decompile, addr, timeout, later)
+    }
+
+    /// As [`Binary::decompile`], without the names of parameters in front of arguments, to
+    /// compare with the C of another build.
+    pub fn decompile_unnamed(&mut self, addr: u64, timeout: Duration, later: bool) -> (FunctionRecord, Option<Rc<String>>) {
+        self.text(|parts| &mut parts.unnamed, Worker::decompile_unnamed, addr, timeout, later)
+    }
+
+    fn text(&mut self, kept: fn(&mut Parts) -> &mut Vec<Made<Text>>, decompile: fn(&mut Worker, u64, Duration) -> (FunctionRecord, Option<String>), addr: u64, timeout: Duration, later: bool) -> (FunctionRecord, Option<Rc<String>>) {
+        let made = self.part(kept, TEXTS, addr, later, |worker| match decompile(worker, addr, timeout) {
+            (record, Some(c_text)) => Ok((record, Rc::new(c_text))),
+            (record, None) => Err(Box::new(record)),
+        });
+        match made {
+            Ok((record, c_text)) => (record, Some(c_text)),
+            Err(record) => (*record, None),
+        }
     }
 }
 
@@ -241,6 +333,7 @@ impl Cache {
         self.binaries.truncate(KEPT);
         let binary = &mut self.binaries[0];
         binary.refresh()?;
+        binary.give(REQUEST);
         Ok(binary)
     }
 
