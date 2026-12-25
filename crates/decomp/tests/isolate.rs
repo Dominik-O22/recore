@@ -1,12 +1,13 @@
 //! Workers as the parent sees them: results, a function that takes too long, a child that dies.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use recore_decomp::isolate::{FunctionRecord, Options, Status, Worker};
+use recore_decomp::isolate::{FunctionRecord, Options, Status, Worker, returning_callers};
 
 /// The runner itself is the binary to decompile, so the tests need no corpus.
 const RUNNER: &str = env!("CARGO_BIN_EXE_recore-decompile");
@@ -55,68 +56,38 @@ fn a_dying_child_is_reported_as_a_crash() {
     assert_eq!(record.crashed, [0x1000]);
 }
 
-/// What a function's C comes to can depend on those its child decompiled before it, so the child
-/// that takes over from a lost one is asked for them again, but not for the one that hung.
+/// A function is decompiled knowing what its callees take, so the child that takes over from a lost one
+/// learns them again, but not the one that hung.
 #[test]
-fn a_replay_asks_a_new_child_for_what_the_lost_one_had_done() {
-    let asked = std::env::temp_dir().join(format!("recore-replay-{}", std::process::id()));
+fn a_new_child_learns_the_callees_the_lost_one_knew() {
+    let asked = std::env::temp_dir().join(format!("recore-learn-again-{}", std::process::id()));
     std::fs::write(&asked, "").unwrap();
-    // Stands in for the engine: notes each request, hangs on function 2 and answers any other.
+    // Stands in for the engine: notes each request, hangs on function 3, and has 1 call 2, 3 and 4.
     let record = serde_json::to_string(&FunctionRecord::failed(0, Status::Ok, String::new(), 0.0)).unwrap();
     let script = r#"echo start >> "$0"; echo '"Ready"'; while read -r line; do
-        case "$line" in "") continue ;; *:2}) exec sleep 600 ;; esac
-        echo "$line" >> "$0"; printf '{"Done":{"record":%s,"c_text":null}}\n' "$1"; done"#;
+        [ -n "$line" ] || continue
+        echo "$line" >> "$0"
+        case "$line" in
+            *Callees*) echo '{"Callees":[2,3,4]}' ;;
+            *:3}) exec sleep 600 ;;
+            *) printf '{"Done":{"record":%s,"c_text":null}}\n' "$1" ;;
+        esac; done"#;
     let log = asked.clone();
     let command = move || {
         let mut command = Command::new("sh");
         command.args(["-c", script]).arg(&log).arg(&record);
         command
     };
-    let mut worker = Worker::new(command, Path::new(RUNNER), &Options { callees_first: false, ..Options::default() });
-    let status = |worker: &mut Worker, addr| {
-        let (record, _) = worker.decompile(addr, Duration::from_secs(2));
-        (record.status, record.after_failure)
-    };
-    assert_eq!(status(&mut worker, 1), (Status::Ok, false));
-    assert_eq!(status(&mut worker, 2), (Status::Timeout, false));
-    assert!(worker.lost());
-    worker.replay([1, 2], Duration::from_secs(2));
-    assert!(!worker.lost());
-    assert_eq!(status(&mut worker, 3), (Status::Ok, false));
+    let mut worker = Worker::new(command, Path::new(RUNNER), &Options::default());
+    let (record, _) = worker.decompile(1, Duration::from_secs(2));
+    assert_eq!((record.status, record.without), (Status::Ok, vec![3]));
 
     let requests = std::fs::read_to_string(&asked).unwrap();
     std::fs::remove_file(&asked).unwrap();
-    assert_eq!(requests.lines().collect::<Vec<_>>(), ["start", r#"{"Decompile":1}"#, "start", r#"{"Decompile":1}"#, r#"{"Decompile":3}"#]);
-}
-
-/// A function that hung ahead of its caller can work when it is asked for itself. The child then
-/// knows more than its records say, so it is replaced as a lost one is.
-#[test]
-fn a_child_that_did_a_function_lost_before_is_replaced() {
-    let record = serde_json::to_string(&FunctionRecord::failed(0, Status::Ok, String::new(), 0.0)).unwrap();
-    // Stands in for the engine: 1 calls 2, which hangs when asked for ahead of a caller.
-    let script = r#"echo '"Ready"'; while read -r line; do
-        case "$line" in
-            "") ;;
-            *Callees*:1}) echo '{"Callees":[2]}' ;;
-            *Callees*) echo '{"Callees":[]}' ;;
-            *Parameters*) exec sleep 600 ;;
-            *) printf '{"Done":{"record":%s,"c_text":null}}\n' "$0" ;;
-        esac; done"#;
-    let command = move || {
-        let mut command = Command::new("sh");
-        command.args(["-c", script, &record]);
-        command
-    };
-    let timeout = Duration::from_secs(2);
-    let mut worker = Worker::new(command, Path::new(RUNNER), &Options::default());
-    let (record, _) = worker.decompile(1, timeout);
-    assert_eq!((record.status, record.after_failure, record.without), (Status::Ok, true, vec![2]));
-    worker.replay([1], timeout);
-    assert!(!worker.lost());
-    let (record, _) = worker.decompile(2, timeout);
-    assert_eq!((record.status, record.after_failure, record.without), (Status::Ok, false, vec![2]));
-    assert!(worker.lost());
+    let learns = |function: u64| format!(r#"{{"Parameters":{function}}}"#);
+    let callees = r#"{"Callees":1}"#.to_string();
+    let expected = ["start".into(), callees.clone(), learns(2), learns(3), "start".into(), callees, learns(2), learns(4), r#"{"Decompile":1}"#.into()];
+    assert_eq!(requests.lines().collect::<Vec<_>>(), expected);
 }
 
 /// A new child, which knows no parameters of the callees, can do a function that crashed the last
@@ -197,6 +168,42 @@ fn structs_worker() -> Worker {
         command
     };
     Worker::new(command, &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/structs.elf"), &Options::default())
+}
+
+/// Each function of a program gets the same C whatever a worker decompiled before it: on its own, after
+/// all those at lower addresses, after all those at higher ones, and once more.
+#[test]
+fn the_c_of_a_function_does_not_depend_on_those_decompiled_before_it() {
+    let timeout = Duration::from_secs(60);
+    for name in ["chain.elf", "structs.elf", "structs.exe", "shadow_stack.elf"] {
+        let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
+        let program = recore::program::Program::load(&binary).unwrap();
+        let mut functions: Vec<u64> = program.analysis.functions.iter().filter(|function| function.fragment_of.is_none()).map(|function| function.addr).collect();
+        assert!(functions.len() > 1, "{name}");
+        let command = || {
+            let mut command = Command::new(RUNNER);
+            command.arg("worker").env(recore::edits::DIR_VAR, "/nonexistent");
+            command
+        };
+        let start = || Worker::new(command, &binary, &Options::default());
+        let c_of = |worker: &mut Worker, function: u64| {
+            worker.callers(function, || returning_callers(&program, function));
+            worker.decompile(function, timeout).1.unwrap_or_else(|| panic!("{name} {function:#x}"))
+        };
+        let alone: HashMap<u64, String> = functions.iter().map(|&function| (function, c_of(&mut start(), function))).collect();
+        let mut worker = start();
+        for _ in 0..2 {
+            for &function in &functions {
+                assert_eq!(c_of(&mut worker, function), alone[&function], "{name} {function:#x}");
+            }
+            functions.reverse();
+        }
+        let mut worker = start();
+        functions.reverse();
+        for &function in &functions {
+            assert_eq!(c_of(&mut worker, function), alone[&function], "{name} {function:#x}, from the last to the first");
+        }
+    }
 }
 
 /// Naming a recovered struct and its fields reaches the running child; a struct that grows

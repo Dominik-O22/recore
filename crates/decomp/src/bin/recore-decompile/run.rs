@@ -227,11 +227,6 @@ fn callers_of(path: &Path, functions: &[u64]) -> CallersOf {
     functions.iter().map(|&addr| (addr, returning_callers(&program, addr))).collect()
 }
 
-/// How often a shard makes up for a lost child. Each time costs up to as long as the shard took so
-/// far. One bad function can take two: ahead of a caller and when it is asked for itself. Past the
-/// last, the rest of the shard is marked as decompiled after a loss.
-const REPLAYS: usize = 4;
-
 /// A worker for the binary at `path`, which is this program again.
 fn worker(options: &Options, path: &Path) -> Worker {
     let command = || {
@@ -245,8 +240,7 @@ fn worker(options: &Options, path: &Path) -> Worker {
 
 /// Decompiles `addrs` with `worker`, each given its calls from `callers`. A child that
 /// dies or stalls costs only the function it was working on: that one is recorded as crashed or
-/// timed out. The C of a function can depend on the ones its worker decompiled before it, so the
-/// next child first decompiles those again.
+/// timed out.
 fn run_shard(mut worker: Worker, timeout: Duration, addrs: &[u64], callers: &CallersOf) -> (Vec<FunctionRecord>, Vec<(u64, String)>) {
     for &addr in addrs {
         if let Some(calls) = callers.get(&addr) {
@@ -255,13 +249,7 @@ fn run_shard(mut worker: Worker, timeout: Duration, addrs: &[u64], callers: &Cal
     }
     let mut records = Vec::new();
     let mut c_texts = Vec::new();
-    let mut replays = 0;
     for &addr in addrs {
-        // Before the next function and not after the last, which would be for nothing.
-        if worker.lost() && replays < REPLAYS {
-            replays += 1;
-            worker.replay(records.iter().map(|record: &FunctionRecord| record.addr), timeout);
-        }
         let (record, c_text) = worker.decompile(addr, timeout);
         c_texts.extend(c_text.map(|text| (addr, text)));
         records.push(record);
@@ -362,10 +350,9 @@ pub fn functions(binary: &Path, wanted: &[String], all: bool, jobs: usize, timeo
 mod tests {
     use super::*;
 
-    /// Every third function hangs its child. The first four losses are made up for, so what comes
-    /// after them is marked no more than what came before. What comes after the fifth is marked.
+    /// Every third function hangs its child.
     #[test]
-    fn a_shard_makes_up_for_four_lost_children() {
+    fn a_shard_goes_on_after_each_lost_child_and_says_what_it_went_without() {
         let record = serde_json::to_string(&FunctionRecord::failed(0, Status::Ok, String::new(), 0.0)).unwrap();
         // Stands in for the engine: hangs on 2, 5, 8 and so on, and answers any other.
         let script = r#"echo '"Ready"'; while read -r line; do
@@ -383,8 +370,6 @@ mod tests {
         let (records, _) = run_shard(worker, Duration::from_secs(1), &addrs, &CallersOf::new());
         let hung: Vec<bool> = records.iter().map(|record| record.status == Status::Timeout).collect();
         assert_eq!(hung, addrs.iter().map(|addr| addr % 3 == 2).collect::<Vec<_>>());
-        let marked: Vec<bool> = records.iter().map(|record| record.after_failure).collect();
-        assert_eq!(marked, addrs.iter().map(|&addr| addr > 14).collect::<Vec<_>>());
         assert_eq!(records[6].without, [2, 5]);
     }
 }

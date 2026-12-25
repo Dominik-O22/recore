@@ -302,11 +302,11 @@ fn a_request_out_of_time_says_what_is_missing() {
     };
     let mut client = Client::start();
     let alone = decompile(&mut client, json!({ "functions": [top], "deadline": 1e-9 }));
-    assert!(alone.starts_with(&format!("// {top}\n// the request ran out of time before 1 of the functions this one calls")), "{alone}");
+    assert!(alone.starts_with(&format!("// {top}\n// the request ran out of time before 3 of the functions its calls lead to")), "{alone}");
     // Its later parts are of that same text, and say so too.
     let part = decompile(&mut client, json!({ "functions": [top], "from": 6 }));
     let (note, rest) = part.split_once("\n").unwrap().1.split_once("\n").unwrap();
-    assert!(note.starts_with("// the request ran out of time before 1 of"), "{part}");
+    assert!(note.starts_with("// the request ran out of time before 3 of"), "{part}");
     assert_eq!(rest.split("\n  ... (").next().unwrap(), alone.lines().skip(2 + 5).collect::<Vec<_>>().join("\n").trim_end(), "{part}\n{alone}");
     // The small one comes first, though the large one was asked for first.
     let cut = decompile(&mut client, json!({ "deadline": 1e-9 }));

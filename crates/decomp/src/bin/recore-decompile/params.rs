@@ -527,7 +527,7 @@ fn counted(base: &BinaryReport, head: &BinaryReport, debug: &DebugInfo, typed: &
     let by_address = |report: &'_ BinaryReport| -> BTreeMap<u64, usize> { report.functions.iter().enumerate().map(|(index, r)| (r.addr, index)).collect() };
     let (base_index, head_index) = (by_address(base), by_address(head));
     let unlike: BTreeSet<u64> = base.functions.iter().filter(|r| head_index.get(&r.addr).is_some_and(|&index| !alike(r, &head.functions[index]))).map(|r| r.addr).collect();
-    let compared = |r: &FunctionRecord| r.status == Status::Ok && !r.after_failure && !unlike.contains(&r.addr);
+    let compared = |r: &FunctionRecord| r.status == Status::Ok && !unlike.contains(&r.addr);
     let ok = |report: &BinaryReport| -> BTreeMap<u64, (usize, bool)> { report.functions.iter().filter(|r| compared(r)).map(|r| (r.addr, (r.params, r.returns_value))).collect() };
     let (base_ok, head_ok) = (ok(base), ok(head));
     let mut units = Units::default();
@@ -580,7 +580,7 @@ fn counted(base: &BinaryReport, head: &BinaryReport, debug: &DebugInfo, typed: &
     // One whose workers lost different children counts for the run that lost one the other did not.
     let left_out = |report: &BinaryReport, other: &BinaryReport, index: &BTreeMap<u64, usize>| {
         let lost_more = |r: &FunctionRecord| index.get(&r.addr).is_some_and(|&index| r.without.iter().any(|addr| !other.functions[index].without.contains(addr)));
-        report.functions.iter().filter(|r| r.status == Status::Timeout || (r.status == Status::Ok && (r.after_failure || lost_more(r)))).count()
+        report.functions.iter().filter(|r| r.status == Status::Timeout || (r.status == Status::Ok && lost_more(r))).count()
     };
     (units, [typed_in_both, globals_in_both, left_out(base, head, &head_index), left_out(head, base, &base_index)])
 }
@@ -737,10 +737,6 @@ mod tests {
         // A function that fails drops out of the comparison, and counts as failed.
         let head = run(&[(0x10, Status::Error, 0, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, false)]);
         assert_eq!(totals(counted(&base, &head, &debug, &typed)), ([2, 1, 0, 0, 0, 0, 0, 0], [2, 1, 1, 0, 0, 0, 0, 0], [0, 0, 0, 0]));
-        // 0x10 lost a parameter after its worker lost a child, which is the load's doing.
-        let mut head = run(&[(0x10, Status::Ok, 0, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, true)]);
-        head.functions[0].after_failure = true;
-        assert_eq!(totals(counted(&base, &head, &debug, &typed)), ([2, 1, 0, 0, 0, 0, 0, 0], [2, 1, 0, 0, 0, 0, 0, 0], [0, 0, 0, 1]));
         // One the base finished in no time hangs for the change. One near the limit may be the load.
         let mut head = run(&[(0x10, Status::Timeout, 0, false), (0x20, Status::Timeout, 0, false), (0x30, Status::Ok, 0, false)]);
         (head.functions[0].ms, head.functions[1].ms) = (5000.0, 5000.0);
@@ -755,12 +751,7 @@ mod tests {
         let mut both = base.clone();
         both.functions[0].without = vec![0x40];
         assert_eq!(totals(counted(&both, &head, &debug, &typed)), ([3, 2, 0, 0, 0, 0, 0, 0], [2, 2, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0]));
-        // A function that fails after a lost child still fails: a head that crashes everywhere
-        // marks every function after its first crash.
-        let mut head = run(&[(0x10, Status::Crash, 0, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, false)]);
-        head.functions[0].after_failure = true;
-        assert_eq!(totals(counted(&base, &head, &debug, &typed)).1[2], 1);
-        // So does one that crashed ahead of its caller or was saved by a second try, though every
+        // A function that crashed fails, and so does one that crashed ahead of its caller or was saved by a second try, though every
         // function has a result.
         let mut head = run(&[(0x10, Status::Ok, 1, false), (0x20, Status::Ok, 2, true), (0x30, Status::Ok, 0, false)]);
         head.functions[0].crashed = vec![0x10, 0x40];

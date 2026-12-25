@@ -832,9 +832,8 @@ impl Session {
         check(|err, len| unsafe { ffi::rd_override_tail_call(self.raw.as_ptr(), function, jump, err, len) != 0 })
     }
 
-    /// With `keep`, the parameters recovered by every later successful [`Session::decompile`]
-    /// stay attached to the function, and callers decompiled afterwards pass those and whatever
-    /// else the call shows. Decompile callees before callers to benefit.
+    /// With `keep`, what every later [`Session::learn`] learns of a function holds the parameters it
+    /// recovered: callers that [`Session::see`] it pass those and whatever else the call shows.
     pub fn keep_prototypes(&mut self, keep: bool) {
         unsafe { ffi::rd_keep_prototypes(self.raw.as_ptr(), keep.into()) }
     }

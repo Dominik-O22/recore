@@ -49,7 +49,8 @@ fn main() -> Result<()> {
                     // Every session needs every prototype, so all but the last pass cover all
                     // functions; only the last one is shared out between the threads.
                     for _ in 1..passes {
-                        all.iter().for_each(|&addr| drop(session.decompile(addr)));
+                        all.iter().for_each(|&addr| drop(session.learn(addr, false)));
+                        session.see(all);
                     }
                     Ok(all.iter().skip(worker).step_by(THREADS).map(|&addr| (addr, session.decompile(addr))).collect())
                 })

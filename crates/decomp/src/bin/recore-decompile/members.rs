@@ -497,7 +497,7 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
         let accesses = runs.map(by_instruction);
         for known in truth.accesses.iter().filter(|known| !known.candidates.is_empty()) {
             let records = runs.map(|run| record(run, known));
-            let lost = records.iter().flatten().any(|function| function.status == Status::Timeout || function.after_failure);
+            let lost = records.iter().flatten().any(|function| function.status == Status::Timeout);
             if lost || matches!(records, [Some(base), Some(head)] if !alike(base, head)) {
                 left_out += 1;
                 continue;
