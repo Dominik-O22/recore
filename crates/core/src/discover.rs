@@ -1012,13 +1012,13 @@ impl<'a, A: Arch> Explorer<'a, A> {
     /// Whether `insn`, at `offset` of region `index`, is a jump right after a function that is
     /// nothing but a jump: the next entry of a jump table of Clang's CFI, `b f; b g`, where a
     /// pointer to a function points at its entry. An entry nothing in the file points at still
-    /// says that a function starts where it jumps. The first entry takes more evidence than the
-    /// layout: a function too can hold `nop; b x; b y`.
+    /// says that a function starts where it jumps. The first entry has to be pointed at or
+    /// exported: a function that is called can open with `b x; b y` too.
     fn continues_jump_table(&self, index: usize, offset: usize, insn: &A::Insn) -> bool {
         let region = &self.regions[index];
         let Some(before) = region.insn_ending_at(offset).filter(|&before| region.flags[before] & ASKED_AS_START != 0) else { return false };
         let addr = region.section.addr + before as u64;
-        let is_entry = || self.jump_table_entries.contains(&addr) || self.starts.get(&addr).is_some_and(|&origin| self.evidence(addr, origin) > Evidence::Layout);
+        let is_entry = || self.jump_table_entries.contains(&addr) || matches!(self.starts.get(&addr), Some(Origin::AddressTaken | Origin::DataPointer | Origin::Export));
         let jumps = |insn: &A::Insn| matches!(A::flow(insn, &A::State::default(), self.image), Some(Flow::Jump(_)));
         is_entry() && jumps(insn) && A::decode(self.image, &region.section.data[before..offset], addr).next().and_then(|decoded| decoded.insn).is_some_and(|insn| jumps(&insn))
     }

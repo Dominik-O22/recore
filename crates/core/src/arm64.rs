@@ -917,12 +917,12 @@ mod tests {
             // 0x4014, which ends in a call that never returns: cbz w0, 0x4020; mov w0, #2; ret;
             // bl 0x402c.
             0x3400_0060, 0x5280_0040, 0xD65F_03C0, 0x9400_0003,
-            // 0x4024: mov w0, #3; ret.
-            0x5280_0060, 0xD65F_03C0,
+            // 0x4024: bl 0x4034; ret.
+            0x9400_0004, 0xD65F_03C0,
             // 0x402c: brk #0; nop.
             0xD420_0000, 0xD503_201F,
-            // 0x4034, which nothing points at, so that its second jump starts no function:
-            // b 0x400c; b 0x4014.
+            // 0x4034, which is called but not pointed at, so that its second jump starts no
+            // function: b 0x400c; b 0x4014.
             0x17FF_FFF6, 0x17FF_FFF7,
         ];
         assert_eq!(starts(&analyze(&words, &[])), [0x4000, 0x4004, 0x4008, 0x400c, 0x4014, 0x4024, 0x402c, 0x4034]);
