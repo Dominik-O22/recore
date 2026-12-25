@@ -5,7 +5,6 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use recore::Image;
 use recore::image::Format;
 use recore::program::Program;
 use recore::report::CallTarget;
@@ -435,6 +434,27 @@ fn a_function_that_passes_on_an_int_returns_it_where_a_caller_may_read_it() {
 }
 
 #[test]
+fn a_function_the_caller_calls_next_may_leave_the_result_or_take_it() {
+    // call 0x100e; add eax, 1; ret, and at 0x100e a ret: GCC keeps a value in a register that a
+    // function of the same file leaves alone.
+    let keeps = [&[0xe8, 0x04, 0, 0, 0][..], &READS, &[0xc3]].concat();
+    assert_eq!(passing_on(INT, &keeps, Others::None), (true, true));
+    // The same with the xor in place of the add.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x03, 0, 0, 0][..], &CLEARS, &[0xc3]].concat(), Others::None), (true, false));
+    // call 0x1020, which writes eax.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x16, 0, 0, 0][..], &READS].concat(), Others::None), (true, false));
+    // At 0x100d mov [rdi], eax; ret: GCC passes arguments of such functions in eax on 32-bit x86.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x03, 0, 0, 0][..], &CLEARS, &[0x89, 0x07, 0xc3]].concat(), Others::None), (true, true));
+}
+
+#[test]
+fn a_caller_that_overwrites_a_part_of_the_result_may_return_the_rest() {
+    // xor al, al; ret, as `result & ~0xff` compiles to.
+    assert_eq!(passing_on(INT, &[0x30, 0xc0, 0xc3], Others::None), (true, true));
+    assert_eq!(passing_on(INT, &[&[0x30, 0xc0][..], &CLEARS].concat(), Others::None), (true, false));
+}
+
+#[test]
 fn a_function_that_passes_on_the_count_printf_gives_returns_nothing_unless_a_caller_may_read_it() {
     assert_eq!(passing_on(PRINTS, &CLEARS, Others::Unseen), (true, false));
     assert_eq!(passing_on(PRINTS, &READS, Others::Unseen), (true, true));
@@ -483,6 +503,8 @@ fn on_arm64_a_result_may_be_the_argument_of_the_next_call() {
     assert_eq!(passes_on(&[0x9400_0004, 0x5280_0000, 0xd65f_03c0]), (true, false));
     // bl 0x1010; bl 0x1020; ret
     assert_eq!(passes_on(&[0x9400_0004, 0x9400_0007, 0xd65f_03c0]), (true, true));
+    // bl 0x1010; svc #0; mov w0, #0; ret
+    assert_eq!(passes_on(&[0x9400_0004, 0xd400_0001, 0x5280_0000, 0xd65f_03c0]), (true, true));
 }
 
 #[test]
@@ -501,8 +523,8 @@ fn found_callers(name: &str, code: &[u8]) -> Callers {
     found_callers_in(name, code, |_| ())
 }
 
-/// The same of an image that `change` changed.
-fn found_callers_in(name: &str, code: &[u8], change: impl FnOnce(&mut Image)) -> Callers {
+/// The same of a program that `change` changed.
+fn found_callers_in(name: &str, code: &[u8], change: impl FnOnce(&mut Program)) -> Callers {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("code.bin"), code).unwrap();
@@ -510,8 +532,8 @@ fn found_callers_in(name: &str, code: &[u8], change: impl FnOnce(&mut Image)) ->
     let mut program = Program::load(&dir.join("image.toml")).unwrap();
     // An image that records the pointers in its data, none of them to this function.
     program.image.relative_targets = vec![(0x3000, 0x1000)];
-    change(&mut program.image);
-    returning_callers(&program, 0x1010)
+    change(&mut program);
+    returning_callers(&Program::new(program.image, program.analysis), 0x1010)
 }
 
 #[test]
@@ -546,10 +568,26 @@ fn the_callers_of_a_function_are_all_found_or_said_not_to_be() {
 fn a_function_that_other_code_can_reach_has_callers_not_seen() {
     // call 0x1010; ret, and at 0x1010 a ret.
     let code = calling(&[0xc3], &[0xc3]);
-    let others = |name: &str, change: fn(&mut Image)| found_callers_in(name, &code, change).others;
-    assert_eq!(others("exported", |image| image.exports.push(0x1010)), Others::Unseen);
-    assert_eq!(others("address-in-data", |image| image.relative_targets.push((0x3008, 0x1010))), Others::Unseen);
+    let others = |name: &str, change: fn(&mut Program)| found_callers_in(name, &code, change).others;
+    assert_eq!(others("exported", |program| program.image.exports.push(0x1010)), Others::Unseen);
+    assert_eq!(others("address-in-data", |program| program.image.relative_targets.push((0x3008, 0x1010))), Others::Unseen);
     // An executable linked for one address records no pointers but the resolvers of its ifuncs.
-    assert_eq!(others("linked-in-place", |image| image.format = Format::Elf), Others::Unseen);
-    assert_eq!(others("kernel", |image| image.kernel_image = true), Others::Unseen);
+    assert_eq!(others("linked-in-place", |program| program.image.format = Format::Elf), Others::Unseen);
+    assert_eq!(others("kernel", |program| program.image.kernel_image = true), Others::Unseen);
+}
+
+#[test]
+fn a_library_calls_its_own_function_by_the_name_it_exports() {
+    // call 0x1010; ret, and at 0x1010 a ret.
+    let code = calling(&[0xc3], &[0xc3]);
+    let called = |name: &str, import: &str| {
+        found_callers_in(name, &code, |program| {
+            program.image.exports.push(0x1010);
+            program.image.symbol_names.insert(0x1010, "say".to_string());
+            program.image.import_slots.insert(0x4000, import.to_string());
+            program.analysis.calls[0].target = CallTarget::Import(0x4000);
+        })
+    };
+    assert_eq!(called("own-import", "say"), Callers { calls: vec![0x1000], others: Others::Unseen });
+    assert_eq!(called("other-import", "puts"), Callers { calls: vec![], others: Others::Unseen });
 }
