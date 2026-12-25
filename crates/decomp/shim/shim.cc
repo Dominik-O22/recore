@@ -595,6 +595,8 @@ class LazyScope : public ScopeInternal {
   // The symbols one decompilation put here with a type it only inferred, while it runs.
   set<Symbol *> guesses;
   bool guessing = false;
+  // The functions the last decompilation found by address.
+  mutable vector<uint64_t> looked_up;
 
   void addSymbolInternal(Symbol *sym) override {
     ScopeInternal::addSymbolInternal(sym);
@@ -671,7 +673,10 @@ class LazyScope : public ScopeInternal {
   // The engine names each global a function uses and gives it the type and size it has there, and
   // the next function that uses the global then takes both as declared. So what a decompilation
   // adds between `guess` and `forget_guesses` goes with it, and each function finds its own.
-  void guess() { guessing = true; }
+  void guess() {
+    guessing = true;
+    looked_up.clear();
+  }
   void forget_guesses() {
     guessing = false;
     for (Symbol *symbol : set<Symbol *>(std::move(guesses))) ScopeInternal::removeSymbol(symbol);
@@ -720,8 +725,11 @@ class LazyScope : public ScopeInternal {
   }
   Funcdata *findFunction(const Address &addr) const override {
     declare_range(addr, 1);
-    return ScopeInternal::findFunction(addr);
+    Funcdata *fd = ScopeInternal::findFunction(addr);
+    if (guessing && fd != nullptr) looked_up.push_back(fd->getAddress().getOffset());
+    return fd;
   }
+  const vector<uint64_t> &found() const { return looked_up; }
   // The nearest symbol wholly before `addr`, or starting after it, may be a pending function:
   // the nearest of those is declared, which the search then finds unless a symbol lies nearer.
   MapEntry *findSymbolBefore(const Address &addr, const Address &usepoint) const override {
@@ -3738,6 +3746,14 @@ int rd_callers_decide(RdSession *session, RdLearned learned) {
       decide = decide || callers_show(session, learned.function, question.result, question.enough, question.shows);
   });
   return decide;
+}
+
+// Points `functions` to the entries of the functions that the last decompilation looked up, some of them
+// more than once, and returns how many. They stay until the next one.
+size_t rd_looked_up(const RdSession *session, const uint64_t **functions) {
+  const vector<uint64_t> &found = static_cast<const LazyScope *>(session->arch->symboltab->getGlobalScope())->found();
+  *functions = found.data();
+  return found.size();
 }
 
 // Has the decompilations from here on see the `count` things learned of functions at `learned`, and

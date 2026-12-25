@@ -895,6 +895,15 @@ impl Session {
         unsafe { ffi::rd_see(self.raw.as_ptr(), learned.as_ptr(), learned.len()) }
     }
 
+    /// The functions the last decompilation looked up, some of them more than once.
+    pub fn looked_up(&self) -> Vec<u64> {
+        let mut functions = std::ptr::null();
+        unsafe {
+            let count = ffi::rd_looked_up(self.raw.as_ptr(), &mut functions);
+            if count == 0 { Vec::new() } else { std::slice::from_raw_parts(functions, count).to_vec() }
+        }
+    }
+
     /// With `keep`, every later [`Session::decompile`] prints each line of C after the address of
     /// the instruction the line came from, in a column, where it came from one.
     pub fn keep_addresses(&mut self, keep: bool) {

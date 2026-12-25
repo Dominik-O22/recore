@@ -249,10 +249,10 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   pair again, which takes the cube of the number of inputs for a join of hundreds. The result is the
   same. Marked with a `recore:` comment.
 
-- `cpp/coreaction.cc`, `ActionUnjustifiedParams::apply`: an input on the stack that starts in a
-  parameter's slot and ends past it stays as it is. Upstream throws `Cannot properly adjust input
-  varnodes`, as for a split-off part of a function that uses its parent's structs on the stack. Marked
-  with a `recore:` comment.
+- `cpp/coreaction.cc`, `ActionUnjustifiedParams::apply`: where an input starts in the slot of a
+  parameter and ends past it, the inputs in that slot stay as they are. Upstream throws `Cannot
+  properly adjust input varnodes`, as for a split-off part of a function that uses its parent's
+  structs on the stack. Marked with a `recore:` comment.
 
 - What one decompilation leaves behind for the next, so that a function's C does not depend on what was
   decompiled before it. Marked with `recore:` comments.

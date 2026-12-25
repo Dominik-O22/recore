@@ -111,8 +111,8 @@ pub struct FunctionRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<Access>,
     pub c_len: usize,
-    /// The functions that took a child down before this one, sorted. No later child learns them for
-    /// their callers, whose C that can change, so two runs compare where this is the same.
+    /// The functions it would be decompiled knowing if a child could learn them in time, sorted. Without
+    /// them its C can be another, so two runs compare where this is the same.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub without: Vec<u64>,
     /// The functions that crashed a child while the worker was asked for this one: itself, though a
@@ -611,11 +611,14 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // The function at `entry` and those whose code its own runs on into, past where they start: a
     // `.cold` piece jumps back into the function it was split from. The engine decompiles that too.
     let runs_through = |entry: u64| -> Vec<u64> {
+        let tables = &analysis.jump_tables;
+        let cases = |&(start, end): &(u64, u64)| tables[tables.partition_point(|table| table.jump < start)..tables.partition_point(|table| table.jump < end)].iter().flat_map(|table| &table.targets);
         let mut through = vec![entry];
         let mut next = 0;
         while let Some(&function) = through.get(next) {
             next += 1;
-            for target in recore::cfg::jumps_out(&image, &body(function)) {
+            let body = body(function);
+            for target in recore::cfg::jumps_out(&image, &body).into_iter().chain(body.iter().flat_map(cases).copied()) {
                 if let Some(owner) = calls.owner(target).filter(|&owner| owner != target && !through.contains(&owner)) {
                     through.push(owner);
                 }
@@ -671,6 +674,20 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         }
         session.decompile(entry)
     };
+    // Decompiles the function at `entry` as `decompile` does, knowing the functions `seen`. The engine
+    // finds callees that the analysis does not, such as through a pointer it works out to be constant.
+    // If debug information describes one that the session was not told of, it is told now and the
+    // function decompiled again, so that the C is as if it had been told of every function first.
+    let mut decompile_with = |session: &mut Session, importer: &mut Option<crate::types::Importer>, edits: &Edits, entry: u64, seen: &[Learned], decompile: &dyn Fn(&mut Session) -> Result<Decompiled>| {
+        loop {
+            prepare(session, importer, edits, entry, seen);
+            let result = decompile(session);
+            let found = session.looked_up();
+            if !importer.as_mut().is_some_and(|importer| importer.functions(session, found)) {
+                return result;
+            }
+        }
+    };
     // Results of functions learned knowing all that they are shown with, which are as good as asked for
     // unless their callers, who had no say in them, decide otherwise.
     let mut ready: HashMap<Learned, Event> = HashMap::new();
@@ -711,24 +728,22 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                 continue;
             }
             Request::Flow(addr) => {
-                prepare(&mut session, &mut importer, &edits, addr, &shown_with(addr));
                 session.keep_flow(true);
-                let flow = decompile(&mut session, &given, addr).map(|function| function.flow.unwrap_or_default());
+                let flow = decompile_with(&mut session, &mut importer, &edits, addr, &shown_with(addr), &|session| decompile(session, &given, addr)).map(|function| function.flow.unwrap_or_default());
                 session.keep_flow(false);
                 send(&Event::Flow(flow.map_err(|error| error.to_string())))?;
                 continue;
             }
             Request::Addressed(addr) => {
-                prepare(&mut session, &mut importer, &edits, addr, &shown_with(addr));
                 session.keep_addresses(true);
-                let c_text = decompile(&mut session, &given, addr).map(|function| function.c_text);
+                let c_text = decompile_with(&mut session, &mut importer, &edits, addr, &shown_with(addr), &|session| decompile(session, &given, addr)).map(|function| function.c_text);
                 session.keep_addresses(false);
                 send(&text(c_text))?;
                 continue;
             }
             Request::Locals(addr) => {
-                prepare(&mut session, &mut importer, &edits, addr, &shown_with(addr));
-                send(&Event::Locals(decompile(&mut session, &given, addr).map(|function| function.locals).map_err(|error| error.to_string())))?;
+                let locals = decompile_with(&mut session, &mut importer, &edits, addr, &shown_with(addr), &|session| decompile(session, &given, addr)).map(|function| function.locals);
+                send(&Event::Locals(locals.map_err(|error| error.to_string())))?;
                 continue;
             }
             Request::Recovered(ref name) => {
@@ -736,8 +751,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                     Some(found) => Some(found),
                     None => match auto_function(name) {
                         Some(function) => {
-                            prepare(&mut session, &mut importer, &edits, function, &shown_with(function));
-                            let _ = decompile(&mut session, &given, function);
+                            let _ = decompile_with(&mut session, &mut importer, &edits, function, &shown_with(function), &|session| decompile(session, &given, function));
                             session.recovered(name)
                         }
                         None => None,
@@ -747,8 +761,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                 continue;
             }
             Request::Structs(addr) => {
-                prepare(&mut session, &mut importer, &edits, addr, &shown_with(addr));
-                let report = decompile(&mut session, &given, addr).map_err(|error| error.to_string()).map(|_| session.structs_of(addr).unwrap_or_default());
+                let report = decompile_with(&mut session, &mut importer, &edits, addr, &shown_with(addr), &|session| decompile(session, &given, addr)).map_err(|error| error.to_string()).map(|_| session.structs_of(addr).unwrap_or_default());
                 send(&Event::Structs(report))?;
                 continue;
             }
@@ -784,11 +797,10 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         let mut run = |session: &mut Session, addr: u64, seen: &[Learned], learn: Option<(Learned, bool)>| {
             let start = Instant::now();
             session.keep_prototypes(callees_first || (jumped_to.contains(&addr) && !hands_on_registers));
-            prepare(session, &mut importer, &edits, addr, seen);
-            let result = match learn {
+            let result = decompile_with(session, &mut importer, &edits, addr, seen, &|session| match learn {
                 Some((learned, shown)) => session.learn(learned, shown),
                 None => decompile(session, &given, addr),
-            };
+            });
             done(addr, result, start.elapsed(), options.emit_c && learn.is_none_or(|(_, shown)| shown))
         };
         let for_callers = matches!(request, Request::Parameters(_));
@@ -1183,9 +1195,11 @@ pub struct Worker {
     command: Box<dyn Fn() -> Command + Send>,
     options: Options,
     process: Option<Process>,
-    /// Functions that took a child down and have not worked since. They are no longer learned ahead
-    /// of their callers.
-    avoid: HashSet<u64>,
+    /// The functions that took a child down as it learned them, with the time each had. They are not
+    /// learned again ahead of their callers in no more time than that. One that crashed never is.
+    avoid: HashMap<u64, Duration>,
+    /// See [`FunctionRecord::without`], for the function asked for last.
+    without: BTreeSet<u64>,
     /// The functions that crashed a child since the last record: see [`FunctionRecord::crashed`].
     crashed: Vec<u64>,
     /// The calls to each function given with [`Worker::callers`].
@@ -1215,7 +1229,7 @@ impl Worker {
             command.arg(&binary).arg(&json);
             command
         };
-        Worker { command: Box::new(command), options: options.clone(), process: None, avoid: HashSet::new(), crashed: Vec::new(), callers: HashMap::new(), until: None, callees_left: 0 }
+        Worker { command: Box::new(command), options: options.clone(), process: None, avoid: HashMap::new(), without: BTreeSet::new(), crashed: Vec::new(), callers: HashMap::new(), until: None, callees_left: 0 }
     }
 
     /// Gives the callers of `function`, as [`returning_callers`] picks them, for every later
@@ -1265,7 +1279,6 @@ impl Worker {
         let start = Instant::now();
         let mut result = self.ask(request(addr), timeout);
         if let Err(failure) = &result {
-            self.avoid.insert(addr);
             // What is known of the functions it calls can send a function astray that decompiles well
             // without. The new child knows of none. One that ran out of time is not tried
             // again: none in the corpora that reaches 30 seconds is done in them without either,
@@ -1273,9 +1286,6 @@ impl Worker {
             if knows && failure.status != Status::Timeout && !self.out_of_time() {
                 result = self.ask(request(addr), timeout);
             }
-        }
-        if result.is_ok() {
-            self.avoid.remove(&addr);
         }
         let (record, c_text) = match result {
             Ok(Event::Done { record, c_text }) => (*record, c_text),
@@ -1286,8 +1296,7 @@ impl Worker {
                 (FunctionRecord::failed(addr, failure.status, failure.message, took.as_secs_f64() * 1e3), None)
             }
         };
-        let mut without: Vec<u64> = self.avoid.iter().copied().filter(|&function| function != addr).collect();
-        without.sort_unstable();
+        let without = std::mem::take(&mut self.without).into_iter().collect();
         (FunctionRecord { without, crashed: std::mem::take(&mut self.crashed), ..record }, c_text)
     }
 
@@ -1296,19 +1305,27 @@ impl Worker {
     /// child down is left out from then on, and the next child learns the others again.
     fn callees_first(&mut self, addr: u64, timeout: Duration) -> bool {
         self.callees_left = 0;
+        self.without.clear();
         if !self.options.callees_first {
             return false;
         }
         'child: loop {
             let Ok(Event::Callees { wanted: mut callees, knows }) = self.ask(Request::Callees(addr), timeout) else { return false };
-            callees.retain(|callee| !self.avoid.contains(&callee.function));
+            callees.retain(|callee| {
+                let avoided = self.avoid.get(&callee.function).is_some_and(|&had| timeout <= had);
+                if avoided {
+                    self.without.insert(callee.function);
+                }
+                !avoided
+            });
             for (index, &callee) in callees.iter().enumerate() {
                 if self.out_of_time() {
                     self.callees_left = callees.len() - index;
                     return knows;
                 }
-                if self.ask(Request::Parameters(callee), timeout).is_err() {
-                    self.avoid.insert(callee.function);
+                if let Err(failure) = self.ask(Request::Parameters(callee), timeout) {
+                    let had = if failure.status == Status::Timeout { timeout } else { Duration::MAX };
+                    self.avoid.entry(callee.function).and_modify(|longest| *longest = had.max(*longest)).or_insert(had);
                     continue 'child;
                 }
             }

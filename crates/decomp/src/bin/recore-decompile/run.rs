@@ -352,7 +352,7 @@ mod tests {
 
     /// Every third function hangs its child.
     #[test]
-    fn a_shard_goes_on_after_each_lost_child_and_says_what_it_went_without() {
+    fn a_shard_goes_on_after_each_lost_child() {
         let record = serde_json::to_string(&FunctionRecord::failed(0, Status::Ok, String::new(), 0.0)).unwrap();
         // Stands in for the engine: hangs on 2, 5, 8 and so on, and answers any other.
         let script = r#"echo '"Ready"'; while read -r line; do
@@ -370,6 +370,5 @@ mod tests {
         let (records, _) = run_shard(worker, Duration::from_secs(1), &addrs, &CallersOf::new());
         let hung: Vec<bool> = records.iter().map(|record| record.status == Status::Timeout).collect();
         assert_eq!(hung, addrs.iter().map(|addr| addr % 3 == 2).collect::<Vec<_>>());
-        assert_eq!(records[6].without, [2, 5]);
     }
 }

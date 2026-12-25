@@ -171,12 +171,12 @@ fn structs_worker() -> Worker {
 }
 
 /// Each function of a program gets the same C whatever a worker decompiled before it: on its own, after
-/// all those at lower addresses, after all those at higher ones, once more, and after the time ran out
-/// before what they call was learned.
+/// all those at lower addresses, after all those at higher ones, once more, after the time ran out
+/// before what they call was learned, and after each was asked for with too little time.
 #[test]
 fn the_c_of_a_function_does_not_depend_on_those_decompiled_before_it() {
     let timeout = Duration::from_secs(60);
-    for name in ["chain.elf", "structs.elf", "structs.exe", "shadow_stack.elf", "letters.so"] {
+    for name in ["chain.elf", "structs.elf", "structs.exe", "shadow_stack.elf", "letters.so", "found.elf"] {
         let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
         let program = recore::program::Program::load(&binary).unwrap();
         let mut functions: Vec<u64> = program.analysis.functions.iter().filter(|function| function.fragment_of.is_none()).map(|function| function.addr).collect();
@@ -212,6 +212,13 @@ fn the_c_of_a_function_does_not_depend_on_those_decompiled_before_it() {
         worker.until(None);
         for &function in &functions {
             assert_eq!(c_of(&mut worker, function), alone[&function], "{name} {function:#x}, after the time was over");
+        }
+        let mut worker = start();
+        for &function in &functions {
+            assert_eq!(worker.decompile(function, Duration::ZERO).0.status, Status::Timeout);
+        }
+        for &function in &functions {
+            assert_eq!(c_of(&mut worker, function), alone[&function], "{name} {function:#x}, after a timeout");
         }
     }
 }
