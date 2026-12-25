@@ -429,22 +429,46 @@ mod tests {
         assert_eq!(change(Machine::I8051, &[0x74, 1, 0x22], &[0x74, 1, 0x22]), Change::Unknown);
     }
 
+    /// Position-independent 32-bit x86 `code` at 0, with its global offset table at `table`.
+    fn with_offset_table(table: u32, code: Vec<u8>) -> Program {
+        let Program { mut image, analysis, .. } = program(Machine::X86, code);
+        (image.got, image.position_independent) = (Some(table.into()), true);
+        Program::new(image, analysis)
+    }
+
     #[test]
     fn an_offset_from_a_moved_offset_table_is_no_change() {
         // call 5; pop ebx; add ebx, <table - 5>; lea eax, [ebx+global]; mov ecx, [esi+field];
-        // mov ebx, esi; mov edx, [ebx+later]; ret, where ebx holds the table until the last load.
-        let build = |table: u32, global: u32, field: u32, later: u32| {
-            let parts: [(&[u8], u32); 4] = [(&[0xE8, 0, 0, 0, 0, 0x5B, 0x81, 0xC3], table - 5), (&[0x8D, 0x83], global), (&[0x8B, 0x8E], field), (&[0x89, 0xF3, 0x8B, 0x93], later)];
-            let code = parts.into_iter().flat_map(|(bytes, number)| [bytes, &number.to_le_bytes()].concat()).chain([0xC3]).collect();
-            let Program { mut image, analysis, .. } = program(Machine::X86, code);
-            (image.got, image.position_independent) = (Some(table.into()), true);
-            Program::new(image, analysis)
+        // `other`; mov edx, [ebx+later]; ret, where ebx holds the table until `other`.
+        let build = |other: [u8; 2], table: u32, global: u32, field: u32, later: u32| {
+            let parts: [(&[u8], u32); 4] = [(&[0xE8, 0, 0, 0, 0, 0x5B, 0x81, 0xC3], table - 5), (&[0x8D, 0x83], global), (&[0x8B, 0x8E], field), (&[other[0], other[1], 0x8B, 0x93], later)];
+            with_offset_table(table, parts.into_iter().flat_map(|(bytes, number)| [bytes, &number.to_le_bytes()].concat()).chain([0xC3]).collect())
         };
-        let before = build(0x2000, 0x140, 0x128, 0x130);
-        let change = |after| diff(&before, &after).pairs[0].change;
-        assert_eq!(change(build(0x2100, 0x180, 0x128, 0x130)), Change::Same);
-        assert_eq!(change(build(0x2000, 0x140, 0x12C, 0x130)), Change::Numbers);
-        assert_eq!(change(build(0x2000, 0x140, 0x128, 0x134)), Change::Numbers);
+        // mov ebx, esi; and push esi; pop ebx.
+        for other in [[0x89, 0xF3], [0x56, 0x5B]] {
+            let before = build(other, 0x2000, 0x140, 0x128, 0x130);
+            let change = |after| diff(&before, &after).pairs[0].change;
+            assert_eq!(change(build(other, 0x2100, 0x180, 0x128, 0x130)), Change::Same);
+            assert_eq!(change(build(other, 0x2000, 0x140, 0x12C, 0x130)), Change::Numbers);
+            assert_eq!(change(build(other, 0x2000, 0x140, 0x128, 0x134)), Change::Numbers);
+        }
+    }
+
+    #[test]
+    fn a_local_far_down_the_stack_is_no_offset_from_the_offset_table() {
+        // push ebp; `second`; mov eax, [ebp+offset]; ret, with a table 0x2000 past the code.
+        let build = |second: [u8; 2], offset: i32| with_offset_table(0x2000, [&[0x55, second[0], second[1], 0x8B, 0x85], &offset.to_le_bytes()[..], &[0xC3]].concat());
+        let change = |second| diff(&build(second, -0x1FFC), &build(second, -0x1FF8)).pairs[0].change;
+        // mov ebp, esp makes it the frame.
+        assert_eq!(change([0x89, 0xE5]), Change::Numbers);
+        // After xor eax, eax it may be the table, got back from the stack.
+        assert_eq!(change([0x31, 0xC0]), Change::Same);
+        // One that lands in the image in one build only is told as an address there.
+        let numbers = |offset| {
+            let Program { image, .. } = build([0x31, 0xC0], offset);
+            crate::signature::numbers(&image, &Default::default(), &[(0, 10)])
+        };
+        assert_eq!([numbers(-0x1FFC), numbers(-0x2FFC)], [[None], [Some(0xFFFF_D004)]]);
     }
 
     #[test]

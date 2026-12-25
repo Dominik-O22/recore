@@ -106,10 +106,11 @@ pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, 
 /// the body keeps, in the order of the instructions: where two builds share a shape and not a
 /// body, these say what differs. One an instruction takes away, as in a load below the frame
 /// pointer, is negative. `None` stands for an address where another build may have a number: a
-/// word of a literal pool, or a `MOVW` and `MOVT` pair. Empty for the 8051.
+/// word of a literal pool, a `MOVW` and `MOVT` pair, or any address in x86 code. Empty for the
+/// 8051.
 pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)]) -> Vec<Option<i128>> {
     let mut found = Vec::new();
-    let mut keep = |number| found.push(Some(number));
+    let mut keep = |number| found.push(number);
     let range = |&(start, end): &(u64, u64)| Some((image.bytes_from(start)?.get(..end.checked_sub(start)? as usize)?, start, end));
     match image.machine {
         Machine::X86 | Machine::X86_64 => {
@@ -119,10 +120,10 @@ pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64,
         }
         Machine::Aarch64 => {
             for (bytes, start, end) in body.iter().filter_map(range) {
-                aarch64(bytes, start, end, None, Some(&mut keep));
+                aarch64(bytes, start, end, None, Some(&mut |number| keep(Some(number))));
             }
         }
-        Machine::Arm | Machine::Thumb => drop(arm(image, pointer_slots, body, &mut |number| found.push(number))),
+        Machine::Arm | Machine::Thumb => drop(arm(image, pointer_slots, body, &mut keep)),
         Machine::I8051 => {}
     }
     found
@@ -193,6 +194,11 @@ struct OffsetTable {
     at: u64,
     /// Bit `n` is set while general register `n` holds the address of the table.
     held: u8,
+    /// Bit `n` is set where a pop took the address from general register `n` and the code has not
+    /// branched since.
+    popped: u8,
+    /// `ebp` points to the stack frame.
+    framed: bool,
     /// Where the last call returns to, whose address code adds an offset to for the table's.
     returned: u64,
     info: InstructionInfoFactory,
@@ -200,7 +206,7 @@ struct OffsetTable {
 
 impl OffsetTable {
     fn new(at: u64) -> OffsetTable {
-        OffsetTable { at, held: 0, returned: 0, info: InstructionInfoFactory::new() }
+        OffsetTable { at, held: 0, popped: 0, framed: false, returned: 0, info: InstructionInfoFactory::new() }
     }
 
     fn holds(&self, register: Register) -> bool {
@@ -218,9 +224,11 @@ impl OffsetTable {
         if let Some(Constant { kind: kind @ Kind::Number, .. }) = displacement {
             let offset = instr.memory_displacement32() as i32;
             // Code that got the table back from the stack, where it is not followed, still shows it
-            // by an offset that nothing else has.
+            // by an offset that little else has: a local of a large frame, which goes by `esp` or
+            // `ebp`, or an array indexed from far below its start.
             let lands = |addr: u64| image.section_at(addr).is_some() || image.is_zero_filled(addr);
-            let far_below = offset < FAR && instr.memory_base() != Register::None && lands(self.at.wrapping_add_signed(offset.into()));
+            let local = |register| register == Register::ESP || register == Register::EBP && self.framed;
+            let far_below = offset < FAR && instr.memory_base() != Register::None && !local(instr.memory_base()) && !local(instr.memory_index()) && lands(self.at.wrapping_add_signed(offset.into()));
             if self.holds(instr.memory_base()) || self.holds(instr.memory_index()) || far_below {
                 *kind = Kind::Address;
             }
@@ -234,12 +242,23 @@ impl OffsetTable {
             *kind = Kind::Address;
         }
         let copies = moves && instr.op1_kind() == OpKind::Register && self.holds(instr.op1_register());
-        if matches!(instr.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+        if register == Register::EBP && moves {
+            self.framed = instr.op1_register() == Register::ESP;
+        }
+        match instr.flow_control() {
+            FlowControl::Next => {}
+            // What the function pops before it leaves it gives back to its caller, and the code
+            // after that still has the table.
+            FlowControl::Return | FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => self.held |= std::mem::take(&mut self.popped),
+            _ => self.popped = 0,
+        }
+        if instr.mnemonic() == Mnemonic::Pop && self.holds(register) {
+            self.held &= !(1 << register.number());
+            self.popped |= 1 << register.number();
+        } else if matches!(instr.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
             self.returned = instr.next_ip();
             self.held &= !CALLER_SAVED;
-        } else if self.held != 0 && instr.mnemonic() != Mnemonic::Pop {
-            // What a function pops it gives back to its caller, and code after its return still
-            // has the table.
+        } else if self.held != 0 {
             for used in self.info.info(instr).used_registers().iter().filter(|used| used.register().is_gpr() && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess | OpAccess::None)) {
                 self.held &= !(1 << used.register().full_register32().number());
             }
@@ -254,7 +273,7 @@ impl OffsetTable {
 /// Addresses are blanked in both, and padding is left out. With a least number of instructions,
 /// as the tables of library functions were built, only the first is made, and the padding and
 /// the offsets of branches inside the function count.
-fn x86(image: &Image, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64, min_instructions: Option<usize>, mut found: Option<&mut dyn FnMut(i128)>) -> Option<(u64, u64)> {
+fn x86(image: &Image, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64, min_instructions: Option<usize>, mut found: Option<&mut dyn FnMut(Option<i128>)>) -> Option<(u64, u64)> {
     let bits = if image.machine == Machine::X86 { 32 } else { 64 };
     let mut decoder = Decoder::with_ip(bits, bytes, start, DecoderOptions::NONE);
     let mut table = Hash::new();
@@ -298,17 +317,13 @@ fn x86(image: &Image, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: 
         for &Constant { at, size, ref kind } in constants.iter().flatten() {
             let field = ((1 << (size * 8)) - 1) << (at * 8);
             in_shape &= !field;
-            match kind {
-                Kind::Address => in_body &= !field,
-                &Kind::Inside(target) => {
-                    in_body &= !field;
-                    targets.push(target);
-                }
-                Kind::Number => {
-                    if let Some(found) = found.as_deref_mut() {
-                        found(((whole & field) >> (at * 8)) as i128);
-                    }
-                }
+            if !matches!(kind, Kind::Number) {
+                in_body &= !field;
+            }
+            if let &Kind::Inside(target) = kind {
+                targets.push(target);
+            } else if let Some(found) = found.as_deref_mut() {
+                found(matches!(kind, Kind::Number).then_some(((whole & field) >> (at * 8)) as i128));
             }
         }
         for (hash, kept) in [(&mut body, in_body), (&mut shape, in_shape)] {
