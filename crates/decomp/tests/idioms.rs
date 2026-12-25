@@ -187,9 +187,9 @@ fn a_trap_that_may_be_something_else_keeps_its_text() {
 }
 
 #[test]
-fn a_hypercall_gives_its_results() {
+fn a_hypercall_takes_its_arguments_and_gives_its_results() {
     let c = decompiled("hypercall");
-    let body = ["iVar1 = CallHyperVisor(0);", "uVar2 = smccc_result(1);", "if (iVar1 == 0) {", "return uVar2;", "}", "return 0xffffffffffffffea;", "}"];
+    let body = ["iVar1 = CallHyperVisor(0,0x1b,0);", "uVar2 = smccc_result(1);", "if (iVar1 == 0) {", "return uVar2;", "}", "return 0xffffffffffffffea;", "}"];
     assert_eq!(c[4..], body);
 }
 

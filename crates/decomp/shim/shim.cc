@@ -240,10 +240,10 @@ class SectionImage : public LoadImage {
   // Instructions that read as one of OPERATIONS, and the index the engine knows the first by.
   unordered_map<uint64_t, pair<uint4, uint32_t>> operations;
   uint4 first_operation = 0;
-  // The engine's operations for arm64's `hvc` and `smc`, and the registers `x0` to `x3`, which the
-  // other side writes its results to. Empty for other processors.
+  // The engine's operations for arm64's `hvc` and `smc`, and the registers `x0` to `x7`. They hold
+  // the arguments, and the first four then the results. Empty for other processors.
   vector<uintb> monitor_calls;
-  VarnodeData results[4];
+  VarnodeData monitor_registers[8];
   // The loads and the stores that atomic operations are made of.
   unordered_set<uint64_t> atomic_loads, atomic_stores;
   // The registers that instructions of an idiom leave without a value of the program's.
@@ -346,6 +346,27 @@ class SectionImage : public LoadImage {
       if (sec.readonly && !sec.data.empty()) list.insertRange(space, sec.addr, sec.end() - 1);
   }
 
+  // The registers from `x0` on that the code before the `hvc` or `smc` at `at` sets for it, which are
+  // its arguments, as their number. The search goes back to where control comes from elsewhere for
+  // sure, such as a call, and not past the function's start.
+  int4 monitor_arguments(uint64_t at) const {
+    const int4 FARTHEST = 32, LAST = 7;
+    int4 count = 0;
+    for (int4 back = 1; back <= FARTHEST && current != ~(uint64_t)0 && at - 4 * back >= current && at >= 4 * (uint64_t)back; ++back) {
+      const Section *section = find(at - 4 * back);
+      if (section == nullptr) break;
+      const uint1 *bytes = section->data.data() + (at - 4 * back - section->addr);
+      uint32_t word = bytes[0] | bytes[1] << 8 | bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+      auto sets = [&](uint32_t reg) { if ((reg & 31) <= LAST) count = max(count, (int4)(reg & 31) + 1); };
+      if ((word & 0x7c000000) == 0x14000000 || (word & 0xfe000000) == 0xd6000000 || (word & 0xff000000) == 0xd4000000) break;  // b, bl, br, ret, traps
+      bool moves = (word & 0x1c000000) == 0x10000000 || ((word & 0x0e000000) == 0x0a000000 && (word & 0x1fe00000) != 0x1a400000);
+      bool loads = (word & 0x3e000000) == 0x38000000 && (word >> 22 & 3) != 0 && (word >> 22) != 0x3e2 && (word & 0xffc00000) != 0xf9800000;
+      if (moves || loads || (word & 0xfff00000) == 0xd5300000) sets(word);
+      if ((word & 0x3e400000) == 0x28400000) sets(word), sets(word >> 10);  // ldp
+    }
+    return count;
+  }
+
   string getArchType() const override { return language; }
   void adjustVma(long) override {}
 };
@@ -407,8 +428,8 @@ class Placed : public PcodeEmit {
 static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "stack_canary", "stack_canary_check", "BUG", "WARN", "cfi_failure", "__builtin_trap", "__builtin_ubsantrap", "atomic_load", "left_over", "smccc_result"};
 enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY_CHECK, BUG, WARN, CFI_FAILURE, TRAP, UBSAN_TRAP, ATOMIC_LOAD, LEFT_OVER, SMCCC_RESULT };
 
-// Hands on the p-code of an instruction, with the results that `hvc` and `smc` return: the
-// processor's description has them write nothing. A caller finds `x4` to `x17` as they were since
+// Hands on the p-code of an instruction, with what `hvc` and `smc` take and return: the
+// processor's description has them read and write nothing. A caller finds `x4` to `x17` as they were since
 // version 1.1 of Arm's convention, which is what the kernel's inlined calls count on.
 class Returning : public PcodeEmit {
   PcodeEmit &out;
@@ -421,10 +442,12 @@ class Returning : public PcodeEmit {
       out.dump(addr, opc, outvar, vars, isize);
       return;
     }
-    VarnodeData result = image.results[0];
-    out.dump(addr, opc, &result, vars, isize);
+    vector<VarnodeData> in(vars, vars + isize);
+    in.insert(in.end(), image.monitor_registers, image.monitor_registers + image.monitor_arguments(addr.getOffset()));
+    VarnodeData result = image.monitor_registers[0];
+    out.dump(addr, opc, &result, in.data(), in.size());
     for (uintb i = 1; i < 4; ++i) {
-      result = image.results[i];
+      result = image.monitor_registers[i];
       VarnodeData in[] = {{image.constant, image.first_operation + SMCCC_RESULT, 4}, {image.constant, i, 4}};
       out.dump(addr, CPUI_CALLOTHER, &result, in, 2);
     }
@@ -732,7 +755,7 @@ class SectionArchitecture : public SleighArchitecture {
       const UserPcodeOp *call = userops.getOp(name);
       if (call != nullptr) image->monitor_calls.push_back(call->getIndex());
     }
-    for (int4 i = 0; i < 4 && !image->monitor_calls.empty(); ++i) image->results[i] = translate->getRegister("x" + to_string(i));
+    for (int4 i = 0; i < 8 && !image->monitor_calls.empty(); ++i) image->monitor_registers[i] = translate->getRegister("x" + to_string(i));
     // A number, as what the function loaded was: without a type, more arrays take the slot in.
     Datatype *canary = types->getBase(8, TYPE_UINT);
     userops.registerOp(new DatatypeUserOp(OPERATIONS[STACK_CANARY], this, image->first_operation + STACK_CANARY, canary));
