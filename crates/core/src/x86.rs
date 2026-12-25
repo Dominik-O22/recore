@@ -113,8 +113,8 @@ impl<const BITS: u32, const WINDOWS: bool> Arch for X86<BITS, WINDOWS> {
                 }
                 // `[base + index*4 + disp]` and `[base + index + disp]`, with the image's base in
                 // `base`: how MSVC reads its tables.
-                if WINDOWS && bytes[0] & 0xC7 == 0x84 && matches!(bytes[1] >> 6, 0 | 2) {
-                    formed.push(image.base.wrapping_add(u32::from_le_bytes(bytes[2..6].try_into().unwrap()).into()));
+                if WINDOWS && matches!(bytes[0], 0x8B | 0xB6 | 0xB7) && bytes[1] & 0xC7 == 0x84 && matches!(bytes[2] >> 6, 0 | 2) {
+                    formed.push(image.base.wrapping_add(u32::from_le_bytes(bytes[3..].try_into().unwrap()).into()));
                 }
             }
         }

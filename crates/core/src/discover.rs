@@ -1807,7 +1807,11 @@ pub fn discover<A: Arch>(image: &Image, frames: &[(u64, u64)], symbols: &[(u64, 
     let run = |rejected: &FxHashSet<u64>| {
         let first = explore::<A>(image, frames, symbols, &pointers, TableEnds::Guessed(&formed), rejected.clone());
         let lengths = first.learned_lengths();
-        let right = first.guesses.iter().all(|guess| guess.cut == lengths.get(&guess.address).copied());
+        let right = first.guesses.iter().all(|guess| match lengths.get(&guess.address) {
+            Some(&length) => guess.cut == Some(length),
+            // The guess took nothing away: the entries end by themselves where it ends the table.
+            None => guess.cut.is_none_or(|cut| cut == guess.plausible),
+        });
         debug_assert!(first.recording || !right);
         if right {
             first
