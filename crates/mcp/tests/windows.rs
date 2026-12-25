@@ -20,7 +20,7 @@ const IMPORTS: [(&str, &[&str]); 2] = [
         "KERNEL32.dll",
         &[
             "GetLastError", "SetLastError", "TlsAlloc", "TlsGetValue", "TlsSetValue", "GetCurrentThreadId", "HeapAlloc", "HeapFree", "InitializeCriticalSection", "EnterCriticalSection",
-            "LeaveCriticalSection", "DeleteCriticalSection", "GetModuleHandleA", "GetTickCount", "ExitProcess", "Sleep",
+            "LeaveCriticalSection", "DeleteCriticalSection", "GetModuleHandleA", "GetTickCount", "GetProcessHeap", "ExitProcess", "Sleep",
         ],
     ),
     ("VERSION.dll", &["GetFileVersionInfoSizeA", "GetFileVersionInfoA", "VerQueryValueA"]),
@@ -112,6 +112,9 @@ fn functions() -> Vec<(&'static str, Vec<u8>)> {
         ("init", [push(NAME), call("GetModuleHandleA"), call("TlsAlloc"), store_eax(SAVED_INDEX), push(0x77), vec![0x50], call("TlsSetValue"), vec![RET]].concat()),
         ("saved", [push_from(SAVED_INDEX), call("TlsGetValue"), vec![RET]].concat()),
         ("clock", [call("GetTickCount"), vec![RET]].concat()),
+        // HeapAlloc(GetProcessHeap(), 0, 16), as malloc has it, and the handle by itself.
+        ("process_heap", [push(16), push(0), call("GetProcessHeap"), vec![0x50], call("HeapAlloc"), vec![RET]].concat()),
+        ("heap_handle", [call("GetProcessHeap"), vec![RET]].concat()),
         // Two imports with no stand-in, a clock, and the end of the program.
         ("stops", [push(1), call("Sleep"), push(1), call("Sleep"), call("GetTickCount"), push(0), call("ExitProcess"), vec![RET]].concat()),
         // MOV EAX, 7; PUSH 1; CALL inner, which comes next; RET.
@@ -483,4 +486,14 @@ fn coverage_shows_as_many_lines_as_asked_and_sets_apart_the_calls_that_end_the_p
     let clock = format!("  the run called GetTickCount, which answers only with `ticks`, 1 at {}\n", at(22));
     assert_eq!(program.run("stops", json!({ "coverage": true })), format!("{head}:\n{sleep}{clock}{ends}"));
     assert_eq!(program.run("stops", json!({ "coverage": true, "limit": 1 })), format!("{head} (1 of 2 kinds shown; a larger `limit` shows more):\n{sleep}{ends}"));
+}
+
+#[test]
+fn the_process_heap_is_the_one_the_process_has_and_heap_alloc_takes_it() {
+    let mut program = Program::new();
+    assert_eq!(returned(&program.run("process_heap", json!({}))), "0x7ee01000");
+    // On a snapshot's thread, the handle its process block holds.
+    let teb = 0x7ffd_e000u64;
+    let blocks = json!([format!("{:#x}=hex:00f0fd7f", teb + 0x30), "0x7ffdf018=hex:00001500", format!("FS_OFFSET={teb:#x}")]);
+    assert_eq!(returned(&program.run("heap_handle", json!({ "set": blocks }))), "0x150000");
 }
