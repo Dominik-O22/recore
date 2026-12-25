@@ -772,7 +772,7 @@ impl<'a> Reader<'a> {
                     _ => continue,
                 },
                 // An unnamed struct or union inside this one.
-                _ => format!("anon_{offset:x}"),
+                _ => crate::btf::unnamed_member(offset),
             };
             let (offset, bits) = match number(gimli::DW_AT_bit_size) {
                 None => (offset, None),
