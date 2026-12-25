@@ -1879,6 +1879,24 @@ bool PrintC::pushPtrCodeConstant(uintb val,const TypePointer *ct,
   return false;
 }
 
+bool PrintC::pushCountedString(const Varnode *vn,const PcodeOp *op)
+
+{
+  Address at;
+  int4 size;
+  if (!glb->countedString(vn,op,at,size)) return false;
+  vector<uint1> bytes(size);
+  if (size != 0)
+    glb->loader->loadFill(bytes.data(),size,at);
+  ostringstream str;
+  str << '"';
+  for(int4 i=0,skip=1;i<size;i+=skip)
+    printUnicode(str,StringManager::getCodepoint(bytes.data()+i,size-i,1,false,skip));
+  str << '"';
+  pushAtom(Atom(str.str(),vartoken,EmitMarkup::const_color,op,vn));
+  return true;
+}
+
 void PrintC::pushConstant(uintb val,const Datatype *ct,tagtype tag,
 			  const Varnode *vn,const PcodeOp *op,uint4 displayFormat)
 {
@@ -2668,7 +2686,9 @@ void PrintC::emitExpression(const PcodeOp *op)
     // If BRANCHIND, print switch( )
     // If CALL, CALLIND, CALLOTHER  print  call
     // If RETURN,   print return ( )
-  op->getOpcode()->push(this,op,(PcodeOp *)0);
+  // recore: a string put together from its pointer and its length is a constant
+  if (!glb->counts_strings || outvn == (Varnode *)0 || !pushCountedString(outvn,(PcodeOp *)0))
+    op->getOpcode()->push(this,op,(PcodeOp *)0);
   recurse();
 }
 
