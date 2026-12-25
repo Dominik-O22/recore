@@ -426,6 +426,12 @@ impl Image {
         self.bug_traps.binary_search(&addr).is_ok()
     }
 
+    /// Where the jump at `addr` to `target` goes when it goes there, if the kernel overwrites it, so
+    /// that it may go on instead: as a jump label, or with an alternative's `nop`.
+    pub fn patched_jump(&self, addr: u64, target: u64) -> Option<u64> {
+        self.jump_label(addr).or_else(|| self.is_patched(addr).then_some(target))
+    }
+
     /// Whether an alternative of a Linux kernel overwrites `addr`.
     pub fn is_patched(&self, addr: u64) -> bool {
         let index = self.patched_code.partition_point(|&(start, _)| start <= addr);

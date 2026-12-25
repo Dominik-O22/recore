@@ -690,9 +690,8 @@ impl<'a, A: Arch> Explorer<'a, A> {
                     continue;
                 };
                 self.regions[index].flags[offset] |= STEERS;
-                // As [`crate::arch::flow_at`] says.
                 if is_rewritten(flags) && let Flow::Jump(target) = flow {
-                    flow = Flow::Branch(self.image.jump_label(decoded.addr).unwrap_or(target));
+                    flow = self.image.patched_jump(decoded.addr, target).map_or(flow, Flow::Branch);
                 }
                 // A call or jump through a variable reads it, as an instruction that loads it
                 // does. An import's slot is reported with the call instead.

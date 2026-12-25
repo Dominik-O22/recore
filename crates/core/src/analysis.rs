@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use rayon::prelude::*;
 
-use crate::arch::{Arch, Decoded, Flow, TextPointer, flow_at};
+use crate::arch::{Arch, Decoded, Flow, TextPointer};
 use crate::discover::{Marks, discover, is_function_section, symbol_holding};
 use crate::image::{Format, Image, Machine};
 use crate::noreturn::is_noreturn_import;
@@ -140,7 +140,7 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
             if !A::is_padding(&insn) {
                 body_end = decoded.next_addr();
             }
-            let mut flow = flow_at::<A>(decoded.addr, &insn, &A::State::default(), image);
+            let mut flow = A::flow(&insn, &A::State::default(), image);
             if A::FLOW_READS_STATE && (matches!(flow, Some(Flow::CallIndirect(None) | Flow::JumpIndirect(None))) || A::jumps_by_state(&insn)) {
                 // Over all the bytes, as a literal may lie before `since`.
                 let mut decoder = A::decoder(image, bytes, from);
@@ -150,7 +150,7 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
                         A::step(&mut state, before);
                     }
                 }
-                flow = flow_at::<A>(decoded.addr, &insn, &state, image);
+                flow = A::flow(&insn, &state, image);
                 A::step(&mut state, &insn);
                 since = decoded.next_addr();
             }
@@ -163,6 +163,9 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
                 (state, since) = (A::State::default(), decoded.next_addr());
             }
         }
+    }
+    if !image.jump_labels.is_empty() || !image.patched_code.is_empty() {
+        branch_where_patched::<A>(image, &mut function.controls, start..end);
     }
     if trim {
         function.controls.retain(|c| c.addr < body_end);
@@ -184,6 +187,27 @@ fn decode<A: Arch>(image: &Image, start: u64, end: u64, trim: bool, tables: &[(u
         function.controls.shrink_to_fit();
     }
     function
+}
+
+/// Makes a branch, which goes either way, of each jump and jump label in `range` that a kernel
+/// overwrites. Few images have any, so [`decode`] asks once for a function and not at each step.
+fn branch_where_patched<A: Arch>(image: &Image, controls: &mut Vec<Control>, range: std::ops::Range<u64>) {
+    for control in controls.iter_mut() {
+        if let Flow::Jump(target) = control.flow
+            && let Some(target) = image.patched_jump(control.addr, target)
+        {
+            control.flow = Flow::Branch(target);
+        }
+    }
+    let first = image.jump_labels.partition_point(|&(label, _)| label < range.start);
+    for &(addr, target) in image.jump_labels[first..].iter().take_while(|&&(label, _)| label < range.end) {
+        // The kernel's `nop`, which is no control.
+        if let Err(at) = controls.binary_search_by_key(&addr, |control| control.addr)
+            && let Some(nop) = image.bytes_from(addr).and_then(|bytes| A::decode(image, bytes, addr).next())
+        {
+            controls.insert(at, Control { addr, next: nop.next_addr(), flow: Flow::Branch(target) });
+        }
+    }
 }
 
 /// Resolves what a call or jump target is, when it is not a local function.
@@ -441,7 +465,7 @@ fn code_end<A: Arch>(image: &Image, start: u64, bound: u64, tables: &FxHashMap<u
         for step in steps::<A>(image, bytes, from, marks) {
             let Step::Decoded(decoded) = step else { continue };
             let Some(insn) = decoded.insn else { return decoded.addr };
-            match flow_at::<A>(decoded.addr, &insn, &state, image) {
+            match A::flow(&insn, &state, image) {
                 Some(Flow::Branch(target)) if target > decoded.addr && target < bound => {
                     furthest_target = furthest_target.max(target);
                 }
