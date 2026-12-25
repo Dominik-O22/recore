@@ -273,6 +273,9 @@ fn a_go_function_takes_and_returns_what_its_source_says() {
     // Nothing says what new memory holds, but a string is stored there with its length.
     let boxed = c_of("main.boxed");
     assert!(boxed.contains(" = \"some\";"), "{boxed}");
+    // A method of an interface is called through a table, as Go's own function with two results.
+    let reads = c_of("main.reads");
+    assert!(reads.contains("(r.data,n)") && !reads.contains("RBX"), "{reads}");
     // X15 is always zero.
     let clear = c_of("main.clear");
     assert!(clear.contains("->len = 0;"), "{clear}");

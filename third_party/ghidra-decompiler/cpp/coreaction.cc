@@ -2415,6 +2415,8 @@ int4 ActionDefaultParams::apply(Funcdata &data)
   ProtoModel *evalfp = data.getArch()->evalfp_called; // Special model used when evaluating called funcs
   if (evalfp == (ProtoModel *)0) // If no special evaluation
     evalfp = data.getArch()->defaultfp;	// Use the default model
+  // recore: Go calls through a value as it calls by name
+  const bool isGo = data.getArch()->counts_strings && data.getFuncProto().getModelName() == "golang";
 
   size = data.numCalls();
   for(i=0;i<size;++i) {
@@ -2428,7 +2430,7 @@ int4 ActionDefaultParams::apply(Funcdata &data)
 	  fc->setModel(evalfp);
       }
       else
-	fc->setInternal(evalfp,data.getArch()->types->getTypeVoid());
+	fc->setInternal(isGo ? data.getArch()->getModel("golang") : evalfp,data.getArch()->types->getTypeVoid());
     }
     fc->insertPcode(data);	// Insert any necessary pcode
   }

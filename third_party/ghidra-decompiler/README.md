@@ -54,6 +54,9 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   a struct that is a constant string in one piece, and `ActionSetCasts` in `cpp/coreaction.cc` casts
   none. Marked with `recore:` comments.
 
+- `cpp/coreaction.cc`, `ActionDefaultParams`: a call through a value in a function with Go's convention
+  has that convention. Upstream gives it the compiler spec's default. Marked with a `recore:` comment.
+
 - `cpp/heritage.cc`, `Heritage::splitJoinWrite`: a struct passed in several registers that ends in
   padding is taken apart at the start of its block. Upstream reads the address of an operation that
   it has not made yet, and crashes. Marked with a `recore:` comment.

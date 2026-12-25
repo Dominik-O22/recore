@@ -14,6 +14,7 @@
 #   func boxes(p *any) { *p = "none" }
 #   func boxed() any { return "some" }
 #   func clear(p *string) { log(nil, 0); *p = "" }
+#   func reads(r interface{ read(int) (int, *uint8) }, n int) int { m, bad := r.read(n); if bad != nil { return 0 }; return m }
 #   func wrapped(n int) int { return n }
 # called with its argument on the stack, and `reports`, of C, which calls
 #   func log(b *_Ctype_char, n int) {}
@@ -151,6 +152,18 @@ clear:
     add rsp, 8
     ret
 clear_end:
+reads:
+    sub rsp, 8
+    mov rdx, [rax + 24]
+    mov rax, rbx
+    mov rbx, rcx
+    call rdx
+    test rbx, rbx
+    je 1f
+    xor eax, eax
+1:  add rsp, 8
+    ret
+reads_end:
 main.wrapped.abi0:
 wrapped:
     mov rax, [rsp + 8]
@@ -200,7 +213,7 @@ none:
 some:
     .ascii "some of the strings that follow"
     .balign 8
-    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, boxed, clear, wrapped, reports
+    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, boxed, clear, reads, wrapped, reports
 runtime.erodata:
 full:
     .asciz "the disk is nearly full"
@@ -420,6 +433,11 @@ first_xs:
     .byte 0
     function "main.clear", clear
     parameter "p", 0, strings
+    .byte 0
+    function "main.reads", reads
+    parameter "r", 0, any
+    parameter "n", 0, int
+    parameter "~r0", 1, int
     .byte 0
     function "main.wrapped", wrapped
     parameter "n", 0, int
