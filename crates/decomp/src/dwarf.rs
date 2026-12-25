@@ -293,16 +293,19 @@ fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Re
         let clones: HashSet<u64> = file.symbols().filter(|symbol| symbol.name().is_ok_and(|name| [".isra.", ".constprop.", ".part."].iter().any(|mark| name.contains(mark)))).map(|symbol| symbol.address()).collect();
         let (mut functions, mut globals) = (Vec::new(), Vec::new());
         for (index, (survey, ())) in surveys.into_iter().enumerate() {
-            functions.extend(survey.functions.into_iter().map(|(offset, addr)| ((index, offset), addr)));
+            // Go passes arguments and results in registers of its own, and describes a result as one
+            // more parameter: read as C's, its prototypes are wrong.
+            let prototypes = reader.language(index) != Some(gimli::DW_LANG_Go);
+            functions.extend(survey.functions.into_iter().map(|(offset, addr)| ((index, offset), addr, prototypes)));
             globals.extend(survey.globals.into_iter().map(|(offset, addr)| ((index, offset), addr)));
         }
         let mut parameters = BTreeMap::new();
-        for (die, addr) in functions {
+        for (die, addr, prototype) in functions {
             if locations && !parameters.contains_key(&addr) {
                 let found = reader.parameters(die, addr);
                 parameters.insert(addr, found);
             }
-            if !clones.contains(&addr) {
+            if prototype && !clones.contains(&addr) {
                 reader.function(die, addr);
             }
         }
@@ -500,6 +503,15 @@ impl<'a> Reader<'a> {
         self.units[die.0].entry(die.1).ok()
     }
 
+    /// The language the source of the unit at `unit` is written in.
+    fn language(&self, unit: usize) -> Option<gimli::DwLang> {
+        let mut entries = self.units[unit].entries();
+        match entries.next_dfs().ok()??.attr_value(gimli::DW_AT_language)? {
+            gimli::AttributeValue::Language(language) => Some(language),
+            _ => None,
+        }
+    }
+
     /// The debug information the unit at `unit` is part of: the file's, or the supplementary
     /// file's.
     fn dwarf_of(&self, unit: usize) -> &gimli::Dwarf<Slice<'a>> {
@@ -580,6 +592,8 @@ impl<'a> Reader<'a> {
             return id;
         }
         let Some(entry) = self.entry(die) else { return VOID };
+        // What an entry that is part of itself, which only a malformed file has, holds there.
+        self.seen.insert(die, VOID);
         let number = |name| entry.attr(name).and_then(|attr| attr.udata_value());
         let id = match entry.tag() {
             gimli::DW_TAG_base_type => {
