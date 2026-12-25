@@ -335,13 +335,14 @@ enum Evidence {
 }
 
 /// Where a pass ends the tables that the code reads without a bounds check.
-enum TableEnds<'a> {
-    /// A first pass guesses: at the next of the [`Arch::formed_addresses`], found when first
-    /// needed. Where it reads every table to the length it learns in the end, no other pass is
-    /// needed.
-    Guessed(&'a OnceCell<Vec<u64>>),
-    /// The entry count of each table address, learned from an earlier pass.
-    Learned(FxHashMap<u64, usize>),
+struct TableEnds<'a> {
+    /// The [`Arch::formed_addresses`], found when first needed. A first pass guesses that the
+    /// next of them ends a table. Where it reads every table to the length it learns in the end,
+    /// no other pass is needed.
+    formed: &'a OnceCell<Vec<u64>>,
+    /// In a second pass, the entry count of each table the first one read, if it learned one.
+    /// The others are still guessed: a wrong guess may have hidden the way to them.
+    learned: Option<FxHashMap<u64, Option<usize>>>,
 }
 
 /// A table that a first pass read without a bounds check.
@@ -846,17 +847,18 @@ impl<'a, A: Arch> Explorer<'a, A> {
         }
     }
 
-    /// Cuts a table without a bounds check to the length an earlier pass worked out for it, or
-    /// to the one a first pass guesses.
+    /// Cuts a table without a bounds check to the length an earlier pass worked out for it. One
+    /// that no earlier pass read is cut to a guess.
     fn end_table(&mut self, mut table: Table) -> Table {
         if table.bounded {
             return table;
         }
-        let length = match &self.table_ends {
-            TableEnds::Learned(lengths) => lengths.get(&table.address).copied(),
-            TableEnds::Guessed(formed) => {
-                let (address, entry_size, plausible) = (table.address, table.entry_size, table.entries.len());
-                let cut = length_before_next(formed.get_or_init(|| A::formed_addresses(self.image)), address, entry_size, plausible);
+        let (address, entry_size, plausible) = (table.address, table.entry_size, table.entries.len());
+        let guess = || length_before_next(self.table_ends.formed.get_or_init(|| A::formed_addresses(self.image)), address, entry_size, plausible);
+        let length = match &self.table_ends.learned {
+            Some(lengths) => lengths.get(&address).copied().unwrap_or_else(guess),
+            None => {
+                let cut = guess();
                 self.guesses.push(Guess { address, entry_size, plausible, cut });
                 cut
             }
@@ -918,7 +920,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
             // the code.
             self.data_ref_sites.push((jump, table.address, true));
         }
-        let uncut = !table.bounded && matches!(self.table_ends, TableEnds::Guessed(_));
+        let uncut = !table.bounded && self.table_ends.learned.is_none();
         self.tables.push((jump, table));
         // A length learned now is still learned when the pass ends: data addresses only get
         // closer to a table. Asking sorts all of them, so it is asked ever more rarely.
@@ -1805,7 +1807,7 @@ pub fn discover<A: Arch>(image: &Image, frames: &[(u64, u64)], symbols: &[(u64, 
     };
     let formed = OnceCell::new();
     let run = |rejected: &FxHashSet<u64>| {
-        let first = explore::<A>(image, frames, symbols, &pointers, TableEnds::Guessed(&formed), rejected.clone());
+        let first = explore::<A>(image, frames, symbols, &pointers, TableEnds { formed: &formed, learned: None }, rejected.clone());
         let lengths = first.learned_lengths();
         let right = first.guesses.iter().all(|guess| match lengths.get(&guess.address) {
             Some(&length) => guess.cut == Some(length),
@@ -1816,9 +1818,10 @@ pub fn discover<A: Arch>(image: &Image, frames: &[(u64, u64)], symbols: &[(u64, 
         if right {
             first
         } else {
+            let learned = first.guesses.iter().map(|guess| (guess.address, lengths.get(&guess.address).copied())).collect();
             // Its maps of the code are as large as the second pass's.
             drop(first);
-            explore::<A>(image, frames, symbols, &pointers, TableEnds::Learned(lengths), rejected.clone())
+            explore::<A>(image, frames, symbols, &pointers, TableEnds { formed: &formed, learned: Some(learned) }, rejected.clone())
         }
     };
     let mut explorer = run(&FxHashSet::default());
