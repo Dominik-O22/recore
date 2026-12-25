@@ -5,9 +5,11 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use recore::image::Format;
 use recore::program::Program;
+use recore::report::CallTarget;
 use recore_decomp::isolate::{Options, Status, Worker, returning_callers};
-use recore_decomp::{Decompiled, Kind, Section, Session, Shape, Target, vendored_spec_dir};
+use recore_decomp::{Callers, Decompiled, Kind, Others, Section, Session, Shape, Target, vendored_spec_dir};
 
 /// Whether the worker takes the function at 0x1010 of `code`, raw x86-64 code at 0x1000, for one
 /// that returns a value. Execution starts at 0x1000.
@@ -57,6 +59,7 @@ fn called(after: &[u8]) -> Vec<u8> {
 fn calling(after: &[u8], callee: &[u8]) -> Vec<u8> {
     let mut code = vec![0xe8, 0x0b, 0x00, 0x00, 0x00];
     code.extend(after);
+    assert!(code.len() <= 0x10);
     code.resize(0x10, 0xcc);
     code.extend(callee);
     code
@@ -69,7 +72,7 @@ fn one_decompilation_returns(code: &[u8], entries: &[u64]) -> bool {
     for &entry in entries {
         session.add_function(entry, false).unwrap();
     }
-    session.callers(0x1010, &[0x1000]);
+    session.callers(0x1010, &Callers { calls: vec![0x1000], others: Others::None });
     let function = session.decompile(0x1010).unwrap();
     println!("{}", function.c_text);
     function.returns_value
@@ -86,7 +89,7 @@ fn one_decompilation_returns_what_a_caller_reads() {
     // add eax, 1; ret: the caller reads the low four bytes.
     let code = called(&[0x83, 0xc0, 0x01, 0xc3]);
     let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::X86_64Gcc, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
-    session.callers(0x1010, &[0x1000]);
+    session.callers(0x1010, &Callers { calls: vec![0x1000], others: Others::None });
     let function = session.decompile(0x1010).unwrap();
     assert!(function.returns_value, "{}", function.c_text);
     assert_eq!(function.return_shape.size, 4, "{}", function.c_text);
@@ -100,7 +103,7 @@ fn a_function_with_no_return_left_returns_what_a_caller_reads() {
     code.truncate(0x12);
     code.extend([0xff, 0xff]);
     let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::X86_64Gcc, &[Section { addr: 0x1000, data: &code, readonly: true, code: true }]).unwrap();
-    session.callers(0x1010, &[0x1000]);
+    session.callers(0x1010, &Callers { calls: vec![0x1000], others: Others::None });
     let function = session.decompile(0x1010).unwrap();
     assert!(function.bad_data, "{}", function.c_text);
     assert!(function.returns_value, "{}", function.c_text);
@@ -354,4 +357,247 @@ fn a_function_that_jumps_to_one_that_copies_its_result_returns_the_call() {
     code.extend([0x31, 0xc9, 0x83, 0x3f, 0x00, 0x0f, 0x94, 0xc1, 0x89, 0xc8, 0xc3]);
     let (_, c_text) = decompiled_by_worker("jumps-to-copy", &code);
     assert!(c_text.contains("bVar1 = (bool)func_0x00001020(param_1);\n  return bVar1;"), "{c_text}");
+}
+
+#[test]
+fn a_function_that_jumps_to_another_on_one_path_alone_returns_nothing() {
+    // cmp dword [rdi], 0; je ret; jmp 0x1020; ret. The function at 0x1020 returns a value: mov eax,
+    // [rdi]; ret. On the other path rax is what the caller left there.
+    let mut code = calling(&[0xc3], &[0x83, 0x3f, 0x00, 0x74, 0x02, 0xeb, 0x09, 0xc3]);
+    code.resize(0x20, 0xcc);
+    code.extend([0x8b, 0x07, 0xc3]);
+    let (returns, c_text) = decompiled_by_worker("jumps-on-one-path", &code);
+    assert!(!returns, "{c_text}");
+}
+
+/// Whether the function at 0x1010, `inc dword [rdi]; jmp 0x1020`, returns a value where the one at
+/// 0x1020 has the given prototype: before its callers are given, and once the one at 0x1000 is,
+/// which goes on with `after`.
+fn passing_on(declaration: &str, after: &[u8], others: Others) -> (bool, bool) {
+    ending_in(Target::X86_64Gcc, declaration, &[0xff, 0x07, 0xeb, 0x0c], 0x1012, &calling(after, &[]), others)
+}
+
+/// The same of the function `code` at 0x1010, which jumps to 0x1020 at `jump` and is called at
+/// 0x1000 by `caller`.
+fn ending_in(target: Target, declaration: &str, code: &[u8], jump: u64, caller: &[u8], others: Others) -> (bool, bool) {
+    assert!(caller.len() <= 0x10 && code.len() <= 0x10);
+    let mut image = caller.to_vec();
+    image.resize(0x10, 0xcc);
+    image.extend(code);
+    image.resize(0x20, 0xcc);
+    image.extend(if matches!(target, Target::Aarch64) { arm64(&[0xb940_0000, 0xd65f_03c0]) } else { vec![0x8b, 0x07, 0xc3] });
+    let mut session = Session::new(&vendored_spec_dir().unwrap(), target, &[Section { addr: 0x1000, data: &image, readonly: true, code: true }]).unwrap();
+    let name = declaration.split(['(', '*', ' ']).rfind(|word| ["callee", "printf", "asprintf"].contains(word)).unwrap();
+    session.name_function(0x1020, name).unwrap();
+    session.add_function(0x1020, false).unwrap();
+    session.declare(declaration).unwrap();
+    session.override_tail_call(0x1010, jump).unwrap();
+    session.decompile(0x1020).unwrap();
+    assert!(session.returns_like(0x1010, CallTarget::Function(0x1020)));
+    let alone = session.decompile(0x1010).unwrap();
+    println!("{}", alone.c_text);
+    session.callers(0x1010, &Callers { calls: vec![0x1000], others });
+    session.returns_like(0x1010, CallTarget::Function(0x1020));
+    let function = session.decompile(0x1010).unwrap();
+    println!("{}", function.c_text);
+    (alone.returns_value, function.returns_value)
+}
+
+const INT: &str = "extern int4 callee(int4 *at);";
+const PRINTS: &str = "extern int4 printf(char *format, ...);";
+/// `add eax, 1; ret`
+const READS: [u8; 4] = [0x83, 0xc0, 0x01, 0xc3];
+/// `xor eax, eax; ret`
+const CLEARS: [u8; 3] = [0x31, 0xc0, 0xc3];
+
+#[test]
+fn a_function_that_passes_on_an_int_returns_nothing_where_no_caller_reads_it() {
+    assert_eq!(passing_on(INT, &READS, Others::None), (true, true));
+    assert_eq!(passing_on(INT, &CLEARS, Others::None), (true, false));
+    // jmp over an int3 to the read, and a branch that skips it: test ecx, ecx; je.
+    assert_eq!(passing_on(INT, &[&[0xeb, 0x01, 0xcc][..], &READS].concat(), Others::None), (true, true));
+    assert_eq!(passing_on(INT, &[&[0x85, 0xc9, 0x74, 0x04][..], &READS, &CLEARS].concat(), Others::None), (true, true));
+    // Neither side of a branch reads it.
+    assert_eq!(passing_on(INT, &[&[0x85, 0xc9, 0x74, 0x03][..], &CLEARS, &CLEARS].concat(), Others::None), (true, false));
+    // A pointer is what a function is called for.
+    assert_eq!(passing_on("extern char *callee(int4 *at);", &CLEARS, Others::None), (true, true));
+}
+
+#[test]
+fn a_function_that_passes_on_an_int_returns_it_where_a_caller_may_read_it() {
+    // cmp rcx, [rdx]; jne past the end; add rsp, 24; ret: the caller checks its stack canary and may
+    // return the result.
+    let checks = [0x48, 0x3b, 0x0a, 0x75, 0x05, 0x48, 0x83, 0xc4, 0x18, 0xc3];
+    assert_eq!(passing_on(INT, &checks, Others::None), (true, true));
+    // There are callers that were not given.
+    assert_eq!(passing_on(INT, &CLEARS, Others::Unseen), (true, true));
+}
+
+#[test]
+fn a_function_the_caller_calls_next_may_leave_the_result_or_take_it() {
+    // call 0x100e; add eax, 1; ret, and at 0x100e a ret: GCC keeps a value in a register that a
+    // function of the same file leaves alone.
+    let keeps = [&[0xe8, 0x04, 0, 0, 0][..], &READS, &[0xc3]].concat();
+    assert_eq!(passing_on(INT, &keeps, Others::None), (true, true));
+    // The same with the xor in place of the add.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x03, 0, 0, 0][..], &CLEARS, &[0xc3]].concat(), Others::None), (true, false));
+    // call 0x1020, which writes eax.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x16, 0, 0, 0][..], &READS].concat(), Others::None), (true, false));
+    // At 0x100d mov [rdi], eax; ret: GCC passes arguments of such functions in eax on 32-bit x86.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x03, 0, 0, 0][..], &CLEARS, &[0x89, 0x07, 0xc3]].concat(), Others::None), (true, true));
+    // xchg ecx, eax; xor eax, eax; ret: the result goes on in ecx.
+    assert_eq!(passing_on(INT, &[&[0x91][..], &CLEARS].concat(), Others::None), (true, true));
+    // At 0x100d push rax; pop rax; ret: a function may save the register and restore it.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x03, 0, 0, 0][..], &CLEARS, &[0x50, 0x58, 0xc3]].concat(), Others::None), (true, true));
+    // At 0x100d jmp [rdi]: a switch, or a function that jumps on, but no import.
+    assert_eq!(passing_on(INT, &[&[0xe8, 0x03, 0, 0, 0][..], &CLEARS, &[0xff, 0x27]].concat(), Others::None), (true, true));
+    // syscall, which takes its number in eax.
+    assert_eq!(passing_on(INT, &[&[0x0f, 0x05][..], &CLEARS].concat(), Others::None), (true, true));
+}
+
+#[test]
+fn a_caller_that_overwrites_a_part_of_the_result_may_return_the_rest() {
+    // xor al, al; ret, as `result & ~0xff` compiles to.
+    assert_eq!(passing_on(INT, &[0x30, 0xc0, 0xc3], Others::None), (true, true));
+    assert_eq!(passing_on(INT, &[&[0x30, 0xc0][..], &CLEARS].concat(), Others::None), (true, false));
+}
+
+#[test]
+fn a_function_that_passes_on_the_count_printf_gives_returns_nothing_unless_a_caller_may_read_it() {
+    assert_eq!(passing_on(PRINTS, &CLEARS, Others::Unseen), (true, false));
+    assert_eq!(passing_on(PRINTS, &READS, Others::Unseen), (true, true));
+    // add rsp, 24; ret
+    assert_eq!(passing_on(PRINTS, &[0x48, 0x83, 0xc4, 0x18, 0xc3], Others::None), (true, true));
+}
+
+#[test]
+fn only_a_function_that_prints_gives_a_count_no_one_returns() {
+    // Some call to it was not given, and may read the count.
+    assert_eq!(passing_on(PRINTS, &CLEARS, Others::Seen), (true, true));
+    // asprintf says whether it worked.
+    assert_eq!(passing_on("extern int4 asprintf(char **out, char *format, ...);", &CLEARS, Others::Unseen), (true, true));
+}
+
+#[test]
+fn a_function_that_returns_a_constant_on_one_path_returns_the_int_on_the_other() {
+    // dec esi; je over the jump; jmp 0x1020; xor eax, eax; ret
+    let code = [0xff, 0xce, 0x74, 0x02, 0xeb, 0x0a, 0x31, 0xc0, 0xc3];
+    assert_eq!(ending_in(Target::X86_64Gcc, INT, &code, 0x1014, &calling(&CLEARS, &[]), Others::None), (true, true));
+}
+
+/// `cmp dword [rdi], 0; je ret; jmp 0x1020; ret`
+const ON_ONE_PATH: [u8; 8] = [0x83, 0x3f, 0x00, 0x74, 0x02, 0xeb, 0x09, 0xc3];
+
+#[test]
+fn a_function_returns_what_a_caller_reads_though_one_path_returns_nothing() {
+    // C lets a function return nothing on a path whose result its caller leaves alone.
+    let passes_on = |after: &[u8]| ending_in(Target::X86_64Gcc, INT, &ON_ONE_PATH, 0x1015, &calling(after, &[]), Others::Unseen);
+    assert_eq!(passes_on(&CLEARS), (true, false));
+    assert_eq!(passes_on(&READS), (true, true));
+    // test ecx, ecx; je past the read.
+    assert_eq!(passes_on(&[&[0x85, 0xc9, 0x74, 0x04][..], &READS, &[0xc3]].concat()), (true, true));
+    // add rsp, 24; ret: the caller may return it.
+    assert_eq!(passes_on(&[0x48, 0x83, 0xc4, 0x18, 0xc3]), (true, true));
+    // Some call to it was not given, as one of its own is not.
+    assert_eq!(ending_in(Target::X86_64Gcc, INT, &ON_ONE_PATH, 0x1015, &calling(&CLEARS, &[]), Others::Seen), (true, true));
+}
+
+#[test]
+fn on_arm64_a_result_may_be_the_argument_of_the_next_call() {
+    // ldr w1, [x0]; b 0x1020
+    let code = arm64(&[0xb940_0001, 0x1400_0003]);
+    let passes_on = |caller: &[u32]| ending_in(Target::Aarch64, INT, &code, 0x1014, &arm64(caller), Others::None);
+    // bl 0x1010; mov w0, #0; ret
+    assert_eq!(passes_on(&[0x9400_0004, 0x5280_0000, 0xd65f_03c0]), (true, false));
+    // bl 0x1010; bl 0x1020; ret
+    assert_eq!(passes_on(&[0x9400_0004, 0x9400_0007, 0xd65f_03c0]), (true, true));
+    // bl 0x1010; svc #0; mov w0, #0; ret
+    assert_eq!(passes_on(&[0x9400_0004, 0xd400_0001, 0x5280_0000, 0xd65f_03c0]), (true, true));
+}
+
+#[test]
+fn on_arm64_the_register_as_entered_is_the_first_argument_which_a_function_may_return() {
+    // cbz w1, 0x1018; b 0x1020; ret
+    let code = arm64(&[0x3400_0041, 0x1400_0003, 0xd65f_03c0]);
+    let passes_on = |caller: &[u32]| ending_in(Target::Aarch64, INT, &code, 0x1014, &arm64(caller), Others::None);
+    // bl 0x1010; ret, and with a mov w0, #0 between them.
+    assert_eq!(passes_on(&[0x9400_0004, 0xd65f_03c0]), (true, true));
+    assert_eq!(passes_on(&[0x9400_0004, 0x5280_0000, 0xd65f_03c0]), (true, false));
+}
+
+/// What [`returning_callers`] finds of the function at 0x1010 of `code`, raw x86-64 code at 0x1000
+/// where execution starts.
+fn found_callers(name: &str, code: &[u8]) -> Callers {
+    found_callers_in(name, code, |_| ())
+}
+
+/// The same of a program that `change` changed.
+fn found_callers_in(name: &str, code: &[u8], change: impl FnOnce(&mut Program)) -> Callers {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("code.bin"), code).unwrap();
+    std::fs::write(dir.join("image.toml"), format!("machine = \"x86-64\"\nentry = [0x1000]\n[[region]]\nfile = \"code.bin\"\noffset = 0\nlength = {}\naddress = 0x1000\nexecutable = true\n", code.len())).unwrap();
+    let mut program = Program::load(&dir.join("image.toml")).unwrap();
+    // An image that records the pointers in its data, none of them to this function.
+    program.image.relative_targets = vec![(0x3000, 0x1000)];
+    change(&mut program);
+    returning_callers(&Program::new(program.image, program.analysis), 0x1010)
+}
+
+#[test]
+fn the_callers_of_a_function_are_all_found_or_said_not_to_be() {
+    // call 0x1010; ret, and at 0x1010 a ret.
+    let one = calling(&[0xc3], &[0xc3]);
+    assert_eq!(found_callers("one-caller", &one), Callers { calls: vec![0x1000], others: Others::None });
+    // call 0x1020; ret. The function at 0x1020 jumps to 0x1010, so its caller gets the result.
+    let mut tail = vec![0xe8, 0x1b, 0x00, 0x00, 0x00, 0xc3];
+    tail.resize(0x10, 0xcc);
+    tail.push(0xc3);
+    tail.resize(0x20, 0xcc);
+    tail.extend([0xeb, 0xee]);
+    assert_eq!(found_callers("tail-caller", &tail), Callers { calls: vec![0x1000], others: Others::None });
+    // One that calls itself: test edi, edi; je ret; dec edi; call 0x1010; ret.
+    let itself = calling(&[0xc3], &[0x85, 0xff, 0x74, 0x07, 0xff, 0xcf, 0xe8, 0xf5, 0xff, 0xff, 0xff, 0xc3]);
+    assert_eq!(found_callers("calls-itself", &itself), Callers { calls: vec![0x1000], others: Others::Seen });
+    // jmp 0x1020, where 33 calls to 0x1010 follow each other.
+    let mut many = vec![0xeb, 0x1e];
+    many.resize(0x10, 0xcc);
+    many.push(0xc3);
+    many.resize(0x20, 0xcc);
+    for call in 0..33i32 {
+        many.push(0xe8);
+        many.extend((0x1010 - (0x1020 + 5 * call + 5)).to_le_bytes());
+    }
+    many.push(0xc3);
+    assert_eq!(found_callers("many-callers", &many).others, Others::Seen);
+    // A call that is said never to come back may, where a breakpoint follows it.
+    let stops = found_callers_in("stops-after", &one, |program| program.analysis.calls[0].noreturn = true);
+    assert_eq!(stops, Callers { calls: vec![], others: Others::Seen });
+}
+
+#[test]
+fn a_function_that_other_code_can_reach_has_callers_not_seen() {
+    // call 0x1010; ret, and at 0x1010 a ret.
+    let code = calling(&[0xc3], &[0xc3]);
+    let others = |name: &str, change: fn(&mut Program)| found_callers_in(name, &code, change).others;
+    assert_eq!(others("exported", |program| program.image.exports.push(0x1010)), Others::Unseen);
+    assert_eq!(others("address-in-data", |program| program.image.relative_targets.push((0x3008, 0x1010))), Others::Unseen);
+    // An executable linked for one address records no pointers but the resolvers of its ifuncs.
+    assert_eq!(others("linked-in-place", |program| program.image.format = Format::Elf), Others::Unseen);
+    assert_eq!(others("kernel", |program| program.image.kernel_image = true), Others::Unseen);
+}
+
+#[test]
+fn a_library_may_call_its_own_function_as_an_import() {
+    // call 0x1010; ret, and at 0x1010 a ret.
+    let code = calling(&[0xc3], &[0xc3]);
+    let called = |name: &str, own: u64| {
+        found_callers_in(name, &code, |program| {
+            program.image.exports.push(0x1010);
+            program.image.own_slots = vec![(own, 0x4000)];
+            program.analysis.calls[0].target = CallTarget::Import(0x4000);
+        })
+    };
+    assert_eq!(called("own-slot", 0x1010), Callers { calls: vec![0x1000], others: Others::Unseen });
+    assert_eq!(called("other-slot", 0x1000), Callers { calls: vec![], others: Others::Unseen });
 }

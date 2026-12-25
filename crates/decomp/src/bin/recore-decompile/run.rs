@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use recore::program::Program;
+use recore_decomp::Callers;
 use recore_decomp::isolate::{FunctionRecord, Options, Status, Worker, returning_callers};
 
 use crate::report::{BinaryReport, Slow, Summary};
@@ -48,7 +49,7 @@ struct Binary {
     /// Shards not yet finished; the reports are written when it reaches zero.
     pending: usize,
     /// The calls to each of `functions`, read once for all its shards: see [`callers_of`].
-    callers: Arc<Callers>,
+    callers: Arc<CallersOf>,
     records: Vec<FunctionRecord>,
     c_text: Vec<(u64, String)>,
 }
@@ -215,12 +216,12 @@ fn finish(config: &Config, binary: &mut Binary) -> Result<Vec<FunctionRecord>> {
 }
 
 /// The calls to each function, as [`returning_callers`] picks them.
-type Callers = HashMap<u64, Vec<u64>>;
+type CallersOf = HashMap<u64, Callers>;
 
 /// The calls to each of `functions` of the binary at `path`, from the analysis the worker keeps
 /// on disk. A binary that does not load has none, and fails in the worker.
-fn callers_of(path: &Path, functions: &[u64]) -> Callers {
-    let Ok(image) = recore::Image::load(path) else { return Callers::new() };
+fn callers_of(path: &Path, functions: &[u64]) -> CallersOf {
+    let Ok(image) = recore::Image::load(path) else { return CallersOf::new() };
     let analysis = recore::cache::analyze(path, &image);
     let program = Program::new(image, analysis);
     functions.iter().map(|&addr| (addr, returning_callers(&program, addr))).collect()
@@ -246,7 +247,7 @@ fn worker(options: &Options, path: &Path) -> Worker {
 /// dies or stalls costs only the function it was working on: that one is recorded as crashed or
 /// timed out. The C of a function can depend on the ones its worker decompiled before it, so the
 /// next child first decompiles those again.
-fn run_shard(mut worker: Worker, timeout: Duration, addrs: &[u64], callers: &Callers) -> (Vec<FunctionRecord>, Vec<(u64, String)>) {
+fn run_shard(mut worker: Worker, timeout: Duration, addrs: &[u64], callers: &CallersOf) -> (Vec<FunctionRecord>, Vec<(u64, String)>) {
     for &addr in addrs {
         if let Some(calls) = callers.get(&addr) {
             worker.callers(addr, || calls.clone());
@@ -379,7 +380,7 @@ mod tests {
         };
         let worker = Worker::new(command, Path::new("none"), &Options { callees_first: false, ..Options::default() });
         let addrs: Vec<u64> = (1..=16).collect();
-        let (records, _) = run_shard(worker, Duration::from_secs(1), &addrs, &Callers::new());
+        let (records, _) = run_shard(worker, Duration::from_secs(1), &addrs, &CallersOf::new());
         let hung: Vec<bool> = records.iter().map(|record| record.status == Status::Timeout).collect();
         assert_eq!(hung, addrs.iter().map(|addr| addr % 3 == 2).collect::<Vec<_>>());
         let marked: Vec<bool> = records.iter().map(|record| record.after_failure).collect();

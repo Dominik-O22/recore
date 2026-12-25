@@ -27,7 +27,7 @@ use recore::edits::Edits;
 use recore::structs::{Recovered, auto_function};
 
 use crate::members::Access;
-use crate::{Converged, Decompiled, Facts, Flow, Instruction, Local, Session, Shape, StructReport, Style};
+use crate::{Callers, Converged, Decompiled, Facts, Flow, Instruction, Local, Others, Session, Shape, StructReport, Style};
 
 /// Where switch targets come from.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -186,9 +186,9 @@ enum Request {
     Recovered(String),
     /// Decompile the function for what struct recovery made of its objects.
     Structs(u64),
-    /// Calls to the function from other functions that come back, as [`returning_callers`]
-    /// picks them, for each later decompilation of it. Not answered.
-    Callers(u64, Vec<u64>),
+    /// The callers of the function, as [`returning_callers`] picks them, for each later
+    /// decompilation of it. Not answered.
+    Callers(u64, Callers),
 }
 
 impl Request {
@@ -215,19 +215,59 @@ fn address_space() -> Option<u64> {
 pub const CALLER_SAMPLE: usize = 32;
 
 /// Up to [`CALLER_SAMPLE`] of the calls to the function at `entry` that come back to the code
-/// after them, from other functions, picked at even steps through all the calls to it. Given to a
-/// [`Worker`] with [`Worker::callers`], they let the decompiler take the function as returning
-/// a value where its own code shows none and the code after one of them reads the result.
-pub fn returning_callers(program: &Program, entry: u64) -> Vec<u64> {
-    let body = program.body(entry);
-    let calls = program.call_indices_to(entry);
-    calls
-        .iter()
-        .step_by(calls.len().div_ceil(CALLER_SAMPLE).max(1))
-        .map(|&index| &program.analysis.calls[index])
-        .filter(|call| !call.tail && !call.noreturn && !body.iter().any(|&(start, end)| (start..end).contains(&call.at)))
-        .map(|call| call.at)
-        .collect()
+/// after them, from other functions, picked at even steps through all the calls to it. A function
+/// that ends by jumping to it hands its result on, so the calls to that one count too, as far as
+/// there is room. Given to a [`Worker`] with [`Worker::callers`], they let the decompiler take the
+/// function as returning a value where its own code shows none and the code after one of them reads
+/// the result, and as returning nothing where it only passes on another's result and none does.
+pub fn returning_callers(program: &Program, entry: u64) -> Callers {
+    let mut callers = Callers::default();
+    let mut reached = vec![entry];
+    let mut next = 0;
+    while let Some(&function) = reached.get(next) {
+        next += 1;
+        // A shared library may call its own function as it does an import: see `Image::own_slots`.
+        let slots = &program.image.own_slots;
+        let own = slots[slots.partition_point(|slot| slot.0 < function)..].iter().take_while(|slot| slot.0 == function).flat_map(|&(_, slot)| program.call_indices_to(slot));
+        let mut sites: Vec<usize> = program.call_indices_to(function).iter().chain(own).copied().collect();
+        sites.sort_unstable();
+        let room = CALLER_SAMPLE - callers.calls.len();
+        if next > 1 && sites.len() > room {
+            callers.others = Others::Seen;
+            break;
+        }
+        if sites.len() > room {
+            callers.others = Others::Seen;
+        } else if sites.is_empty() || called_from_elsewhere(program, function) {
+            callers.others = callers.others.max(Others::Unseen);
+        }
+        let body = program.body(function);
+        for call in sites.iter().step_by(sites.len().div_ceil(room.max(1)).max(1)).map(|&index| &program.analysis.calls[index]) {
+            // One said never to come back is left out, though it may: before a breakpoint, say.
+            if call.noreturn || body.iter().any(|&(start, end)| (start..end).contains(&call.at)) {
+                callers.others = Others::Seen;
+            } else if call.tail {
+                for owner in program.owners(call.at) {
+                    if !reached.contains(&owner) {
+                        reached.push(owner);
+                    }
+                }
+            } else {
+                callers.calls.push(call.at);
+            }
+        }
+    }
+    callers
+}
+
+/// Whether code recore sees no call in may call the function at `entry`: another image that it is
+/// exported to, or whatever is handed a pointer to it. An image that records no pointers in its data
+/// may hold one all the same: an ELF executable linked for one address records only the resolvers of
+/// its `ifunc`s. A kernel exports functions to its modules by a table that recore does not read.
+fn called_from_elsewhere(program: &Program, entry: u64) -> bool {
+    let image = &program.image;
+    let fixed = image.format == Format::Elf && !image.position_independent && !image.kernel_module;
+    fixed || image.kernel_image || image.relative_targets.is_empty() || image.exports.contains(&entry) || program.refs_to(entry).next().is_some() || image.relative_targets.iter().any(|&(_, target)| target == entry)
 }
 
 /// Callees with more code than this, in bytes, are not decompiled ahead of their callers. The few
@@ -574,12 +614,12 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         }
     };
     // The calls to each function the parent gave with Request::Callers.
-    let mut given: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut given: HashMap<u64, Callers> = HashMap::new();
     // A function whose own code shows no value returned may still return one that a caller
     // reads, which only the callers show. The session reads them only for such a function.
-    let decompile = |session: &mut Session, given: &HashMap<u64, Vec<u64>>, entry: u64| -> Result<Decompiled> {
-        if let Some(calls) = given.get(&entry) {
-            session.callers(entry, calls);
+    let decompile = |session: &mut Session, given: &HashMap<u64, Callers>, entry: u64| -> Result<Decompiled> {
+        if let Some(callers) = given.get(&entry) {
+            session.callers(entry, callers);
         }
         session.decompile(entry)
     };
@@ -699,16 +739,18 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
                 send(&Event::Edited(done))?;
                 continue;
             }
-            Request::Callers(function, calls) => {
-                given.insert(function, calls);
+            Request::Callers(function, callers) => {
+                given.insert(function, callers);
                 continue;
             }
             Request::Decompile(addr) | Request::DecompileUnnamed(addr) | Request::Parameters(addr) => addr,
         };
         if let (Request::Decompile(_), Some((event, with_callers))) = (&request, ready.remove(&addr)) {
-            // One that came out void before its callers were given returns a value if they read it.
+            // One that came out void before its callers were given returns a value if they read it,
+            // and one that passes on a callee's result may return nothing if they do not.
             let void = matches!(&event, Event::Done { record, .. } if !record.returns_value);
-            if with_callers || !void || !given.get(&addr).is_some_and(|calls| session.callers_read(addr, calls)) {
+            let overturned = |session: &mut Session, callers: &Callers| if void { session.callers_read(addr, callers) } else { session.callers_ignore(addr, callers) };
+            if with_callers || !given.get(&addr).is_some_and(|callers| overturned(&mut session, callers)) {
                 send(&event)?;
                 continue;
             }
@@ -1023,7 +1065,7 @@ impl Process {
     /// Sends one request and waits up to `timeout` for the answer, with the calls to the function
     /// it decompiles first if `callers` has them and the child was not given them yet. Setup
     /// still under way does not count towards `timeout`.
-    fn ask(&mut self, request: Request, callers: &HashMap<u64, Vec<u64>>, timeout: Duration) -> Result<Event, Failure> {
+    fn ask(&mut self, request: Request, callers: &HashMap<u64, Callers>, timeout: Duration) -> Result<Event, Failure> {
         self.wait_ready()?;
         let mut lines = String::new();
         if let Some((&function, calls)) = request.function().and_then(|function| callers.get_key_value(&function))
@@ -1087,7 +1129,7 @@ pub struct Worker {
     /// The functions that crashed a child since the last record: see [`FunctionRecord::crashed`].
     crashed: Vec<u64>,
     /// The calls to each function given with [`Worker::callers`].
-    callers: HashMap<u64, Vec<u64>>,
+    callers: HashMap<u64, Callers>,
     /// See [`Worker::until`].
     until: Option<Instant>,
     /// See [`Worker::callees_left`].
@@ -1116,14 +1158,14 @@ impl Worker {
         Worker { command: Box::new(command), options: options.clone(), process: None, avoid: HashSet::new(), lost: false, crashed: Vec::new(), callers: HashMap::new(), until: None, callees_left: 0 }
     }
 
-    /// Gives the calls to `function` from other functions that come back, as
-    /// [`returning_callers`] picks them, for every later decompilation of it that is shown: one
-    /// asked for, and one ahead of a caller that is kept for when it is. `calls` runs the first
-    /// time a function is given. A function whose own code shows no value returned is then
-    /// taken as returning one where the code after one of these calls reads the result.
+    /// Gives the callers of `function`, as [`returning_callers`] picks them, for every later
+    /// decompilation of it that is shown: one asked for, and one ahead of a caller that is kept for
+    /// when it is. `callers` runs the first time a function is given. A function whose own code
+    /// shows no value returned is then taken as returning one where the code after a call reads the
+    /// result, and one that only passes on another's result as returning nothing where none does.
     /// Without them it stays as its own code has it.
-    pub fn callers(&mut self, function: u64, calls: impl FnOnce() -> Vec<u64>) {
-        self.callers.entry(function).or_insert_with(calls);
+    pub fn callers(&mut self, function: u64, callers: impl FnOnce() -> Callers) {
+        self.callers.entry(function).or_insert_with(callers);
     }
 
     /// From `until` on, no callee is decompiled ahead of its caller any more, and a function that

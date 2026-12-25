@@ -345,6 +345,26 @@ pub struct JumpTable {
     pub targets: Vec<u64>,
 }
 
+/// What calls a function, for what its callers do with its result: see [`Session::callers`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Callers {
+    /// Calls to it from other functions that come back.
+    pub calls: Vec<u64>,
+    pub others: Others,
+}
+
+/// The calls to a function that are not among [`Callers::calls`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub enum Others {
+    /// There are none, so a result that none of the calls given reads is read by no one.
+    #[default]
+    None,
+    /// Code in which recore sees no call may call it.
+    Unseen,
+    /// recore sees calls it leaves out.
+    Seen,
+}
+
 /// A variable of a decompiled function: a parameter, a stack variable or a temporary.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Local {
@@ -832,24 +852,33 @@ impl Session {
         unsafe { ffi::rd_returns_like(self.raw.as_ptr(), function, callee, import.into(), err.as_mut_ptr(), err.len()) != 0 }
     }
 
-    /// Gives `calls`, calls to `function` from other functions that come back, for its next
-    /// decompilation. If its own code shows no value returned, as that of one that ends by
-    /// calling a function of no known prototype does, and the code after one of them reads the
-    /// register a result comes back in before anything writes it, that decompilation takes it
-    /// as returning as many bytes as the widest such read, or the whole register where the
-    /// register also passes an argument, and no more than its own code holds of it. Not where
-    /// the function leaves that register as it found it: a caller that knows so goes on using
-    /// its own value. The session reads each function's callers once.
-    pub fn callers(&mut self, function: u64, calls: &[u64]) {
-        unsafe { ffi::rd_callers(self.raw.as_ptr(), function, calls.as_ptr(), calls.len()) }
+    /// Gives the callers of `function` for its next decompilation. If its own code shows no value
+    /// returned, as that of one that ends by calling a function of no known prototype does, and the
+    /// code after one of them reads the register a result comes back in before anything writes it,
+    /// that decompilation takes it as returning as many bytes as the widest such read, or the whole
+    /// register where the register also passes an argument, and no more than its own code holds of it.
+    /// Not where the function leaves that register as it found it: a caller that knows so goes on
+    /// using its own value. One that only passes on the result of a function it ends in, as
+    /// [`Session::returns_like`] says, returns nothing if nothing reads that. The session reads each
+    /// function's callers once.
+    pub fn callers(&mut self, function: u64, callers: &Callers) {
+        unsafe { ffi::rd_callers(self.raw.as_ptr(), function, callers.calls.as_ptr(), callers.calls.len(), callers.others as i32) }
     }
 
-    /// Whether the code after one of `calls`, calls to `function` given as for
+    /// Whether the code after one of the calls in `callers`, given as for
     /// [`Session::callers`], reads the register a result comes back in, without decompiling
     /// `function`. Its next decompilation does not read them again.
-    pub fn callers_read(&mut self, function: u64, calls: &[u64]) -> bool {
-        self.callers(function, calls);
+    pub fn callers_read(&mut self, function: u64, callers: &Callers) -> bool {
+        self.callers(function, callers);
         unsafe { ffi::rd_callers_read(self.raw.as_ptr(), function) != 0 }
+    }
+
+    /// Whether `function`, last decompiled without its callers as passing on the result of a
+    /// function it ends in, returns nothing: `callers`, given as for [`Session::callers`], ignore
+    /// it. Its next decompilation says so.
+    pub fn callers_ignore(&mut self, function: u64, callers: &Callers) -> bool {
+        self.callers(function, callers);
+        unsafe { ffi::rd_callers_ignore(self.raw.as_ptr(), function) != 0 }
     }
 
     /// With `keep`, every later [`Session::decompile`] prints each line of C after the address of
