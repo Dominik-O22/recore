@@ -90,6 +90,10 @@ pub enum Compiled {
     Unknown,
 }
 
+/// Says which types of the kernel's that a module's BTF leaves open are for the engine to size, by
+/// what each function reads of a parameter of one: those that may have eight bytes, and on arm64
+/// only the ones no function reads eight of.
+///
 /// Has the parameters of a type of the kernel's that the BTF of the arm64 module `image` leaves
 /// open take four bytes, where the type may have eight and of all the functions that take one, some
 /// read it and none reads more than four or hands it on to an import that does. That is most often
@@ -133,6 +137,7 @@ pub fn size_parameters(types: &mut Types, image: &Image, analysis: &Analysis) {
             register += passed.registers;
         }
     }
+    types.open.retain(|kind| !reads.get(kind).is_some_and(|reads| reads.1));
     reads.retain(|_, reads| *reads == (true, false));
     let four: HashMap<TypeId, TypeId> = reads.into_keys().map(|kind| (kind, types.add(Type::Base { base: Base::Unknown, size: 4 }))).collect();
     types.open.extend(four.values());

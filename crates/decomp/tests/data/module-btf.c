@@ -41,6 +41,7 @@ int request(struct platform_device **pdevs, unsigned long flags) { return pdevs[
 void *parent(struct device *dev) { return dev->parent; }
 int locked(rwlock_t *lock, fmode_t mode) { return lock->owner && mode; }
 _Bool bytes(size_t length, unsigned char byte) { return length == byte; }
+int half(unsigned short value, short bits) { return value + bits; }
 struct kobject { const char *name; };
 long shown(struct kobject *kobj, struct kobj_attribute *attr) { return attr->mode + *kobj->name; }
 #else
@@ -97,6 +98,14 @@ struct gauge {
 };
 _Bool gauge_ready(struct gauge *gauge) { return gauge->ready; }
 int gauge_poll(struct gauge *gauge) { return gauge->poll(gauge) ? 3 : 4; }
+
+// The module says no size of the last four types. The function reads a byte of the first, two of the
+// next, a bit of the third, and two bytes of the last, of which `widget_free` hands on all eight.
+void widget_request(struct widget *widget, char request, unsigned short value, short flags, unsigned long at) {
+    widget->steps[0] = request;
+    widget->steps[1] = value;
+    if (flags & 8) widget->steps[2] = (unsigned short)at;
+}
 
 int (*const probes[])(struct platform_device *) __attribute__((used)) = {widget_probe};
 int (*const modes[])(struct device *) __attribute__((used)) = {widget_mode};

@@ -61,6 +61,14 @@ fn a_size_handed_on_to_the_kernel_stays_whole() {
     assert!(c_text.contains("gen_pool_free_owner(widget,at,bytes_held,"), "{c_text}");
 }
 
+/// A byte or two is all there is of a type only where no function of the module reads more of one,
+/// and a bit read does not say how many more there are.
+#[test]
+fn a_parameter_the_btf_gives_no_size_has_the_bytes_the_code_reads() {
+    let c_text = decompiled("widget_request");
+    assert!(c_text.contains("(widget *widget,uint1 param_2,uint2 param_3,uint4 param_4,undefined8 at)"), "{c_text}");
+}
+
 #[test]
 fn a_value_the_btf_says_is_returned_is() {
     let c_text = decompiled("widget_level");

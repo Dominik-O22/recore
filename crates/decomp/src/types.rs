@@ -137,9 +137,8 @@ pub struct Types {
     /// modules, and the pointers to one. Of such a type an entry says at most how large it is, until
     /// something else tells which it is: see [`Types::learn`].
     pub elsewhere: HashSet<TypeId>,
-    /// Those of [`Types::elsewhere`] that may have eight bytes, and what
-    /// [`crate::compiled::size_parameters`] makes of them. A parameter of one has as many as the
-    /// code reads of it.
+    /// The types a parameter has one byte or two of where its function reads no more, whatever size
+    /// the type has here: [`crate::compiled::size_parameters`] says which.
     pub open: HashSet<TypeId>,
     /// The structs and unions the table has the members of and not the name, which the file that
     /// holds the types [`Types::elsewhere`] stands for has. They too are named by
