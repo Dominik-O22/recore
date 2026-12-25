@@ -415,6 +415,7 @@ fn paired_by(evidence: Evidence) -> &'static str {
     match evidence {
         Evidence::Name => "same name",
         Evidence::Body => "same code",
+        Evidence::Texts => "the only two with these instructions and texts",
         Evidence::Shape => "the only two with these instructions",
         Evidence::Callee => "called from the same place",
         Evidence::Callers => "same callers",

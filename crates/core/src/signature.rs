@@ -96,10 +96,15 @@ pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, 
         Machine::I8051 => return None,
     };
     body.iter().try_fold((0, 0), |(body, shape): (u64, u64), &(start, end)| {
-        let bytes = image.bytes_from(start)?.get(..end.checked_sub(start)? as usize)?;
+        let (bytes, ..) = range_bytes(image, &(start, end))?;
         let (range_body, range_shape) = range(bytes, start, end)?;
         Some((body.rotate_left(17) ^ range_body, shape.rotate_left(17) ^ range_shape))
     })
+}
+
+/// The bytes of a range of code, with where it starts and ends, if the image has them.
+fn range_bytes<'a>(image: &'a Image, &(start, end): &(u64, u64)) -> Option<(&'a [u8], u64, u64)> {
+    Some((image.bytes_from(start)?.get(..end.checked_sub(start)? as usize)?, start, end))
 }
 
 /// The numbers in the code of a function's `body` that the shape of [`hashes`] leaves out and
@@ -111,7 +116,7 @@ pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, 
 pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)]) -> Vec<Option<i128>> {
     let mut found = Vec::new();
     let mut keep = |number| found.push(number);
-    let range = |&(start, end): &(u64, u64)| Some((image.bytes_from(start)?.get(..end.checked_sub(start)? as usize)?, start, end));
+    let range = |range| range_bytes(image, range);
     match image.machine {
         Machine::X86 | Machine::X86_64 => {
             for (bytes, start, end) in body.iter().filter_map(range) {
@@ -267,6 +272,25 @@ impl OffsetTable {
             self.held |= 1 << register.number();
         }
     }
+}
+
+/// The addresses that the 32-bit x86 code of a function's `body` forms or reaches by offsets from
+/// the global offset table, in the order of the code: the analysis does not follow those.
+pub(crate) fn reached_from_offset_table(image: &Image, body: &[(u64, u64)]) -> Vec<u64> {
+    let Some(at) = image.got.filter(|_| image.machine == Machine::X86 && image.position_independent) else { return Vec::new() };
+    let mut found = Vec::new();
+    for (bytes, start, end) in body.iter().filter_map(|range| range_bytes(image, range)) {
+        let (mut decoder, mut table, mut instr) = (Decoder::with_ip(32, bytes, start, DecoderOptions::NONE), OffsetTable::new(at), Instruction::default());
+        while decoder.can_decode() {
+            decoder.decode_out(&mut instr);
+            let mut constants = x86_constants(&decoder, &instr, &FxHashMap::default(), start, end);
+            table.step(image, &instr, &mut constants);
+            if let [Some(Constant { kind: Kind::Address, .. }), _] = constants {
+                found.push(at.wrapping_add_signed((instr.memory_displacement32() as i32).into()));
+            }
+        }
+    }
+    found
 }
 
 /// An x86 function: the hash with its numbers and the one without them, which go to `found`.
