@@ -77,9 +77,9 @@ $ recore-mcp diff libx-before.so --to libx-after.so
     + }
 ...
 changed in numbers only, 17: the same instructions with other constants or offsets, ...
-0x4930 -> 0x48e0  0x1e7b -> 0x1e94
-0x50e0 -> 0x5090  0x1df2 -> 0x1e0b
-0x91e0(XML_GetParsingStatus) -> 0x9040(XML_GetParsingStatus)  0x8c3 -> 0x8c9
+0x4930 -> 0x48e0  (called from the same place)  0x1e7b -> 0x1e94
+0x50e0 -> 0x5090  (same callers)  0x1df2 -> 0x1e0b
+0x91e0(XML_GetParsingStatus) -> 0x9040(XML_GetParsingStatus)  (same name)  0x8c3 -> 0x8c9
 ```
 
 Those numbers are source line numbers that assertions and accounting report, moved by the lines the update added.
