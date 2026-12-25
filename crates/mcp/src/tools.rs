@@ -16,7 +16,7 @@ use recore::arch::{Arch, FieldUse};
 use recore::arm64::Arm64;
 use recore::x86::X86;
 use recore::diff::{Change, Evidence, Pair};
-use recore::report::{CallSite, CallTarget, DataRef};
+use recore::report::{CallSite, CallTarget, DataRef, JumpTable};
 use recore::structs::Refusal;
 use recore_decomp::ObjectReport;
 use recore_decomp::isolate::Status;
@@ -230,7 +230,7 @@ static TOOLS: LazyLock<[Tool; 22]> = LazyLock::new(|| {
         ),
         on_binary(
             "disassemble",
-            "Instructions as Ghidra's listing prints them, grouped into basic blocks with where each block goes next. Each line carries the instruction's bytes and what the analysis knows about it: the function it calls, the string or data it refers to, a switch's targets, a comment. A switch's targets come by the index into its table, which is the case less what the code subtracts from it before. Give `function` for a whole function, or `addr` to start anywhere in code.",
+            "Instructions as Ghidra's listing prints them, grouped into basic blocks with where each block goes next. Each line carries the instruction's bytes and what the analysis knows about it: the function it calls, the string or data it refers to, a switch's targets, a comment. A switch's targets come by the index into its table, which is the case less what the code subtracts from it before. Where the line names a byte table, as in MSVC's code, the case less that is the place in the byte table, and the byte there is the index. Give `function` for a whole function, or `addr` to start anywhere in code.",
             code::disassemble,
         ),
         on_binary(
@@ -947,7 +947,14 @@ fn pool_word(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
     Some(format!("a literal pool word, not code, holding {value:#x}{meaning}, loaded at {}", sites.join(", ")))
 }
 
-/// Which entry of a jump table among the code is at `addr`, where it leads, and the jump that reads it.
+/// The jumps that read the jump tables that [`Program::table_entries`] found.
+fn table_jumps(program: &Program, tables: &[(&JumpTable, usize)]) -> Option<String> {
+    let jumps: Vec<String> = tables.iter().map(|(table, _)| format!("{:#x} in {}", table.jump, program.site_label(table.jump))).collect();
+    Some(format!("read by the jump at {}", few(&jumps, USERS_SHOWN, format_args!("`xrefs` of {:#x} lists all", tables.first()?.0.table))))
+}
+
+/// Which entry of a jump table among the code is at `addr`, or which byte of the table of indexes
+/// after one, where it leads, and the jump that reads it.
 fn table_entry(binary: &Binary, addr: u64) -> Option<String> {
     let program = &binary.program;
     let tables = program.table_entries(addr);
@@ -956,8 +963,11 @@ fn table_entry(binary: &Binary, addr: u64) -> Option<String> {
         Some(target) => format!("which leads to {target:#x}"),
         None => "a case that never happens".into(),
     };
-    let jumps: Vec<String> = tables.iter().map(|(table, _)| format!("{:#x} in {}", table.jump, program.site_label(table.jump))).collect();
-    Some(format!("entry {index}, from 0, of the jump table at {:#x}, not code, {target}, read by the jump at {}", table.table, few(&jumps, USERS_SHOWN, format_args!("`xrefs` of {:#x} lists all", table.table))))
+    let place = match table.entry_at(addr) {
+        Some(_) => format!("entry {}, from 0, of the jump table at {:#x}, not code", code::number(index), table.table),
+        None => format!("byte {}, from 0, of the byte table at {:#x}, not code, which holds index {} into the jump table at {:#x}", code::number((addr - table.end()) as usize), table.end(), code::number(index), table.table),
+    };
+    Some(format!("{place}, {target}, {}", table_jumps(program, &tables)?))
 }
 
 /// What a pointer-sized slot of data holds.
@@ -1398,7 +1408,10 @@ fn function(binary: &mut Binary, args: Function) -> Result<String> {
             .filter(|(_, at)| !at.is_empty())
             .map(|(how, at)| format!("{how} {}", sites(**addr, at)))
             .collect();
-        Ok(writeln!(out, "  {addr:#x} {}: {}", describe(binary, **addr), uses.join("; "))?)
+        // A function that reads a table is after all of it, not its first entry.
+        let tables = binary.program.table_entries(**addr);
+        let table = table_jumps(&binary.program, &tables).filter(|_| tables[0].0.table == **addr).map(|jumps| format!("jump table, {jumps}"));
+        Ok(writeln!(out, "  {addr:#x} {}: {}", table.unwrap_or_else(|| describe(binary, **addr)), uses.join("; "))?)
     })?;
     writeln!(out, "globals{cut}:")?;
     out += &listed;

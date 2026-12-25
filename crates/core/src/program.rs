@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail};
 
 use crate::Image;
+use crate::cfg::Cfg;
 use crate::image::Machine;
 use crate::report::{Analysis, AnalyzedFunction, CallSite, CallTarget, DataRef, JumpTable, MessageSend, StringLiteral};
 
@@ -191,14 +192,41 @@ impl Program {
     }
 
     /// The jump tables among the code that hold `addr`, each with the entry it is in, counted from
-    /// 0. Several jumps may read one table. None when `addr` is in a function's code.
+    /// 0. Several jumps may read one table. For a byte of the table of indexes that MSVC puts right
+    /// after a jump table, that jump table with the entry the byte names. No entry of a jump table when
+    /// `addr` is in a function's code.
     pub fn table_entries(&self, addr: u64) -> Vec<(&JumpTable, usize)> {
         let mut tables: Vec<_> = self.analysis.jump_tables.iter().filter_map(|table| Some((table, table.entry_at(addr)?))).collect();
         // Asked last: few addresses are in a table, and `owners` may go over many functions.
         if !tables.is_empty() && (!self.image.is_code(addr) || !self.owners(addr).is_empty()) {
             tables.clear();
         }
+        if tables.is_empty() {
+            tables.extend(self.index_byte(addr));
+        }
         tables
+    }
+
+    /// The jump table that the bytes up to `addr` hold indexes into, and the index at `addr`. In
+    /// 64-bit code the analysis has those bytes for code of the function.
+    fn index_byte(&self, addr: u64) -> Option<(&JumpTable, usize)> {
+        if !matches!(self.image.machine, Machine::X86 | Machine::X86_64) || !self.image.is_code(addr) {
+            return None;
+        }
+        let table = self.analysis.jump_tables.iter().filter(|table| table.end() <= addr).max_by_key(|table| table.end())?;
+        let indexes = self.image.bytes_from(table.end())?.get(..=(addr - table.end()) as usize)?;
+        if indexes.iter().any(|&index| usize::from(index) >= table.order.len()) {
+            return None;
+        }
+        let graph = crate::cfg::cfg(&self.image, &self.analysis, &self.body(*self.owners(table.jump).first()?));
+        (self.index_bytes(&graph, table)? == table.end()).then_some((table, usize::from(*indexes.last()?)))
+    }
+
+    /// The table of bytes that a switch of the function with the blocks `graph` reads its index
+    /// into `table` from, as MSVC compiles one with few targets for its cases.
+    pub fn index_bytes(&self, graph: &Cfg, table: &JumpTable) -> Option<u64> {
+        let block = graph.blocks.iter().find(|block| (block.start..block.end).contains(&table.jump))?;
+        crate::x86::index_bytes(&self.image, block.start, table)
     }
 
     /// The body of the function at `entry` as `[start, end)` ranges, sorted: its own ranges and

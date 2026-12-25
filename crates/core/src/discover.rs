@@ -939,7 +939,7 @@ impl<'a, A: Arch> Explorer<'a, A> {
                 targets.dedup();
                 let listed = match self.image.machine {
                     Machine::I8051 => &[],
-                    Machine::Arm if crate::arm::may_fall_through(self.image, *jump) => &entries[..count.min(table.entries.len() - 1)],
+                    Machine::Arm if crate::arm::may_fall_through(self.image, *jump) => &entries[..count.min(table.entries.len().saturating_sub(1))],
                     _ => entries,
                 };
                 let order = listed.iter().map(|target| targets.binary_search(target).map_or(JumpTable::UNREACHABLE, |index| index as u16)).collect();

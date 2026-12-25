@@ -142,9 +142,14 @@ impl JumpTable {
         self.order.iter().map(|&target| self.targets.get(usize::from(target)).copied())
     }
 
+    /// Address just past the table's last entry.
+    pub fn end(&self) -> u64 {
+        self.table + self.order.len() as u64 * u64::from(self.entry_size)
+    }
+
     /// Which entry of the table the byte at `addr` is of, counted from 0.
     pub fn entry_at(&self, addr: u64) -> Option<usize> {
-        let offset = addr.checked_sub(self.table).filter(|&offset| offset < self.order.len() as u64 * u64::from(self.entry_size))?;
+        let offset = addr.checked_sub(self.table).filter(|_| addr < self.end())?;
         Some((offset / u64::from(self.entry_size)) as usize)
     }
 }
