@@ -105,6 +105,7 @@ class Merge {
   void trimOpOutput(PcodeOp *op);
   void trimOpInput(PcodeOp *op,int4 slot);
   void mergeRangeMust(VarnodeLocSet::const_iterator startiter,VarnodeLocSet::const_iterator enditer);
+  bool mergeTestOp(PcodeOp *op,int4 max,pair<int4,int4> &clash);	// recore: see merge.cc
   void mergeOp(PcodeOp *op);
   void mergeIndirect(PcodeOp *indop);
   void mergeLinear(vector<HighVariable *> &highvec);

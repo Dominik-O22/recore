@@ -65,6 +65,33 @@ pub fn field_uses(image: &Image, body: &[(u64, u64)], offset: u64) -> Vec<(u64, 
     }
 }
 
+/// The instructions in `body`, as `[start, end)` ranges, that load data covering `addr` from a
+/// literal pool, each with the `[start, end)` it loads.
+pub fn literal_loads(image: &Image, body: &[(u64, u64)], addr: u64) -> Vec<(u64, (u64, u64))> {
+    fn with<A: Arch>(image: &Image, body: &[(u64, u64)], addr: u64) -> Vec<(u64, (u64, u64))> {
+        let mut found = Vec::new();
+        for &(start, end) in body {
+            let Some(bytes) = image.bytes_from(start) else { continue };
+            let bytes = &bytes[..bytes.len().min((end - start) as usize)];
+            let mut state = A::State::default();
+            for decoded in A::decode(image, bytes, start) {
+                let Some(insn) = decoded.insn else { continue };
+                found.extend(A::literal(&insn, &state).filter(|&(from, to)| (from..to).contains(&addr)).map(|literal| (decoded.addr, literal)));
+                match A::flow(&insn, &state, image) {
+                    Some(Flow::Jump(_) | Flow::JumpIndirect(_) | Flow::Return | Flow::Halt) => state = A::State::default(),
+                    _ => A::step(&mut state, &insn),
+                }
+            }
+        }
+        found
+    }
+    match image.machine {
+        Machine::Thumb => with::<crate::thumb::Thumb>(image, body, addr),
+        Machine::Arm => with::<crate::arm::Arm>(image, body, addr),
+        Machine::X86 | Machine::X86_64 | Machine::Aarch64 | Machine::I8051 => Vec::new(),
+    }
+}
+
 /// For each of `calls`, sorted addresses of call instructions in `body`: the first argument,
 /// by position, whose register was given a fixed address that `is_text` accepts, by an
 /// instruction that leads straight to the call. That is how a format string reaches a call, and

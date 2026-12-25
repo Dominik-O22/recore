@@ -162,6 +162,16 @@ impl A32 {
         (self.condition() != 15).then(|| (self.rd(), self.word >> 4 & 0xF000 | self.word & 0xFFF, top))
     }
 
+    /// `MOV`, `MVN` and `MOVW` of a constant: the register and the constant it gets.
+    pub(crate) fn constant(self) -> Option<(usize, u32)> {
+        match (self.move_half(), self.data_processing()) {
+            (Some((register, value, false)), _) => Some((register, value)),
+            (_, Some((13, _, _, rd, Operand::Immediate(value)))) => Some((rd, value)),
+            (_, Some((15, _, _, rd, Operand::Immediate(value)))) => Some((rd, !value)),
+            _ => None,
+        }
+    }
+
     /// A load or store of one register, of a byte, a halfword, a word or two words. Inlined
     /// wherever it is called, so each caller computes only the fields it reads: out of line,
     /// analyzing A32 code executes 20 to 30% more instructions.
@@ -329,26 +339,49 @@ impl Insn {
         }
     }
 
-    /// `MOVW` and `MOVT`: the register, the 16 bits, and whether they are the top half.
-    pub(crate) fn move_half(self) -> Option<(usize, u32, bool)> {
-        match self {
-            Insn::A32(insn) => insn.move_half(),
-            Insn::Thumb(insn) => insn.move_half(),
-        }
+    /// How the instruction reaches an address from the offset that `register` holds, if it does.
+    pub(crate) fn reaches(self, register: usize) -> Option<Reach> {
+        // The two registers a sum adds, and whether a load of a word reads what is there.
+        let (one, other, load) = match self {
+            Insn::A32(insn) => match (insn.data_processing(), insn.transfer()) {
+                (Some((4, _, rn, _, Operand::Shifted { rm, left: 0 })), _) => (rn, rm, false),
+                (_, Some(Access { load: true, size: 4, rn, offset: Offset::Register { rm, left: 0 }, pre: true, up: true, writeback: false, .. })) => (rn, rm, true),
+                _ => return None,
+            },
+            Insn::Thumb(insn) => insn.sum()?,
+        };
+        let base = match register {
+            _ if register == other => one,
+            _ if register == one => other,
+            _ => return None,
+        };
+        Some(match (base, load) {
+            (PC, _) => Reach::Pc(match self {
+                Insn::A32(insn) => insn.pc(),
+                Insn::Thumb(insn) => insn.addr + 4,
+            }),
+            (_, true) => Reach::Index,
+            (_, false) => Reach::Sum,
+        })
     }
 
-    /// An `ADD` of the PC to a register, or a load from the PC plus a register, as
-    /// position-independent code reaches an address from an offset: the register that holds
-    /// the offset, and the PC added.
-    pub(crate) fn pc_sum(self) -> Option<(usize, u64)> {
-        match self {
-            Insn::A32(insn) => match (insn.adds_pc(), insn.transfer()) {
-                (Some((_, offset)), _) => Some((offset, insn.pc())),
-                (_, Some(Access { load: true, size: 4, rn: PC, offset: Offset::Register { rm, left: 0 }, pre: true, up: true, writeback: false, .. })) => Some((rm, insn.pc())),
-                _ => None,
-            },
-            Insn::Thumb(insn) => pc_sum_thumb(&insn).map(|rd| (rd, insn.addr + 4)),
+    /// The registers the instruction overwrites, those a call may change among them. None where
+    /// [`State`] takes every register it names for written: a load or store of two, a multiply,
+    /// a media or a floating-point instruction.
+    pub(crate) fn overwritten(self) -> u16 {
+        let named = match self {
+            Insn::A32(insn) => insn.direct().is_none() && insn.exchange().is_none() && insn.data_processing().is_none() && insn.transfer().is_none() && insn.multiple().is_none() && insn.move_half().is_none(),
+            Insn::Thumb(insn) => insn.wide() && (insn.hw1 & 0xFE40 == 0xE840 || insn.hw1 & 0xEC00 == 0xEC00),
+        };
+        if named {
+            return 0;
         }
+        let mut state = State::default();
+        match self {
+            Insn::A32(insn) => apply_a32(&mut state, insn),
+            Insn::Thumb(insn) => state.apply(insn),
+        }
+        state.written
     }
 
     /// Whether it runs only when a condition holds.
@@ -358,6 +391,18 @@ impl Insn {
             Insn::Thumb(insn) => insn.conditional,
         }
     }
+}
+
+/// How code reaches an address from an offset in a register.
+#[derive(Clone, Copy)]
+pub(crate) enum Reach {
+    /// It adds the PC, to the offset or in a load.
+    Pc(u64),
+    /// It loads a word from another register plus the offset, as from a slot of the global offset
+    /// table.
+    Index,
+    /// It adds another register.
+    Sum,
 }
 
 /// Decodes the A32 word at `offset` into `bytes`, which are loaded at `base`. Inlined into
@@ -832,12 +877,15 @@ impl Arch for Arm {
     }
 
     /// A pointer to code: to Thumb code with the Thumb bit, to A32 code at a word without it.
+    /// Only code has the bit. An address outside it is one of data, which text begins at any
+    /// byte of.
     fn address_taken(insn: &Insn, state: &State, image: &Image) -> Option<u64> {
-        let address = completed_address(insn, state, image)?;
+        let address = u64::from(completed_address(insn, state, image)?);
         match address & 3 {
-            0 => Some(u64::from(address)),
-            1 | 3 => Some(u64::from(address & !1)),
-            _ => None,
+            0 => Some(address),
+            _ if !image.is_code(address) => Some(address),
+            2 => None,
+            _ => Some(address & !1),
         }
     }
 
@@ -1031,7 +1079,7 @@ fn marked(pointer: u64) -> (u64, InstructionSet) {
 /// Finishes loading a 32-bit ARM ELF: takes the Thumb bit off the addresses of code that the
 /// file gives with it, and makes the map of instruction sets.
 pub(crate) fn load(file: &object::File, image: &mut Image) {
-    use object::{Object, ObjectSection, ObjectSymbol};
+    use object::{Object, ObjectSection, ObjectSymbol, elf};
     let code: Vec<(u64, u64)> = image.sections.iter().filter(|section| section.executable).map(|section| (section.addr, section.end())).collect();
     let is_code = |addr: u64| code.iter().any(|&(start, end)| (start..end).contains(&addr));
     let reads = |start: u64| start.is_multiple_of(4) && image.bytes_from(start).is_some_and(|bytes| reads_as_a32(&bytes[..bytes.len().min(48)]));
@@ -1056,6 +1104,7 @@ pub(crate) fn load(file: &object::File, image: &mut Image) {
     let frames = exception_index(file);
     seeds.extend(frames.iter().filter(|&&(start, _)| reads(start)).map(|&(start, _)| (start, InstructionSet::A32)));
 
+    image.got = crate::image::dynamic(file, |tag| tag == elf::DT_PLTGOT).next();
     image.entry &= !1;
     for export in &mut image.exports {
         *export &= !1;
@@ -1320,9 +1369,9 @@ mod tests {
 
     #[test]
     fn position_independent_code_takes_the_address_of_a_function() {
-        // LDR R3, [PC, #0] reads 0x1001 at 0x2008; ADD R3, PC, R3 at 0x2004 adds 0x200C: the
-        // Thumb function at 0x300C.
-        let mut image = image(&[0xE59F_3000, 0xE08F_3003, 0x0000_1001], &[], 0x2000);
+        // LDR R3, [PC, #0] reads 1 at 0x2008; ADD R3, PC, R3 at 0x2004 adds 0x200C: the Thumb
+        // function at 0x200C, BX LR.
+        let mut image = image(&[0xE59F_3000, 0xE08F_3003, 1], &[0x4770], 0x2000);
         // A relocation says the image is loaded anywhere, so the literal is no address itself.
         image.relative_targets = vec![(0x4000, 0x2000)];
         let section = &image.sections[0];
@@ -1336,7 +1385,22 @@ mod tests {
                 taken
             })
             .collect();
-        assert_eq!(taken, [None, Some(0x300C)]);
+        assert_eq!(taken, [None, Some(0x200C)]);
+    }
+
+    #[test]
+    fn a_pool_word_with_bit_0_set_is_text_at_an_odd_address_or_a_pointer_to_thumb_code() {
+        // LDR R0, LDR R1 and LDR R2 of the pool after BX LR: text at 0x2001 and 0x2006, and the
+        // Thumb code at 0x101C, PUSH {R4, LR}; POP {R4, PC}.
+        let mut image = image(&[0xE59F_0008, 0xE59F_1008, 0xE59F_2008, 0xE12F_FF1E, 0x2001, 0x2006, 0x101D], &[0xB510, 0xBD10], 0x1000);
+        image.sections.push(Section { name: ".rodata".into(), addr: 0x2000, data: b"\0Host\0Port\0".to_vec(), file_offset: None, executable: false, writable: false });
+        image.instruction_sets = vec![(0x1000, InstructionSet::A32), (0x101C, InstructionSet::Thumb)];
+        let analysis = crate::analysis::analyze(&image);
+        let strings: Vec<(u64, &str)> = analysis.strings.iter().map(|string| (string.addr, string.text.as_str())).collect();
+        assert_eq!(strings, [(0x2001, "Host"), (0x2006, "Port")]);
+        let taken: Vec<(u64, u64)> = analysis.data_refs.iter().filter(|reference| !reference.access).map(|reference| (reference.from, reference.to)).collect();
+        assert_eq!(taken, [(0x1000, 0x2001), (0x1004, 0x2006), (0x1008, 0x101C)]);
+        assert!(analysis.functions.iter().any(|function| function.addr == 0x101C));
     }
 
     /// The jump tables that analysis finds in `words` at 0x1000.

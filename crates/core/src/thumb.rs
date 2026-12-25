@@ -213,6 +213,13 @@ impl Insn {
         (self.hw1 & 0xFF7F == 0xF85F).then(|| self.rt())
     }
 
+    /// The constant of a 32-bit data-processing instruction: a modified immediate, or the twelve
+    /// bits of `ADDW` and `SUBW`.
+    pub(crate) fn immediate(self) -> u32 {
+        let imm12 = u32::from(self.hw1 >> 10 & 1) << 11 | u32::from(self.hw2 >> 12 & 7) << 8 | u32::from(self.hw2 & 0xFF);
+        if self.hw1 & 0x0200 == 0 { expand_immediate(imm12) } else { imm12 }
+    }
+
     /// `ADR` and `ADR.W`: the register and the address it gets.
     pub(crate) fn adr(self) -> Option<(usize, u64)> {
         let pc = aligned_pc(self.addr);
@@ -240,6 +247,37 @@ impl Insn {
         let (hw1, hw2) = (u32::from(self.hw1), u32::from(self.hw2));
         let value = (hw1 & 15) << 12 | (hw1 >> 10 & 1) << 11 | (hw2 >> 12 & 7) << 8 | hw2 & 0xFF;
         Some((self.rd(), value, top))
+    }
+
+    /// `MOVS`, `MOV.W`, `MVN` and `MOVW` of a constant: the register and the constant it gets.
+    pub(crate) fn constant(self) -> Option<(usize, u32)> {
+        if !self.wide() {
+            return (self.hw1 >> 11 == 0b00100).then(|| (self.low_register(8), u32::from(self.hw1 & 0xFF)));
+        }
+        match self.hw1 & 0xFBEF {
+            0xF04F if self.hw2 & 0x8000 == 0 => Some((self.rd(), self.immediate())),
+            0xF06F if self.hw2 & 0x8000 == 0 => Some((self.rd(), !self.immediate())),
+            _ => self.move_half().filter(|&(.., top)| !top).map(|(register, value, _)| (register, value)),
+        }
+    }
+
+    /// The registers of an `ADD` of two, or of a load of a word from the sum of two, and whether
+    /// it is the load.
+    pub(crate) fn sum(self) -> Option<(usize, usize, bool)> {
+        let (hw1, hw2) = (self.hw1, self.hw2);
+        if !self.wide() {
+            return match self.high() {
+                Some((0, rd, rm)) => Some((rd, rm, false)),
+                _ if matches!(hw1 >> 9, 0b0001100 | 0b0101100) => Some((self.low_register(3), self.low_register(6), hw1 >> 14 != 0)),
+                _ => None,
+            };
+        }
+        let rm = usize::from(hw2 & 15);
+        match hw1 & 0xFFF0 {
+            0xEB00 if hw2 & 0x70F0 == 0 => Some((self.rn(), rm, false)),
+            0xF850 if hw2 & 0x0FF0 == 0 && self.rn() != PC => Some((self.rn(), rm, true)),
+            _ => None,
+        }
     }
 
     /// `TBB [Rn, Rm]` or `TBH [Rn, Rm, LSL #1]`: `(Rn, Rm, entry size)`.
@@ -284,8 +322,7 @@ impl Insn {
                 _ => None,
             };
         }
-        let imm12 = u32::from(self.hw1 >> 10 & 1) << 11 | u32::from(self.hw2 >> 12 & 7) << 8 | u32::from(self.hw2 & 0xFF);
-        (self.hw1 & 0xFBF0 == 0xF1B0 && self.hw2 & 0x8F00 == 0x0F00).then(|| (self.rn(), expand_immediate(imm12)))
+        (self.hw1 & 0xFBF0 == 0xF1B0 && self.hw2 & 0x8F00 == 0x0F00).then(|| (self.rn(), self.immediate()))
     }
 
     /// Whether the instruction may set the condition flags. Those that cannot are loads and
@@ -555,8 +592,7 @@ impl State {
                 if modified && flags && insn.rd() == PC && matches!(operation, 0b0000 | 0b0100 | 0b1000 | 0b1101) {
                     return;
                 }
-                let imm12 = u32::from(hw1 >> 10 & 1) << 11 | u32::from(hw2 >> 12 & 7) << 8 | u32::from(hw2 & 0xFF);
-                let value = if modified && operation == 0b0010 && rn == PC { Value::Const(expand_immediate(imm12)) } else { Value::Unknown };
+                let value = if modified && operation == 0b0010 && rn == PC { Value::Const(insn.immediate()) } else { Value::Unknown };
                 self.set(insn.rd(), value);
             }
             // Branches and other control: of these only a call and MRS write a register.

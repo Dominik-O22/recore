@@ -183,6 +183,10 @@ pub struct Image {
     /// code are function pointers or, in computed-goto tables, labels. Not those of a Linux
     /// kernel's jump labels, which point inside functions (see [`crate::kernel`]).
     pub relative_targets: Vec<(u64, u64)>,
+    /// The global offset table of a 32-bit ARM image, which its code adds offsets to.
+    pub got: Option<u64>,
+    /// An ELF image the loader may place anywhere, so its code holds no address itself.
+    pub position_independent: bool,
     /// Whether a PE image that holds absolute addresses keeps no record of where: linked to
     /// load only at its base. `relative_targets` is then the words of its data that land in
     /// it, and any value in its code that lands in it may be an address.
@@ -246,6 +250,8 @@ impl Image {
             symbol_names: FxHashMap::default(),
             frames: Vec::new(),
             relative_targets: Vec::new(),
+            got: None,
+            position_independent: false,
             relocations_stripped: false,
             version_resource: None,
             data_in_code: matches!(format, Format::Pe | Format::Raw),
@@ -292,6 +298,7 @@ impl Image {
         }
         // OpenWrt and other firmware strip the section headers; read them back from the segments.
         let data = if crate::sectionless::is_sectionless(&data) { crate::sectionless::restore(&data).unwrap_or(data) } else { data };
+        let data = crate::pe::with_section_sizes(data);
         // A kernel module has no addresses until it is linked.
         let data = crate::relocatable::link(data);
         let file = object::File::parse(&*data).map_err(|error| match wrapped(&data, &error) {
@@ -374,7 +381,7 @@ impl Image {
             branch_targets_marked,
             name,
             entry: file.entry(),
-            init_and_fini: init_and_fini(&file),
+            init_and_fini: dynamic(&file, |tag| matches!(tag, object::elf::DT_INIT | object::elf::DT_FINI)).collect(),
             kernel_module: file.section_by_name(".modinfo").is_some(),
             kernel_image: false,
             sections,
@@ -382,6 +389,8 @@ impl Image {
             exports,
             frames,
             relative_targets,
+            got: None,
+            position_independent: !is_pe && file.kind() == object::ObjectKind::Dynamic,
             relocations_stripped,
             version_resource,
             // ARM code reads its constants from pools among it.
@@ -468,16 +477,15 @@ impl Image {
     }
 }
 
-/// See [`Image::init_and_fini`].
-fn init_and_fini(file: &object::File) -> Vec<u64> {
-    use object::elf;
-    let Some(data) = file.section_by_name(".dynamic").and_then(|section| section.data().ok()) else { return Vec::new() };
+/// What the dynamic table gives for the tags `wanted`.
+pub(crate) fn dynamic(file: &object::File, wanted: impl Fn(object::elf::DynamicTag) -> bool) -> impl Iterator<Item = u64> {
+    let data = file.section_by_name(".dynamic").and_then(|section| section.data().ok()).unwrap_or_default();
     let word = if file.is_64() { 8 } else { 4 };
     let read = |bytes: &[u8]| bytes.iter().rev().fold(0u64, |value, &byte| value << 8 | u64::from(byte));
-    data.chunks_exact(2 * word)
-        .map(|entry| (elf::DynamicTag(read(&entry[..word]).cast_signed()), read(&entry[word..])))
-        .filter_map(|(tag, value)| matches!(tag, elf::DT_INIT | elf::DT_FINI).then_some(value))
-        .collect()
+    data.chunks_exact(2 * word).filter_map(move |entry| {
+        let (tag, value) = entry.split_at(word);
+        wanted(object::elf::DynamicTag(read(tag).cast_signed())).then_some(read(value))
+    })
 }
 
 /// Imports, relocated pointers, exports, the extents of sized exports and unwind frames of an ELF
