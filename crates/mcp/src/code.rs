@@ -127,11 +127,7 @@ pub fn disassemble(binary: &mut Binary, args: Disassemble) -> Result<String> {
     let blocks: BTreeMap<u64, &recore::cfg::Block> = graph.iter().flat_map(|graph| &graph.blocks).map(|block| (block.start, block)).collect();
     let mut listed = 0;
     for instruction in &instructions {
-        if args.count.is_none() && out.len() > ANSWER {
-            more = Some(instruction.addr);
-            break;
-        }
-        listed += 1;
+        let shown = out.len();
         if let Some(block) = blocks.get(&instruction.addr) {
             let mut leaves: Vec<String> = block.successors.iter().map(|successor| format!("{successor:#x}")).collect();
             leaves.extend(block.exit.map(|exit| {
@@ -156,6 +152,13 @@ pub fn disassemble(binary: &mut Binary, args: Disassemble) -> Result<String> {
         for operation in &instruction.pcode {
             writeln!(out, "      {operation}")?;
         }
+        // The p-code of one instruction can take thousands of characters.
+        if args.count.is_none() && listed > 0 && out.len() > ANSWER {
+            out.truncate(shown);
+            more = Some(instruction.addr);
+            break;
+        }
+        listed += 1;
     }
     if let Some(next) = more {
         let of = total.map_or_else(String::new, |total| format!(" of {total}"));
