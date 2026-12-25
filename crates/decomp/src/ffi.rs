@@ -42,14 +42,9 @@ pub const RD_RETURNS_VALUE: u32 = 16;
 pub const RD_FOLD_READS: u32 = 0;
 pub const RD_FOLD_ATOMIC_LOAD: u32 = 1;
 pub const RD_FOLD_ATOMIC_STORE: u32 = 2;
-pub const RD_FOLD_CANARY: u32 = 3;
-pub const RD_FOLD_OPENS_USER_ACCESS: u32 = 4;
-pub const RD_FOLD_CLOSES_USER_ACCESS: u32 = 5;
-pub const RD_FOLD_LEFT_OVER: u32 = 6;
-pub const RD_FOLD_CANARY_LEFT_OVER: u32 = 7;
-pub const RD_FOLD_CANARY_SLOT: u32 = 8;
-pub const RD_FOLD_CANARY_STORE: u32 = 9;
-pub const RD_FOLD_CANARY_CHECK: u32 = 10;
+pub const RD_FOLD_OPENS_USER_ACCESS: u32 = 3;
+pub const RD_FOLD_CLOSES_USER_ACCESS: u32 = 4;
+pub const RD_FOLD_LEFT_OVER: u32 = 5;
 
 #[repr(C)]
 pub struct RdDecompiled {
@@ -185,7 +180,7 @@ unsafe extern "C" {
     pub fn rd_call_skips(session: *mut RdSession, call: u64, len: u64);
     pub fn rd_functions_run_on(session: *mut RdSession, on: i32);
     pub fn rd_runs_on(session: *mut RdSession, function: u64);
-    pub fn rd_fold(session: *mut RdSession, function: u64, addr: u64, kind: u32, word: u32);
+    pub fn rd_fold(session: *mut RdSession, addr: u64, kind: u32, word: u32);
     pub fn rd_add_function(session: *mut RdSession, addr: u64, name: *const c_char, noreturn: i32, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_add_import(session: *mut RdSession, slot: u64, name: *const c_char, noreturn: i32, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_set_import_stdcall_words(session: *mut RdSession, slot: u64, count: usize, err: *mut c_char, errlen: usize) -> i32;
