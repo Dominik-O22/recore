@@ -27,7 +27,7 @@ use recore::edits::Edits;
 use recore::structs::{Recovered, auto_function};
 
 use crate::members::Access;
-use crate::{Callers, Converged, Decompiled, Facts, Flow, Instruction, Local, Session, Shape, StructReport, Style};
+use crate::{Callers, Converged, Decompiled, Facts, Flow, Instruction, Local, Others, Session, Shape, StructReport, Style};
 
 /// Where switch targets come from.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -221,7 +221,7 @@ pub const CALLER_SAMPLE: usize = 32;
 /// function as returning a value where its own code shows none and the code after one of them reads
 /// the result, and as returning nothing where it only passes on another's result and none does.
 pub fn returning_callers(program: &Program, entry: u64) -> Callers {
-    let mut callers = Callers { calls: Vec::new(), all: true };
+    let mut callers = Callers::default();
     let mut reached = vec![entry];
     let mut next = 0;
     while let Some(&function) = reached.get(next) {
@@ -229,14 +229,18 @@ pub fn returning_callers(program: &Program, entry: u64) -> Callers {
         let sites = program.call_indices_to(function);
         let room = CALLER_SAMPLE - callers.calls.len();
         if next > 1 && sites.len() > room {
-            callers.all = false;
+            callers.others = Others::Seen;
             break;
         }
-        callers.all = callers.all && sites.len() <= room && !sites.is_empty() && !called_from_elsewhere(program, function);
+        if sites.len() > room {
+            callers.others = Others::Seen;
+        } else if sites.is_empty() || called_from_elsewhere(program, function) {
+            callers.others = callers.others.max(Others::Unseen);
+        }
         let body = program.body(function);
         for call in sites.iter().step_by(sites.len().div_ceil(room.max(1)).max(1)).map(|&index| &program.analysis.calls[index]) {
             if body.iter().any(|&(start, end)| (start..end).contains(&call.at)) {
-                callers.all = false;
+                callers.others = Others::Seen;
             } else if call.tail {
                 for owner in program.owners(call.at) {
                     if !reached.contains(&owner) {
@@ -253,10 +257,12 @@ pub fn returning_callers(program: &Program, entry: u64) -> Callers {
 
 /// Whether code recore sees no call in may call the function at `entry`: another image that it is
 /// exported to, or whatever is handed a pointer to it. An image that records no pointers in its data
-/// may hold one all the same.
+/// may hold one all the same: an ELF executable linked for one address records only the resolvers of
+/// its `ifunc`s. A kernel exports functions to its modules by a table that recore does not read.
 fn called_from_elsewhere(program: &Program, entry: u64) -> bool {
     let image = &program.image;
-    image.relative_targets.is_empty() || image.exports.contains(&entry) || program.refs_to(entry).next().is_some() || image.relative_targets.iter().any(|&(_, target)| target == entry)
+    let fixed = image.format == Format::Elf && !image.position_independent && !image.kernel_module;
+    fixed || image.kernel_image || image.relative_targets.is_empty() || image.exports.contains(&entry) || program.refs_to(entry).next().is_some() || image.relative_targets.iter().any(|&(_, target)| target == entry)
 }
 
 /// Callees with more code than this, in bytes, are not decompiled ahead of their callers. The few
