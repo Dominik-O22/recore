@@ -6,7 +6,7 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
 use crate::arch::Decoded;
 use crate::arm::{self, A32, Operand, Reach};
@@ -61,8 +61,7 @@ pub fn fingerprint(image: &Image, pointer_slots: &FxHashMap<u64, u64>, start: u6
     let bytes = image.bytes_from(start)?;
     let bytes = bytes.get(..(end - start) as usize)?;
     match image.machine {
-        Machine::X86 => x86(32, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), None).map(|(body, _)| body),
-        Machine::X86_64 => x86(64, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), None).map(|(body, _)| body),
+        Machine::X86 | Machine::X86_64 => x86(image, bytes, pointer_slots, start, end, Some(MIN_INSTRUCTIONS), None).map(|(body, _)| body),
         Machine::Aarch64 => aarch64(bytes, start, end, Some(MIN_WORDS), None).map(|(body, _)| body),
         Machine::I8051 | Machine::Thumb | Machine::Arm => None,
     }
@@ -81,10 +80,8 @@ type RangeHash<'a> = dyn Fn(&[u8], u64, u64) -> Option<(u64, u64)> + 'a;
 /// by itself. `None` where the code cannot be read or its machine is not hashed, which is the
 /// 8051's.
 pub fn hashes(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64, u64)]) -> Option<(u64, u64)> {
-    let x86_range = |bits| move |bytes: &[u8], start, end| x86(bits, bytes, pointer_slots, start, end, None, None);
     let range: &RangeHash = match image.machine {
-        Machine::X86 => &x86_range(32),
-        Machine::X86_64 => &x86_range(64),
+        Machine::X86 | Machine::X86_64 => &|bytes, start, end| x86(image, bytes, pointer_slots, start, end, None, None),
         Machine::Aarch64 => &|bytes, start, end| aarch64(bytes, start, end, None, None),
         // As one, since a `MOVW` and its `MOVT` may lie on either side of a jump table that
         // splits the body. The numbers and the shape are all the body holds, so two that share a
@@ -116,9 +113,8 @@ pub fn numbers(image: &Image, pointer_slots: &FxHashMap<u64, u64>, body: &[(u64,
     let range = |&(start, end): &(u64, u64)| Some((image.bytes_from(start)?.get(..end.checked_sub(start)? as usize)?, start, end));
     match image.machine {
         Machine::X86 | Machine::X86_64 => {
-            let bits = if image.machine == Machine::X86 { 32 } else { 64 };
             for (bytes, start, end) in body.iter().filter_map(range) {
-                x86(bits, bytes, pointer_slots, start, end, None, Some(&mut keep));
+                x86(image, bytes, pointer_slots, start, end, None, Some(&mut keep));
             }
         }
         Machine::Aarch64 => {
@@ -184,11 +180,75 @@ fn x86_constants(decoder: &Decoder, instr: &Instruction, pointer_slots: &FxHashM
     [displacement, immediate]
 }
 
+/// Where position-independent 32-bit x86 code has the address of the global offset table, which
+/// it reaches data from: `lea eax, [ebx - 0x4a3c]`. The code is followed in address order.
+struct OffsetTable {
+    at: u64,
+    /// Bit `n` is set while general register `n` holds the address of the table.
+    held: u8,
+    /// Where the last call returns to, whose address code adds an offset to for the table's.
+    returned: u64,
+    info: InstructionInfoFactory,
+}
+
+impl OffsetTable {
+    fn new(at: u64) -> OffsetTable {
+        OffsetTable { at, held: 0, returned: 0, info: InstructionInfoFactory::new() }
+    }
+
+    fn holds(&self, register: Register) -> bool {
+        register.is_gpr32() && self.held >> register.number() & 1 == 1
+    }
+
+    /// Marks the offsets from the table among the `constants` of an instruction as addresses,
+    /// and follows the registers over it.
+    fn step(&mut self, image: &Image, instr: &Instruction, constants: &mut [Option<Constant>; 2]) {
+        /// `eax`, `ecx` and `edx`, which a call may change.
+        const CALLER_SAVED: u8 = 0b111;
+        /// Below any field, any local, and the start of an array from its end.
+        const FAR: i32 = -0x1000;
+        let [displacement, immediate] = constants;
+        if let Some(Constant { kind: kind @ Kind::Number, .. }) = displacement {
+            let offset = instr.memory_displacement32() as i32;
+            // Code that got the table back from the stack, where it is not followed, still shows it
+            // by an offset that nothing else has.
+            let lands = |addr: u64| image.section_at(addr).is_some() || image.is_zero_filled(addr);
+            let far_below = offset < FAR && instr.memory_base() != Register::None && lands(self.at.wrapping_add_signed(offset.into()));
+            if self.holds(instr.memory_base()) || self.holds(instr.memory_index()) || far_below {
+                *kind = Kind::Address;
+            }
+        }
+        let register = instr.op0_register();
+        let (adds, moves) = (instr.mnemonic() == Mnemonic::Add, instr.mnemonic() == Mnemonic::Mov);
+        let forms = adds && instr.op1_kind() == OpKind::Immediate32 && self.returned as u32 == (self.at as u32).wrapping_sub(instr.immediate32());
+        if let Some(Constant { kind: kind @ Kind::Number, .. }) = immediate
+            && (forms || adds && self.holds(register))
+        {
+            *kind = Kind::Address;
+        }
+        let copies = moves && instr.op1_kind() == OpKind::Register && self.holds(instr.op1_register());
+        if matches!(instr.flow_control(), FlowControl::Call | FlowControl::IndirectCall) {
+            self.returned = instr.next_ip();
+            self.held &= !CALLER_SAVED;
+        } else if self.held != 0 && instr.mnemonic() != Mnemonic::Pop {
+            // What a function pops it gives back to its caller, and code after its return still
+            // has the table.
+            for used in self.info.info(instr).used_registers().iter().filter(|used| used.register().is_gpr() && !matches!(used.access(), OpAccess::Read | OpAccess::CondRead | OpAccess::NoMemAccess | OpAccess::None)) {
+                self.held &= !(1 << used.register().full_register32().number());
+            }
+        }
+        if (forms || copies) && register.is_gpr32() {
+            self.held |= 1 << register.number();
+        }
+    }
+}
+
 /// An x86 function: the hash with its numbers and the one without them, which go to `found`.
 /// Addresses are blanked in both, and padding is left out. With a least number of instructions,
 /// as the tables of library functions were built, only the first is made, and the padding and
 /// the offsets of branches inside the function count.
-fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64, min_instructions: Option<usize>, mut found: Option<&mut dyn FnMut(i128)>) -> Option<(u64, u64)> {
+fn x86(image: &Image, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64, end: u64, min_instructions: Option<usize>, mut found: Option<&mut dyn FnMut(i128)>) -> Option<(u64, u64)> {
+    let bits = if image.machine == Machine::X86 { 32 } else { 64 };
     let mut decoder = Decoder::with_ip(bits, bytes, start, DecoderOptions::NONE);
     let mut table = Hash::new();
     let mut instructions = 0;
@@ -196,6 +256,7 @@ fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64,
     // A branch inside the function is told by which instruction it goes to, counted without the
     // padding, since padding moves everything after it. Hashed last, once all are counted.
     let (mut unpadded, mut targets) = (Vec::new(), Vec::new());
+    let mut offset_table = image.got.filter(|_| image.position_independent && min_instructions.is_none()).map(OffsetTable::new);
     let mut instr = Instruction::default();
     while decoder.can_decode() {
         let offset = decoder.position();
@@ -211,7 +272,7 @@ fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64,
         let mut raw: [u8; 16] = bytes[offset..].first_chunk().copied().unwrap_or_else(|| std::array::from_fn(|index| bytes.get(offset + index).copied().unwrap_or(0)));
         // An address takes four bytes, so an instruction of four holds one only in a branch.
         let may_hold_address = length > 4 || is_near_branch(&instr);
-        let constants = if min_instructions.is_none() || may_hold_address { x86_constants(&decoder, &instr, pointer_slots, start, end) } else { [None, None] };
+        let mut constants = if min_instructions.is_none() || may_hold_address { x86_constants(&decoder, &instr, pointer_slots, start, end) } else { [None, None] };
         if min_instructions.is_some() {
             for constant in constants.iter().flatten() {
                 if let Kind::Address = constant.kind {
@@ -220,6 +281,9 @@ fn x86(bits: u32, bytes: &[u8], pointer_slots: &FxHashMap<u64, u64>, start: u64,
             }
             raw[..length].iter().for_each(|&byte| table.feed(byte));
             continue;
+        }
+        if let Some(table) = &mut offset_table {
+            table.step(image, &instr, &mut constants);
         }
         unpadded.push(instr.ip());
         let whole = u128::from_le_bytes(raw) & ((1 << (length * 8)) - 1);

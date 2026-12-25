@@ -419,6 +419,24 @@ mod tests {
     }
 
     #[test]
+    fn an_offset_from_a_moved_offset_table_is_no_change() {
+        // call 5; pop ebx; add ebx, <table - 5>; lea eax, [ebx+global]; mov ecx, [esi+field];
+        // mov ebx, esi; mov edx, [ebx+later]; ret, where ebx holds the table until the last load.
+        let build = |table: u32, global: u32, field: u32, later: u32| {
+            let parts: [(&[u8], u32); 4] = [(&[0xE8, 0, 0, 0, 0, 0x5B, 0x81, 0xC3], table - 5), (&[0x8D, 0x83], global), (&[0x8B, 0x8E], field), (&[0x89, 0xF3, 0x8B, 0x93], later)];
+            let code = parts.into_iter().flat_map(|(bytes, number)| [bytes, &number.to_le_bytes()].concat()).chain([0xC3]).collect();
+            let Program { mut image, analysis, .. } = program(Machine::X86, code);
+            (image.got, image.position_independent) = (Some(table.into()), true);
+            Program::new(image, analysis)
+        };
+        let before = build(0x2000, 0x140, 0x128, 0x130);
+        let change = |after| diff(&before, &after).pairs[0].change;
+        assert_eq!(change(build(0x2100, 0x180, 0x128, 0x130)), Change::Same);
+        assert_eq!(change(build(0x2000, 0x140, 0x12C, 0x130)), Change::Numbers);
+        assert_eq!(change(build(0x2000, 0x140, 0x128, 0x134)), Change::Numbers);
+    }
+
+    #[test]
     fn a_function_left_over_is_paired_by_instructions_no_other_has() {
         // Functions of two instructions, `mov r0, #n`, `add r0, r0, #n` or `sub r0, r0, #n`, and
         // `bx lr`. Nothing calls them, and the later build has one more, so their order pairs none.

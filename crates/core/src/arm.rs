@@ -1175,9 +1175,9 @@ fn reads_as_a32(bytes: &[u8]) -> bool {
     conditions.len() >= 2 && always * 4 >= conditions.len() * 3
 }
 
-/// What the dynamic table gives for the tags `wanted`: for `DT_INIT` and `DT_FINI`, the functions
+/// What the dynamic table of a 32-bit file gives for the tags `wanted`: for `DT_INIT` and `DT_FINI`, the functions
 /// the loader calls before and after the program, with the Thumb bit as the file has it.
-fn dynamic(file: &object::File, wanted: impl Fn(object::elf::DynamicTag) -> bool) -> impl Iterator<Item = u64> {
+pub(crate) fn dynamic(file: &object::File, wanted: impl Fn(object::elf::DynamicTag) -> bool) -> impl Iterator<Item = u64> {
     use object::{Object, ObjectSection};
     let data = file.section_by_name(".dynamic").and_then(|section| section.data().ok()).unwrap_or_default();
     data.as_chunks::<8>().0.iter().filter_map(move |entry| {

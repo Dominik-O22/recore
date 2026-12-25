@@ -180,7 +180,7 @@ pub struct Image {
     /// code are function pointers or, in computed-goto tables, labels. Not those of a Linux
     /// kernel's jump labels, which point inside functions (see [`crate::kernel`]).
     pub relative_targets: Vec<(u64, u64)>,
-    /// The global offset table of a 32-bit ARM image, which its code adds offsets to.
+    /// The global offset table of a 32-bit ELF image, which its code adds offsets to.
     pub got: Option<u64>,
     /// An ELF image the loader may place anywhere, so its code holds no address itself.
     pub position_independent: bool,
@@ -395,6 +395,7 @@ impl Image {
         match machine {
             Machine::Arm => crate::arm::load(&file, &mut image),
             Machine::Aarch64 => image.marked_data = crate::arm64::marked_data(&file),
+            Machine::X86 if !is_pe => image.got = crate::arm::dynamic(&file, |tag| tag == object::elf::DT_PLTGOT).next(),
             _ => {}
         }
         if !is_pe {
