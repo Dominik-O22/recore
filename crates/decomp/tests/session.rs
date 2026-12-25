@@ -176,16 +176,17 @@ fn a_fastcall_callee_takes_the_registers_it_stores() {
     session.keep_prototypes(true);
 
     for (callee, register) in [(0x1020, "ECX"), (0x102b, "EDX")] {
-        let function = session.decompile(callee).unwrap();
+        let function = session.learn(callee, false).unwrap();
         let storage: Vec<&str> = function.params.iter().map(|p| p.storage.as_str()).collect();
         assert_eq!(storage.last(), Some(&register), "{}", function.c_text);
     }
+    session.see(&[0x1020, 0x102b]);
     let caller = session.decompile(0x1000).unwrap();
     assert!(caller.c_text.contains("(0x2a);") && caller.c_text.contains(",7);"), "{}", caller.c_text);
 }
 
-/// A function that hands the register it is passed on to its callee takes it, even when it was
-/// first decompiled before that callee was known, as for one of its own callers.
+/// A function that hands the register it is passed on to its callee takes it where it may know that
+/// callee, and not only because it was learned.
 #[test]
 fn a_function_takes_the_register_it_hands_on_once_its_callee_is_known() {
     use recore::image::{Format, Machine};
@@ -205,8 +206,11 @@ fn a_function_takes_the_register_it_hands_on_once_its_callee_is_known() {
     session.add_functions(&Facts::derive(&image, &analysis)).unwrap();
     session.keep_prototypes(true);
 
-    session.decompile(0x1000).unwrap();
-    session.decompile(0x1020).unwrap();
+    let before = session.decompile(0x1000).unwrap();
+    assert!(before.params.is_empty(), "{}", before.c_text);
+    session.learn(0x1020, false).unwrap();
+    assert_eq!(session.decompile(0x1000).unwrap().c_text, before.c_text);
+    session.see(&[0x1020]);
     let function = session.decompile(0x1000).unwrap();
     let storage: Vec<&str> = function.params.iter().map(|p| p.storage.as_str()).collect();
     assert_eq!(storage, ["ECX"], "{}", function.c_text);
@@ -375,9 +379,9 @@ fn a_function_that_jumps_to_another_returns_what_that_one_returns() {
     session.add_functions(&Facts { functions: vec![(0x1000, false), (0x1010, false)], tail_calls: vec![(0x1000, 0x1000)], ..Facts::default() }).unwrap();
     // The engine sees a call and then a return, and does not hand the one's result to the other.
     assert!(!session.decompile(0x1000).unwrap().returns_value);
-    // Nothing is known of the callee until it has been decompiled.
+    // Nothing is known of the callee until it has been learned.
     assert!(!session.returns_like(0x1000, CallTarget::Function(0x1010)));
-    assert!(session.decompile(0x1010).unwrap().returns_value);
+    assert!(session.learn(0x1010, false).unwrap().returns_value);
     assert!(session.returns_like(0x1000, CallTarget::Function(0x1010)));
     let function = session.decompile(0x1000).unwrap();
     assert!(function.returns_value);
@@ -628,7 +632,8 @@ fn a_byte_masked_into_a_locked_word_stays_a_byte() {
     let mut session = session_calling_import("_AIL_set_digital_master_volume@8", &code);
     session.keep_prototypes(true);
 
-    let callee = session.decompile(0x1020).unwrap();
+    let callee = session.learn(0x1020, true).unwrap();
+    session.see(&[0x1020]);
     let types: Vec<&str> = callee.params.iter().map(|param| param.type_name.as_str()).collect();
     assert!(types.len() == 1 && types[0].ends_with('1'), "{}", callee.c_text);
     // The import gets the byte itself, widened, and nothing masks it again.

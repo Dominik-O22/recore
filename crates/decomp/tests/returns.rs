@@ -393,7 +393,7 @@ fn ending_in(target: Target, declaration: &str, code: &[u8], jump: u64, caller: 
     session.add_function(0x1020, false).unwrap();
     session.declare(declaration).unwrap();
     session.override_tail_call(0x1010, jump).unwrap();
-    session.decompile(0x1020).unwrap();
+    session.learn(0x1020, false).unwrap();
     assert!(session.returns_like(0x1010, CallTarget::Function(0x1020)));
     let alone = session.decompile(0x1010).unwrap();
     println!("{}", alone.c_text);
@@ -480,9 +480,9 @@ fn a_caller_shows_the_result_it_reads_of_a_function_that_returns_nothing_on_one_
         session.add_function(entry, false).unwrap();
     }
     session.override_tail_call(0x1010, 0x1015).unwrap();
-    session.decompile(0x1020).unwrap();
+    session.learn(0x1020, false).unwrap();
     assert!(session.returns_like(0x1010, CallTarget::Function(0x1020)));
-    assert!(!session.decompile(0x1010).unwrap().returns_value);
+    assert!(!session.learn(0x1010, false).unwrap().returns_value);
     let caller = session.decompile(0x1000).unwrap().c_text;
     assert!(caller.contains("iVar1 = func_0x00001010(") && !caller.contains("extraout"), "{caller}");
 }

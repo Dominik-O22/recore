@@ -2428,7 +2428,7 @@ int4 ActionDefaultParams::apply(Funcdata &data)
       Funcdata *otherfunc = fc->getFuncdata();
 
       if (otherfunc != (Funcdata *)0) {
-	fc->copy(otherfunc->getFuncProto());
+	fc->copyApart(otherfunc->getFuncProto());	// recore: \b copy has the calls to a function share their parameters
 	if ((!fc->isModelLocked())&& !fc->hasMatchingModel(evalfp))
 	  fc->setModel(evalfp);
       }

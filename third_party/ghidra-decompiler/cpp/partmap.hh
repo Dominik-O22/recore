@@ -71,6 +71,8 @@ public:
   iterator begin(const _linetype &pnt) { return database.lower_bound(pnt); }	///< Get first split point after given point
   void clear(void) { database.clear(); }				///< Clear all split points
   bool empty(void) const { return database.empty(); }			///< Return \b true if there are no split points
+  bool isSplit(const _linetype &pnt) const { return database.count(pnt) != 0; }	///< recore: Return \b true if there is a split point here
+  void unsplit(const _linetype &pnt) { database.erase(pnt); }		///< recore: Take a split point back
 };
 
 /// Look up the first split point coming before the given point

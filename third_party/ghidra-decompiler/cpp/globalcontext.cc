@@ -163,7 +163,9 @@ void ContextDatabase::setContextChangePoint(const Address &addr,int4 num,uintm m
 
 {
   vector<uintm *> contvec;
+  noting = true;		// recore: see forgetChanges
   getRegionToChangePoint(contvec,addr,num,mask);
+  noting = false;
   for(uint4 i=0;i<contvec.size();++i) {
     uintm *newcontext = contvec[i];
     uintm val = newcontext[ num ];
@@ -186,7 +188,9 @@ void ContextDatabase::setContextRegion(const Address &addr1,const Address &addr2
 				       int4 num,uintm mask,uintm value)
 {
   vector<uintm *> vec;
+  noting = true;		// recore: see forgetChanges
   getRegionForSet(vec,addr1,addr2,num,mask);
+  noting = false;
   for(uint4 i=0;i<vec.size();++i)
     vec[i][num] = (vec[i][num] & ~mask) | value;
 }
@@ -421,15 +425,46 @@ const uintm *ContextInternal::getContext(const Address &addr,
   return res;
 }
 
+void ContextInternal::split(const Address &addr)
+
+{
+  if (noting && !database.isSplit(addr))
+    changes.push_back({(uintm *)0,0,addr});
+  database.split(addr);
+}
+
+void ContextInternal::change(uintm *word)
+
+{
+  if (noting)
+    changes.push_back({word,*word,Address()});
+}
+
+/// A split point is taken back after every change to its blob, as they came after it.
+bool ContextInternal::forgetChanges(void)
+
+{
+  bool any = !changes.empty();
+  while(!changes.empty()) {
+    const Change &last( changes.back() );
+    if (last.word != (uintm *)0)
+      *last.word = last.was;
+    else
+      database.unsplit(last.split);
+    changes.pop_back();
+  }
+  return any;
+}
+
 void ContextInternal::getRegionForSet(vector<uintm *> &res,const Address &addr1,const Address &addr2,
 				      int4 num,uintm mask)
 {
-  database.split(addr1);
+  split(addr1);
   partmap<Address,FreeArray>::iterator aiter,biter;
 
   aiter = database.begin(addr1);
   if (!addr2.isInvalid()) {
-    database.split(addr2);
+    split(addr2);
     biter = database.begin(addr2);
   }
   else
@@ -438,6 +473,8 @@ void ContextInternal::getRegionForSet(vector<uintm *> &res,const Address &addr1,
     uintm *context = (*aiter).second.array;
     uintm *maskPtr = (*aiter).second.mask;
     res.push_back(context);
+    change(context + num);
+    change(maskPtr + num);
     maskPtr[num] |= mask;		// Mark that this value is being definitely set
     ++aiter;
   }
@@ -446,7 +483,7 @@ void ContextInternal::getRegionForSet(vector<uintm *> &res,const Address &addr1,
 void ContextInternal::getRegionToChangePoint(vector<uintm *> &res,const Address &addr,int4 num,uintm mask)
 
 {
-  database.split(addr);
+  split(addr);
   partmap<Address,FreeArray>::iterator aiter,biter;
   uintm *maskArray,*vecArray;
 
@@ -455,7 +492,9 @@ void ContextInternal::getRegionToChangePoint(vector<uintm *> &res,const Address 
   if (aiter == biter) return;
   vecArray = (*aiter).second.array;
   res.push_back(vecArray);
+  change(vecArray + num);
   maskArray = (*aiter).second.mask;
+  change(maskArray + num);
   maskArray[num] |= mask;
   ++aiter;
   while(aiter != biter) {
@@ -463,6 +502,7 @@ void ContextInternal::getRegionToChangePoint(vector<uintm *> &res,const Address 
     maskArray = (*aiter).second.mask;
     if ((maskArray[num] & mask) != 0) break; // Reached point where this value was definitively set before
     res.push_back(vecArray);
+    change(vecArray + num);
     ++aiter;
   }
 }

@@ -164,6 +164,7 @@ public:
   void insertDeindirect(const Address &callPoint,const Address &directAddr);
   void insertProtoOverride(const Address &callpoint,FuncProto *p);
   void insertMultistageJump(const Address &addr);
+  void copyFound(const Override &op2);		///< recore: Take all of another's overrides but those of p-code
   void insertFlowOverride(const Address &addr,const string &type);
   void insertDestinationOverride(const Address &addr,const Address &dest,const string &type);
 
