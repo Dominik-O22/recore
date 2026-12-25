@@ -337,7 +337,20 @@ impl Program {
             found => return Err(several(found, "names")),
         }
         let lowered = name.to_lowercase();
-        let partial: Vec<(u64, &str)> = named().filter(|(_, candidate)| candidate.to_lowercase().contains(&lowered)).collect();
+        // Every call that gives an address comes here first and goes over every name, so one copy
+        // and one searcher serve them all.
+        let part = memchr::memmem::Finder::new(&lowered);
+        let mut copy = String::new();
+        let mut holds = |candidate: &str| {
+            if !candidate.is_ascii() {
+                return part.find(candidate.to_lowercase().as_bytes()).is_some();
+            }
+            copy.clear();
+            copy.push_str(candidate);
+            copy.make_ascii_lowercase();
+            part.find(copy.as_bytes()).is_some()
+        };
+        let partial: Vec<(u64, &str)> = named().filter(|&(_, candidate)| holds(candidate)).collect();
         match partial.as_slice() {
             [(entry, _)] => Ok(*entry),
             [] => bail!("no function is named `{name}`; the `functions` tool lists the names this binary carries"),
@@ -372,6 +385,14 @@ mod tests {
         let error = program.function_named("Raycast").unwrap_err().to_string();
         assert!(error.starts_with("`Raycast` names 2 functions: 0x20(Raycast) 0x30(Raycast);"), "{error}");
         assert!(program.names_function("Raycast") && !program.names_function("Ray"));
+    }
+
+    #[test]
+    fn a_part_of_a_name_in_any_case_finds_the_one_function_that_has_it() {
+        let program = program(&[("Create", false), ("RayCast", false), ("ÖffneDatei", false)]);
+        assert_eq!(["raycast", "YCA", "öffne", "eat"].map(|part| program.function_named(part).unwrap()), [0x10, 0x10, 0x20, 0]);
+        assert!(program.function_named("at").unwrap_err().to_string().contains("matches 2 functions"));
+        assert!(program.function_named("RayCasts").unwrap_err().to_string().contains("no function is named"));
     }
 
     #[test]
