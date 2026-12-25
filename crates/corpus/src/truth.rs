@@ -46,7 +46,7 @@ pub struct Truth {
     pub name: String,
     /// Executable section ranges as `[start, end)`.
     pub exec: Vec<(u64, u64)>,
-    /// The `.text` range. Scoring is limited to it, since PLT stubs carry no symbols.
+    /// The `.text` range. Scoring but that of calls is limited to it, since PLT stubs carry no symbols.
     pub text: (u64, u64),
     pub functions: Vec<Function>,
     /// Number of instructions inside known function ranges.
