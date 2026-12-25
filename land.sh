@@ -20,8 +20,8 @@
 #     moved it by in their own runs, together, and lost no more of any: else what one change gained
 #     would hide what another lost. A member's own run is the one that passed on its head before it
 #     was queued, `--quick` or full, of which check.sh leaves a record in target/moved. When the
-#     run moved a count otherwise or failed, and when a member conflicts, they land one at a time
-#     instead, each checked on top of the last.
+#     run moved a count otherwise or failed, when it moved one and members share commits, and when a
+#     member conflicts, they land one at a time instead, each checked on top of the last.
 #   - A pull request whose description has a `Budget:` line, or that was queued with
 #     `--accept-cost` (its check then runs with RECORE_COST_ACCEPTED=1), lands alone, so that what
 #     it was let past is not let past for another.
@@ -207,7 +207,8 @@ green() {
 
 # adds_up <head> <pr>...: whether the run on the train's head moved each count by what the runs on
 # its members' heads moved it by together, and lost no more of any. If not, $why says where. A
-# member's run is the one against the main its head holds: another also shows what main did between.
+# member's run is the one against the main its head holds: another also shows what main did between,
+# or a change it was stacked on that landed since, and then git names two bases and no run matches.
 # A member without that run counts as one that moves nothing.
 adds_up() {
   local joint="$moved/$1.$base" pr own=() tips=() each=0 without='' record off
@@ -217,7 +218,7 @@ adds_up() {
     return 1
   fi
   for pr in "$@"; do
-    record="$moved/${heads[$pr]}.$(git merge-base "$base" "${heads[$pr]}")"
+    record="$moved/${heads[$pr]}.$(git merge-base --all "$base" "${heads[$pr]}")"
     if [ -s "$record" ]; then own+=("$record"); else without+=" #$pr"; fi
     tips+=("${heads[$pr]}")
     each=$((each + $(git rev-list --count "$base..${heads[$pr]}")))

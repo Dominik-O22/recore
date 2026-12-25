@@ -448,9 +448,9 @@ if [ -n "$mine" ] && [ -n "$against" ] && [ "$accepted" -eq 0 ] && [ "$head" = "
     echo "$record" >"$moved/.$head.$$"
     mv "$moved/.$head.$$" "$moved/$head.$against"
   else
-    echo "no record of what this commit moved, so it lands on a run of its own"
+    echo "no record of what this commit moved, so land.sh takes it for one that moves nothing"
   fi
-  find "$moved" -type f -mtime +30 -delete
+  find "$moved" -type f -mtime +30 -delete || true
 fi
 [ "$accepted" -eq 0 ] || passed+=", accepting $accepted named loss$([ "$accepted" -eq 1 ] || echo es)"
 [ -z "$against" ] || echo "$passed"

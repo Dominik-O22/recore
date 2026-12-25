@@ -1,7 +1,7 @@
 # What a run of check.sh moved, out of the reports it is given: how many comparisons they hold, then
 # a line for each count that moved, with the run, the count, by how much and how much of it was lost,
-# which a gain elsewhere can hide in the total. land.sh adds these up. A line of a comparison that
-# this cannot read ends it with status 1, so that a change to what the comparisons print, in
+# which a gain elsewhere can hide in the total. land.sh adds these up. An indented line of a
+# comparison that this cannot read ends it with status 1, so that a change to what the comparisons print, in
 # crates/corpus/src/compare.rs and in params.rs and members.rs of recore-decompile, hides no count.
 BEGIN { OFS = "\t" }
 function put(count, by, lost) {
