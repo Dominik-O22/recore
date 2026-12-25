@@ -685,8 +685,8 @@ class SectionArchitecture : public SleighArchitecture {
     image->space = getDefaultCodeSpace();
     image->constant = translate->getConstantSpace();
     image->first_operation = userops.getOp(OPERATIONS[0])->getIndex();
-    // With a type that nothing else has, the slot of the canary is no element of an array below it.
-    Datatype *canary = types->getBase(8, TYPE_UINT, "stack_canary_t");
+    // A number, as what the function loaded was: without a type, more arrays take the slot in.
+    Datatype *canary = types->getBase(8, TYPE_UINT);
     userops.registerOp(new DatatypeUserOp(OPERATIONS[STACK_CANARY], this, image->first_operation + STACK_CANARY, canary));
     userops.registerOp(new DatatypeUserOp(OPERATIONS[STACK_CANARY_CHECK], this, image->first_operation + STACK_CANARY_CHECK, types->getTypeVoid(), canary));
     image->assist_place = {translate->getUniqueSpace(), translate->getUniqueStart(Translate::RUNTIME_RETURN_LOCATION), image->space->getAddrSize()};

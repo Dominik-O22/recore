@@ -102,11 +102,11 @@ fn a_shadow_call_stack_leaves_nothing_but_the_program() {
 #[test]
 fn a_check_of_the_stack_canary_is_one_line_and_so_is_its_load() {
     let c = decompiled("with_canary");
-    let body = ["undefined4 auStack_28 [4];", "stack_canary_t sStack_18;", "sStack_18 = stack_canary();", "fill(auStack_28);", "stack_canary_check(sStack_18);", "return auStack_28[0];", "}"];
+    let body = ["undefined4 auStack_28 [4];", "uint8 uStack_18;", "uStack_18 = stack_canary();", "fill(auStack_28);", "stack_canary_check(uStack_18);", "return auStack_28[0];", "}"];
     assert_eq!(c[2..], body);
     for function in ["returns_nothing", "returns_nothing_either"] {
         let c = decompiled(function);
-        assert!(c[0] == format!("void {function}(void)") && says(&c, "stack_canary_check(sStack_18);") && !says(&c, "__stack_chk_fail"), "{c:#?}");
+        assert!(c[0] == format!("void {function}(void)") && says(&c, "stack_canary_check(uStack_18);") && !says(&c, "__stack_chk_fail"), "{c:#?}");
     }
     // The register of the slot is no argument of the next call.
     assert!(says(&decompiled("calls_after_check"), "fill(auStack_28[0],0);"));
@@ -120,10 +120,26 @@ fn what_the_failure_of_a_canary_could_read_stays() {
 #[test]
 fn a_check_of_a_canary_says_what_it_compares() {
     let c = decompiled("other_slot");
-    assert!(says(&c, "sStack_18 = stack_canary();") && says(&c, "stack_canary_check(sStack_20);"), "{c:#?}");
+    assert!(says(&c, "uStack_18 = stack_canary();") && says(&c, "stack_canary_check(uStack_20);"), "{c:#?}");
     let c = decompiled("writes_past_buffer");
     assert!(says(&c, "uStack_18 = uStack_18 & 0xffffffffffffff00;") && says(&c, "stack_canary_check(uStack_18);"), "{c:#?}");
-    assert!(says(&decompiled("passes_canary"), "fill(&sStack_18);"));
+    assert!(says(&decompiled("passes_canary"), "fill(&uStack_18);"));
+}
+
+#[test]
+fn an_array_that_takes_in_the_slot_of_a_canary_is_one_of_numbers() {
+    let c = decompiled("indexes_buffer");
+    assert!(says(&c, "uint8 auStack_28 [3];") && says(&c, "auStack_28[param_2] = param_1;"), "{c:#?}");
+}
+
+#[test]
+fn what_a_check_leaves_is_there_for_what_reads_it() {
+    for (function, reads) in [("reads_slot_after", "*param_1 = iStack_18;"), ("reads_flags_after", "return 1;")] {
+        let c = decompiled(function);
+        assert!(says(&c, reads) && says(&c, "__stack_chk_fail();"), "{c:#?}");
+    }
+    let c = decompiled("hands_on");
+    assert!(says(&c, "iVar1 = _table;") && says(&c, "stack_canary_check(uStack_18);"), "{c:#?}");
 }
 
 #[test]

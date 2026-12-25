@@ -194,6 +194,8 @@
 	// buffer[0] = 0 after the last call, which only the failure can read.
 	protected writes_last, 24, "", 8, "str wzr, [sp, #8]"
 	protected passes_canary, 24, "", 24, ""
+	// long buffer[2], whose element x1 is set.
+	protected indexes_buffer, 24, "stp xzr, xzr, [sp, #8]; add x9, sp, #8; str x0, [x9, x1, lsl #3]", 8, ""
 
 	// if (x1 == 5) leads to the branch of the check too.
 	function shared_branch
@@ -334,6 +336,65 @@
 1:	brk	#1
 2:	brk	#0x5512
 	.size traps_of_clang, . - traps_of_clang
+
+	// Something reads what the check leaves: the value of the slot, or the flags.
+	.macro protected_and_read name, compare, after
+	function \name
+	sub	sp, sp, #48
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	str	x8, [sp, #24]
+	mov	x19, x0
+	add	x0, sp, #8
+	bl	fill
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	ldr	x1, [sp, #24]
+	cmp	x8, x1
+	\compare
+	b.ne	1f
+	\after
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size \name, . - \name
+	.endm
+
+	protected_and_read reads_slot_after, "", "str x1, [x19]"
+	protected_and_read reads_flags_after, "cset w0, eq", ""
+
+	// One way out jumps to a function that returns a value, and the other has x0 from the check.
+	function hands_on
+	sub	sp, sp, #48
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	adrp	x8, table
+	ldr	x8, [x8, :lo12:table]
+	ldr	x9, [x8]
+	str	x9, [sp, #24]
+	mov	x19, x0
+	add	x0, sp, #8
+	bl	fill
+	cbz	x19, 2f
+	adrp	x0, table
+	ldr	x0, [x0, :lo12:table]
+	ldr	x2, [sp, #24]
+	ldr	x1, [x0]
+	subs	x2, x2, x1
+	mov	x1, #0
+	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+2:	mov	x0, x19
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	b	compare_exchange
+1:	bl	__stack_chk_fail
+	.size hands_on, . - hands_on
 
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps

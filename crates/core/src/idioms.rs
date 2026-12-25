@@ -531,7 +531,7 @@ fn user_access(flow: &Flow, insns: &[Insn], at: usize) -> Option<(Vec<(u64, Fold
 
 /// Whether nothing reads `register` from the instruction at `at` on, wherever the function goes,
 /// as far as [`LONGEST_LOOK`] instructions show it. A register that a call does not keep is dead
-/// past an instruction that `ends` accepts.
+/// past an instruction that `ends` accepts, and so are the flags, as register 31.
 fn is_unread(insns: &[Insn], at: usize, register: u32, ends: &dyn Fn(Insn) -> bool) -> bool {
     let mut seen = FxHashSet::default();
     let mut pending = vec![at];
@@ -540,11 +540,11 @@ fn is_unread(insns: &[Insn], at: usize, register: u32, ends: &dyn Fn(Insn) -> bo
             continue;
         }
         let Some(&insn) = insns.get(at).filter(|_| seen.len() < LONGEST_LOOK) else { return false };
-        let registers = insn.registers();
-        if registers.read >> register & 1 == 1 {
+        let (read, written) = uses(insn);
+        if read >> register & 1 == 1 {
             return false;
         }
-        if registers.written >> register & 1 == 1 || register < 18 && ends(insn) {
+        if written >> register & 1 == 1 || !(18..31).contains(&register) && ends(insn) {
             continue;
         }
         let jumps = insn.direct().filter(|(calls, _)| !calls);
@@ -679,7 +679,10 @@ fn leaves(register: u32) -> Fold {
 /// The stack protector: each check of a canary in the frame that leads to `__stack_chk_fail` as
 /// one operation on what is there, and the load of the canary that the function stored.
 fn canary(flow: &Flow, fails: &dyn Fn(u64) -> bool) -> Vec<(u64, Fold)> {
-    let ends = |insn: Insn| fails(insn.addr) || calls(insn) || returns(insn);
+    // Where the function ends with a jump to another, it may return what that one does, and then
+    // what is left in `x0` elsewhere is a result too.
+    let hands_on = flow.code.iter().flatten().any(|insn| insn.direct().is_some_and(|(is_call, target)| !is_call && flow.at(target).is_none()) || insn.word & 0xFFFF_FC1F == 0xD61F_0000);
+    let ends = |insn: Insn| fails(insn.addr) || calls(insn) || returns(insn) && !hands_on;
     let lines = || flow.code.iter().flat_map(|insns| (0..insns.len()).map(move |at| (&insns[..], at)));
     let checks: Vec<_> = lines().filter_map(|(insns, at)| canary_check(flow, insns, at, fails, &ends)).collect();
     if checks.is_empty() {
@@ -723,6 +726,11 @@ fn canary_check(flow: &Flow, insns: &[Insn], at: usize, fails: &dyn Fn(u64) -> b
     // Nothing else may read the canary, the difference or what the slot held.
     let difference = low(insns[compare]);
     if difference != 31 && !(operands.contains(&difference) && is_unread(insns, compare + 1, difference, ends)) || !only_reader(insns, canary, compare, register, ends) {
+        return None;
+    }
+    // Nor the flags but the branch, or what the slot held in a register that arguments are passed in.
+    let reads_flags = insns[compare + 1..at].iter().any(|&insn| uses(insn).0 & FLAGS != 0) || !is_unread(insns, at + 1, FLAGS.trailing_zeros(), &|insn| ends(insn) || returns(insn));
+    if reads_flags || stored < 8 && !is_unread(insns, compare + 1, stored, ends) {
         return None;
     }
     let source = canary_source(flow, insns, canary)?;
