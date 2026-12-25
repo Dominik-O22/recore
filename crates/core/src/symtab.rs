@@ -224,4 +224,21 @@ mod tests {
         assert_eq!(starts(".data"), [TEXT, TEXT + 16]);
         assert_eq!(starts(".gopclntab"), [TEXT]);
     }
+
+    /// Code that one function jumps to and that never returns is a cold part of it, but in a Go
+    /// program a function of its own.
+    #[test]
+    fn a_go_function_is_no_part_of_the_one_that_jumps_to_it() {
+        let data = linked(Architecture::X86_64, vec![symbol("runtime.sigpanic", TEXT, 4, SymbolKind::Text), symbol("runtime.sigpanic0", TEXT + 16, 7, SymbolKind::Text)]);
+        let part_of = |section: &str| {
+            let mut image = Image::parse("linked".into(), data.clone()).unwrap();
+            image.sections[0].data = [[0x31, 0xc0, 0x0f, 0x0b].as_slice(), &[0xcc; 12], &[0x31, 0xc0, 0xe9, 0xe9, 0xff, 0xff, 0xff], &[0xcc; 9]].concat();
+            image.sections[1].name = section.into();
+            image.entry = 0;
+            name(&object::File::parse(&*data).unwrap(), &mut image);
+            crate::analyze(&image).functions.iter().map(|function| (function.addr, function.fragment_of)).collect::<Vec<_>>()
+        };
+        assert_eq!(part_of(".data"), [(TEXT, Some(TEXT + 16)), (TEXT + 16, None)]);
+        assert_eq!(part_of(".gopclntab"), [(TEXT, None), (TEXT + 16, None)]);
+    }
 }

@@ -980,10 +980,14 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         });
         rejoins_owner || !piece.controls.iter().any(|control| control.flow == Flow::Return)
     };
+    // Go's compiler splits no function. C code in a Go program may be split, and has frames.
+    let is_go = image.is_go();
+    let whole_in_go = |target: &u64| is_go && discovery.starts[target] != Origin::Frame && symbols.binary_search_by_key(target, |&(start, _)| start).is_ok();
     let fragment_of: FxHashMap<u64, u64> = jumped_from
         .iter()
         .filter(|&(target, sources)| {
             !discovery.referenced.contains(target)
+                && !whole_in_go(target)
                 // An entry point known only from layout or from the jump itself.
                 && matches!(
                     discovery.starts[target],
