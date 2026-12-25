@@ -73,15 +73,16 @@
 
 	// put_user(value in w0, address in x1), of a kernel that switches page tables where
 	// cpu_hwcaps has no bit 24.
-	function store_to_user
-	mrs	x10, SP_EL0
+	.macro stores_to_user name, task="mrs x10, SP_EL0", bit=24, mask="msr DAIFSet, #3"
+	function \name
+	\task
 	adrp	x8, cpu_hwcaps
 	ldr	w8, [x8, :lo12:cpu_hwcaps]
-	tbnz	w8, #24, 2f
+	tbnz	w8, #\bit, 2f
 	mrs	x9, DAIF
 	and	w11, w9, #0x80
 	cbnz	w11, 1f
-	msr	DAIFSet, #3
+	\mask
 1:	add	x10, x10, #8
 	ldar	x10, [x10]
 	mov	x12, x10
@@ -104,7 +105,14 @@
 	msr	DAIF, x8
 	mov	w0, wzr
 	ret
-	.size store_to_user, . - store_to_user
+	.size \name, . - \name
+	.endm
+
+	stores_to_user store_to_user
+	// The table of a task that is passed in.
+	stores_to_user store_to_other_task, "mov x10, x2"
+	stores_to_user store_unless_other_bit, bit=3
+	stores_to_user store_with_interrupts, mask="nop"
 
 	// One of the two tables only.
 	function switch_mm
@@ -117,7 +125,7 @@
 	ret
 	.size switch_mm, . - switch_mm
 
-	.macro protected name, slot, store, local, load
+	.macro protected name, slot, store, local, load, place="mrs x8, SP_EL0"
 	function \name
 	sub	sp, sp, #48
 	str	x30, [x18], #8
@@ -130,7 +138,7 @@
 	add	x0, sp, #\local
 	bl	fill
 	\load
-	mrs	x8, SP_EL0
+	\place
 	ldr	x8, [x8, #1504]
 	ldr	x9, [sp, #\slot]
 	cmp	x8, x9
@@ -148,6 +156,36 @@
 	protected value_below_canary, 24, "sdiv x1, x1, x2; str x1, [sp, #16]", 16, "ldr x0, [sp, #16]"
 	// What it compares is not what it saved.
 	protected other_slot, 16, "", 8, "ldr w0, [sp, #8]"
+	// What it compares with is not where the canary came from.
+	protected other_source, 24, "", 8, "ldr w0, [sp, #8]", "adrp x8, table; ldr x8, [x8, :lo12:table]"
+	// buffer[16] = 0, of 16 bytes, and out[0] = buffer[16].
+	protected writes_past_buffer, 24, "", 8, "strb wzr, [sp, #24]"
+	protected reads_past_buffer, 24, "ldr w9, [sp, #24]; str w9, [x0]", 8, ""
+	protected passes_canary, 24, "", 24, ""
+
+	function one_return_unchecked
+	sub	sp, sp, #48
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	str	x8, [sp, #24]
+	cbz	x1, 3f
+	add	x0, sp, #8
+	bl	fill
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+3:	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	ldr	x9, [sp, #24]
+	cmp	x8, x9
+	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size one_return_unchecked, . - one_return_unchecked
 
 	// As GCC has it, which clears the register of the canary before the function returns.
 	.macro protected_by_gcc name, last, load, place="mrs x0, SP_EL0", offset=1384

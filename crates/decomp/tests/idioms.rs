@@ -30,13 +30,13 @@ fn says(c: &[String], text: &str) -> bool {
 
 #[test]
 fn an_atomic_operation_is_one_statement_that_says_it_is_atomic() {
-    assert_eq!(decompiled("atomic_add")[2..], ["*param_1 = *param_1 + 5; /* atomic */", "return;", "}"]);
+    assert_eq!(decompiled("atomic_add")[2..], ["*param_1 = *param_1 + 5; /* atomic with its load */", "return;", "}"]);
 }
 
 #[test]
 fn an_atomic_exchange_keeps_its_comparison() {
     let c = decompiled("compare_exchange");
-    assert!(says(&c, "== param_2) {") && says(&c, "*param_1 = param_3; /* atomic */"), "{c:#?}");
+    assert!(says(&c, "== param_2) {") && says(&c, "*param_1 = param_3; /* atomic with its load */"), "{c:#?}");
 }
 
 #[test]
@@ -68,6 +68,17 @@ fn a_switch_of_one_page_table_keeps_its_text() {
 }
 
 #[test]
+fn a_switch_to_another_task_or_with_interrupts_on_or_unless_an_unrelated_bit_is_set_says_so() {
+    for function in ["store_to_other_task", "store_with_interrupts"] {
+        let c = decompiled(function);
+        assert!(says(&c, "ttbr0_el1 =") && says(&c, "daif =") && !says(&c, "uaccess_ttbr0_enable"), "{function}: {c:#?}");
+    }
+    assert!(says(&decompiled("store_to_other_task"), "param_3"));
+    let c = decompiled("store_unless_other_bit");
+    assert!(says(&c, "cpu_hwcaps >> 3 & 1) == 0) {") && says(&c, "uaccess_ttbr0_enable();"), "{c:#?}");
+}
+
+#[test]
 fn a_stack_protector_and_a_shadow_call_stack_leave_nothing_but_the_program() {
     let c = decompiled("with_canary");
     // The buffer ends where the canary was, after four words, and the call takes nothing else.
@@ -96,7 +107,23 @@ fn a_value_below_the_canary_does_not_take_its_slot_for_an_element() {
 }
 
 #[test]
-fn a_check_of_something_else_keeps_its_text() {
-    let c = decompiled("other_slot");
-    assert!(says(&c, "if (") && says(&c, "__stack_chk_fail();"), "{c:#?}");
+fn a_check_of_something_else_or_not_before_every_return_keeps_its_text() {
+    for function in ["other_slot", "other_source", "one_return_unchecked"] {
+        let c = decompiled(function);
+        assert!(says(&c, "if (") && says(&c, "__stack_chk_fail();") && says(&c, "sp_el0"), "{function}: {c:#?}");
+    }
+}
+
+#[test]
+fn an_overflow_into_the_canary_or_a_read_of_it_is_there_with_the_check() {
+    for (function, access) in [("writes_past_buffer", "uStack_18 = uStack_18 & 0xffffffffffffff00;"), ("reads_past_buffer", "*param_1 = ")] {
+        let c = decompiled(function);
+        assert!(says(&c, access) && !says(&c, "*param_1 = 0;") && says(&c, "__stack_chk_fail();"), "{function}: {c:#?}");
+    }
+}
+
+#[test]
+fn the_canary_has_a_name_where_its_address_is_passed() {
+    let c = decompiled("passes_canary");
+    assert_eq!(c[2..4], ["undefined8 uStack_18;", "fill(&uStack_18);"], "{c:#?}");
 }

@@ -48,6 +48,8 @@ pub const RD_FOLD_CLOSES_USER_ACCESS: u32 = 5;
 pub const RD_FOLD_LEFT_OVER: u32 = 6;
 pub const RD_FOLD_CANARY_LEFT_OVER: u32 = 7;
 pub const RD_FOLD_CANARY_SLOT: u32 = 8;
+pub const RD_FOLD_CANARY_STORE: u32 = 9;
+pub const RD_FOLD_CANARY_CHECK: u32 = 10;
 
 #[repr(C)]
 pub struct RdDecompiled {

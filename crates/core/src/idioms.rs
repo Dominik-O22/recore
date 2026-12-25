@@ -5,6 +5,8 @@
 //! checks a canary. Each takes several lines of C, and none of them is about what the function
 //! does. A sequence that is not matched whole is left as it is.
 
+use std::cell::OnceCell;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arm64::Insn;
@@ -19,9 +21,12 @@ pub enum Fold {
     AtomicLoad,
     /// This store, which is part of an atomic operation.
     AtomicStore(u32),
-    /// This instruction, which is part of the stack protector: a store of zero into the slot of
-    /// the canary, which holds its place in the frame, or nothing.
+    /// This instruction, which is part of the stack protector.
     Canary(u32),
+    /// The store it is, of the canary in this register.
+    CanaryStore(u32),
+    /// The comparison it is, of the canary with what this register holds of the one stored.
+    CanaryCheck(u32),
     /// Where that slot is, from the stack pointer that the function was entered with.
     CanarySlot(i32),
     /// Nothing, but that this register, which passes arguments and results, no longer holds one.
@@ -46,6 +51,7 @@ const MASK_INTERRUPTS: [u32; 2] = [0xD503_43DF, 0xD503_4FDF];
 const READ_DAIF: u32 = 0xD53B_4220;
 const WRITE_DAIF: u32 = 0xD51B_4220;
 const READ_SP_EL0: u32 = 0xD538_4100;
+const READ_TPIDR_EL0: u32 = 0xD53B_D040;
 const READ_TTBR1: u32 = 0xD538_2020;
 const WRITE_TTBR0: u32 = 0xD518_2000;
 const WRITE_TTBR1: u32 = 0xD518_2020;
@@ -61,10 +67,15 @@ const LONGEST_SWITCH: usize = 24;
 const LONGEST_LOOK: usize = 400;
 /// How far back a value of the canary check is looked for, in instructions.
 const LONGEST_CHECK: usize = 64;
+/// How many steps lead back to where a value comes from.
+const LONGEST_TRAIL: usize = 8;
+/// `ARM64_HAS_PAN` in the `cpu_hwcaps` of a 5.15 kernel. Later ones patch the code instead.
+const HAS_PAN: u32 = 24;
 
 /// The instructions of the function at `entry` whose code `body` gives that read as others, by
-/// address. A call at an address `fails` accepts is one to `__stack_chk_fail`.
-pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, fails: &dyn Fn(u64) -> bool) -> Vec<(u64, Fold)> {
+/// address. A call at an address `fails` accepts is one to `__stack_chk_fail`, and one at an
+/// address `ends` accepts never returns.
+pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, fails: &dyn Fn(u64) -> bool, ends: &dyn Fn(u64) -> bool) -> Vec<(u64, Fold)> {
     if image.machine != Machine::Aarch64 {
         return Vec::new();
     }
@@ -76,6 +87,7 @@ pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, 
             words.zip((start..end).step_by(4)).map(|(word, addr)| Insn { word, addr }).collect()
         })
         .collect();
+    let flow = &Flow { code: &code, jumps: OnceCell::new(), entry, fails, ends };
     let mut found = Vec::new();
     // The first instruction of each switch of the page tables by the address after its last.
     let mut switches = FxHashMap::default();
@@ -85,17 +97,111 @@ pub fn folds(image: &Image, entry: u64, body: impl FnOnce() -> Vec<(u64, u64)>, 
                 found.push((insn.addr, Fold::Reads(NOP)));
             }
             found.extend(atomic(insns, at).into_iter().flatten());
-            if let Some(folds) = user_access(insns, at) {
+            if let Some(folds) = user_access(flow, insns, at) {
                 switches.extend(folds.last().map(|&(end, _)| (end + 4, insn.addr)));
                 found.extend(folds);
             }
         }
     }
     if !switches.is_empty() {
-        found.extend(code.iter().flat_map(|insns| (0..insns.len()).filter_map(|at| guard(image, insns, at, &switches))));
+        found.extend(code.iter().flat_map(|insns| (0..insns.len()).filter_map(|at| guard(image, flow, insns, at, &switches))));
     }
-    found.extend(canary(&code, entry, fails).into_iter().flatten());
+    if !switches.is_empty() {
+        found.extend(code.iter().flat_map(|insns| unread_tasks(insns, &found)).collect::<Vec<_>>());
+    }
+    found.extend(canary(flow).into_iter().flatten());
     found
+}
+
+/// The reads of `sp_el0` whose value nothing reads once `found` is folded: a switch of the page
+/// tables finds the task by one that can lie before it.
+fn unread_tasks(insns: &[Insn], found: &[(u64, Fold)]) -> Vec<(u64, Fold)> {
+    let reads: Vec<usize> = (0..insns.len()).filter(|&at| insns[at].word & !31 == READ_SP_EL0 && low(insns[at]) >= 8).collect();
+    if reads.is_empty() {
+        return Vec::new();
+    }
+    let mut after = insns.to_vec();
+    for &(addr, fold) in found {
+        let index = after.partition_point(|insn| insn.addr < addr);
+        if let (Some(insn), Fold::Reads(NOP) | Fold::OpensUserAccess) = (after.get_mut(index).filter(|insn| insn.addr == addr), fold) {
+            insn.word = NOP;
+        }
+    }
+    reads.into_iter().filter(|&at| after[at].word != NOP && is_unread(&after, at + 1, low(insns[at]), &|_| false)).map(|at| (insns[at].addr, Fold::Reads(NOP))).collect()
+}
+
+/// The code of a function, and how it gets from one instruction to another.
+struct Flow<'a> {
+    code: &'a [Vec<Insn>],
+    /// Each jump in the function by where it goes, in that order.
+    jumps: OnceCell<Vec<(u64, u64)>>,
+    entry: u64,
+    /// Whether the call at an address is one to `__stack_chk_fail`.
+    fails: &'a dyn Fn(u64) -> bool,
+    /// Whether the call at an address never returns.
+    ends: &'a dyn Fn(u64) -> bool,
+}
+
+impl Flow<'_> {
+    /// The instruction at `addr`, with the piece of the function it is in and its index there.
+    fn at(&self, addr: u64) -> Option<(&[Insn], usize)> {
+        self.code.iter().find_map(|insns| Some((&insns[..], insns.binary_search_by_key(&addr, |insn| insn.addr).ok()?)))
+    }
+
+    /// The addresses of the instructions that jump to `addr`.
+    fn jumps_to(&self, addr: u64) -> impl Iterator<Item = u64> {
+        let jumps = self.jumps.get_or_init(|| {
+            let mut jumps: Vec<(u64, u64)> = self.code.iter().flatten().filter_map(|insn| Some((jump(*insn)?, insn.addr))).collect();
+            jumps.sort_unstable();
+            jumps
+        });
+        let first = jumps.partition_point(|&(target, _)| target < addr);
+        jumps[first..].iter().take_while(move |&&(target, _)| target == addr).map(|&(_, source)| source)
+    }
+
+    /// Whether `accepts` says yes on every way back from the instruction at `addr`, where it says
+    /// yes or no of an instruction, or `None` to go on to those before it, and `at_entry` of the
+    /// function's entry.
+    fn all_before(&self, addr: u64, at_entry: bool, accepts: &mut dyn FnMut(Insn) -> Option<bool>) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut pending = vec![addr];
+        while let Some(addr) = pending.pop() {
+            if !seen.insert(addr) {
+                continue;
+            }
+            if addr == self.entry {
+                if at_entry {
+                    continue;
+                }
+                return false;
+            }
+            let falls = addr.wrapping_sub(4);
+            let before: Vec<Insn> = self.jumps_to(addr).chain([falls]).filter_map(|before| self.at(before).map(|(insns, at)| insns[at])).filter(|&insn| insn.addr != falls || jump(insn) == Some(addr) || !leaves_line(insn) && !(self.fails)(falls) && !(self.ends)(falls)).collect();
+            // Nothing leads here but a jump through a register, or one that a kernel patches in,
+            // which is no part of the code as it is.
+            if seen.len() > LONGEST_LOOK || before.is_empty() && self.code.iter().flatten().any(|&insn| jumps_through_register(insn)) {
+                return false;
+            }
+            for insn in before {
+                match accepts(insn) {
+                    Some(true) => {}
+                    Some(false) => return false,
+                    None => pending.push(insn.addr),
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Where the instruction jumps, unless through a register.
+fn jump(insn: Insn) -> Option<u64> {
+    insn.conditional().or_else(|| insn.direct().filter(|(calls, _)| !calls).map(|(_, target)| target))
+}
+
+/// Whether what comes next is never what lies after the instruction.
+fn leaves_line(insn: Insn) -> bool {
+    insn.direct().is_some_and(|(calls, _)| !calls) || branches_through_register(insn) && !calls(insn)
 }
 
 fn low(insn: Insn) -> u32 {
@@ -114,6 +220,11 @@ fn computes(insn: Insn) -> bool {
 /// `br`, `blr`, `ret` and their like.
 fn branches_through_register(insn: Insn) -> bool {
     insn.word & 0xFE00_0000 == 0xD600_0000
+}
+
+/// `br`.
+fn jumps_through_register(insn: Insn) -> bool {
+    branches_through_register(insn) && insn.word >> 21 & 7 == 0
 }
 
 fn returns(insn: Insn) -> bool {
@@ -189,10 +300,85 @@ fn atomic(insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
     Some(found)
 }
 
+/// Where a value comes from: a number, a system register, or what another place holds, and what
+/// is added to that.
+#[derive(Clone, PartialEq, Eq)]
+struct Value {
+    root: Root,
+    offset: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Root {
+    Number,
+    System(u32),
+    Loaded(Box<Value>),
+}
+
+/// What `register` holds before the instruction at `at`, where every way there gives it the same.
+fn value(flow: &Flow, insns: &[Insn], at: usize, register: u32, trail: usize) -> Option<Value> {
+    if trail == LONGEST_TRAIL || register == 31 {
+        return None;
+    }
+    let sets = |insn: &Insn| insn.registers().written >> register & 1 == 1;
+    let mut setters = Vec::new();
+    if let Some(index) = setter(flow, insns, at, register) {
+        setters.push(insns[index]);
+    } else if (19..29).contains(&register) {
+        // One that calls keep: whatever the function gives it, but for what it gives back at the
+        // end, and for a step on the way to the next value.
+        for insns in flow.code {
+            setters.extend((0..insns.len()).filter(|&at| sets(&insns[at]) && !gives_back(insns, at, register) && !is_step(insns, at, register)).map(|at| insns[at]));
+        }
+    } else {
+        let reaches = flow.all_before(insns[at].addr, false, &mut |insn| {
+            if sets(&insn) {
+                setters.push(insn);
+            }
+            if calls(insn) { Some(false) } else { sets(&insn).then_some(true) }
+        });
+        if !reaches {
+            return None;
+        }
+    }
+    let mut values = setters.iter().map(|insn| {
+        let (insns, at) = flow.at(insn.addr)?;
+        let of = |register| value(flow, insns, at, register, trail + 1);
+        let loaded = |value: Option<Value>, offset: u32| value.map(|value| Value { offset: value.offset + u64::from(offset), ..value }).map(|place| Value { root: Root::Loaded(Box::new(place)), offset: 0 });
+        match insn.word {
+            word if matches!(word & !31, READ_SP_EL0 | READ_TPIDR_EL0) => Some(Value { root: Root::System(word & !31), offset: 0 }),
+            // `mov xd, xm`.
+            word if word & 0xFFE0_FFE0 == 0xAA00_03E0 => of(word >> 16 & 31),
+            // `add xd, xn, #imm`.
+            word if word & 0xFF80_0000 == 0x9100_0000 => of(base(*insn)).map(|value| Value { offset: value.offset + (u64::from(word >> 10 & 0xFFF) << (12 * (word >> 22 & 1))), ..value }),
+            // `ldr` from a literal.
+            word if word & 0xFF00_0000 == 0x5800_0000 => {
+                let literal = insn.addr.wrapping_add_signed(i64::from((word << 8) as i32 >> 13) * 4);
+                loaded(Some(Value { root: Root::Number, offset: literal }), 0)
+            }
+            _ if canary_offset(*insn).is_some() => loaded(of(base(*insn)), canary_offset(*insn)? * 8),
+            _ => insn.pc_relative().map(|(_, offset)| Value { root: Root::Number, offset }),
+        }
+    });
+    let first = values.next()??;
+    values.all(|value| value.as_ref() == Some(&first)).then_some(first)
+}
+
+/// Whether the load at `at` gives a caller its `register` back: the function returns right after.
+fn gives_back(insns: &[Insn], at: usize, register: u32) -> bool {
+    is_load(insns[at]) && base(insns[at]) == 31 && insns[at + 1..].iter().take(LONGEST_LOOK).find(|insn| insn.registers().read >> register & 1 == 1 || insn.conditional().is_some() || calls(**insn) || leaves_line(**insn)).is_some_and(|&insn| returns(insn))
+}
+
+/// Whether what the instruction at `at` gives `register` serves only to work out its next value.
+fn is_step(insns: &[Insn], at: usize, register: u32) -> bool {
+    let touches = |insn: &&Insn| (insn.registers().read | insn.registers().written) >> register & 1 == 1 || jump(**insn).is_some() || branches_through_register(**insn);
+    insns[at + 1..].iter().find(touches).is_some_and(|insn| insn.registers().written >> register & 1 == 1)
+}
+
 /// The switch of the page tables that starts at `at` by saving the interrupt mask: the kernel's
 /// `__uaccess_ttbr0_enable`, or its `__uaccess_ttbr0_disable`. The last fold is of its last
 /// instruction.
-fn user_access(insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
+fn user_access(flow: &Flow, insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
     let saved = low(insns[at]);
     if insns[at].word & !31 != READ_DAIF {
         return None;
@@ -202,17 +388,22 @@ fn user_access(insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
     let mut tables = [None; 2];
     // Where the setting of the mask is skipped, which is where it is set already.
     let mut skipped = 0..0;
+    let mut masked = false;
     let mut written = 1 << saved;
     for (index, &insn) in insns.iter().enumerate().take(end).skip(at + 1) {
         match insn.word & !31 {
             WRITE_TTBR0 | WRITE_TTBR1 => {
-                if tables[usize::from(insn.word & !31 == WRITE_TTBR1)].replace(index).is_some() {
+                if !masked || tables[usize::from(insn.word & !31 == WRITE_TTBR1)].replace(index).is_some() {
                     return None;
                 }
                 continue;
             }
             READ_TTBR1 => {}
-            _ if [NOP, ISB].contains(&insn.word) || MASK_INTERRUPTS.contains(&insn.word) => continue,
+            _ if MASK_INTERRUPTS.contains(&insn.word) => {
+                masked = true;
+                continue;
+            }
+            _ if [NOP, ISB].contains(&insn.word) => continue,
             _ if computes(insn) => {}
             // `ldr` and `ldar`.
             _ if insn.word & 0xFFC0_0000 == 0xF940_0000 || insn.word & 0xFFFF_FC00 == 0xC8DF_FC00 => {}
@@ -230,24 +421,24 @@ fn user_access(insns: &[Insn], at: usize) -> Option<Vec<(u64, Fold)>> {
         }
         written |= insn.registers().written;
     }
-    // The task's own table is loaded. The empty one lies next to the kernel's, which `ttbr1_el1` holds.
+    // The running task's own table is loaded. The empty one lies next to the kernel's, which `ttbr1_el1` holds.
     let [Some(user), Some(kernel)] = tables else { return None };
     if skipped.contains(&user) || skipped.contains(&kernel) {
         return None;
     }
     let mut register = low(insns[user]);
-    let source = insns[at..user].iter().rev().find(|insn| {
+    let source = at + insns[at..user].iter().rposition(|insn| {
         let registers = insn.registers();
         let sets = registers.written >> register & 1 == 1;
-        let follows = sets && computes(**insn) && registers.read.count_ones() == 1;
+        let follows = sets && computes(*insn) && registers.read.count_ones() == 1;
         if follows {
             register = registers.read.trailing_zeros();
         }
         sets && !follows
     })?;
-    let last = match source.word & !31 {
+    let last = match insns[source].word & !31 {
         READ_TTBR1 => Fold::ClosesUserAccess,
-        _ if computes(*source) || source.word & !31 == READ_DAIF => return None,
+        _ if computes(insns[source]) || value(flow, insns, source, base(insns[source]), 0)?.root != Root::System(READ_SP_EL0) => return None,
         _ => Fold::OpensUserAccess,
     };
     // What it computes is left out too, but for a value that is read later: a register that is
@@ -311,10 +502,10 @@ fn is_unread(insns: &[Insn], at: usize, register: u32, ends: &dyn Fn(Insn) -> bo
 /// The branch at `at` past a switch of the page tables where the processor needs none, which
 /// `cpu_hwcaps` says: both of the kernel's functions start by asking that. `switches` has the start
 /// of each switch by the address after it.
-fn guard(image: &Image, insns: &[Insn], at: usize, switches: &FxHashMap<u64, u64>) -> Option<(u64, Fold)> {
+fn guard(image: &Image, flow: &Flow, insns: &[Insn], at: usize, switches: &FxHashMap<u64, u64>) -> Option<(u64, Fold)> {
     let branch = insns[at];
-    // `tbnz`.
-    if branch.word & 0x7F00_0000 != 0x3700_0000 {
+    // `tbnz` of that bit.
+    if branch.word & 0xFFF8_0000 != 0x3700_0000 | HAS_PAN << 19 {
         return None;
     }
     let start = *switches.get(&branch.conditional()?)?;
@@ -324,10 +515,9 @@ fn guard(image: &Image, insns: &[Insn], at: usize, switches: &FxHashMap<u64, u64
     if insns[onward..].iter().take_while(|insn| leads(insn)).all(|insn| insn.addr != start) {
         return None;
     }
-    let none = FxHashSet::default();
-    let load_at = setter(insns, &none, at, low(branch))?;
+    let load_at = setter(flow, insns, at, low(branch))?;
     let load = insns[load_at];
-    let page = insns[setter(insns, &none, load_at, base(load))?].pc_relative().filter(|(is_page, _)| *is_page)?.1;
+    let page = insns[setter(flow, insns, load_at, base(load))?].pc_relative().filter(|(is_page, _)| *is_page)?.1;
     let scale = load.word >> 30;
     if load.word & 0xBFC0_0000 != 0xB940_0000 || image.symbol_names.get(&(page + (u64::from(load.word >> 10 & 0xFFF) << scale)))? != "cpu_hwcaps" {
         return None;
@@ -381,10 +571,10 @@ fn is_load(insn: Insn) -> bool {
 
 /// The index of the instruction before `at` that gives `register` its value there, if the code
 /// runs straight from the one to the other.
-fn setter(insns: &[Insn], landings: &FxHashSet<u64>, at: usize, register: u32) -> Option<usize> {
+fn setter(flow: &Flow, insns: &[Insn], at: usize, register: u32) -> Option<usize> {
     for index in (at.saturating_sub(LONGEST_CHECK)..at).rev() {
         let insn = insns[index];
-        if landings.contains(&insns[index + 1].addr) || insn.conditional().is_some() || insn.direct().is_some() || branches_through_register(insn) {
+        if insn.conditional().is_some() || insn.direct().is_some() || branches_through_register(insn) || flow.jumps_to(insns[index + 1].addr).next().is_some() {
             return None;
         }
         if insn.registers().written >> register & 1 == 1 {
@@ -424,7 +614,7 @@ fn leaves(register: u32) -> Fold {
 /// and with it what finds the task or the variable that holds the canary, if that serves nothing
 /// else. They are the stack protector's own, so past an instruction that `ends` accepts nothing
 /// takes what they leave.
-fn canary_load(insns: &[Insn], landings: &FxHashSet<u64>, load: usize, reader: usize, ends: &dyn Fn(Insn) -> bool) -> Option<Vec<(u64, Fold)>> {
+fn canary_load(flow: &Flow, insns: &[Insn], load: usize, reader: usize, ends: &dyn Fn(Insn) -> bool) -> Option<Vec<(u64, Fold)>> {
     let (value, place) = (low(insns[load]), base(insns[load]));
     if !only_reader(insns, load, reader, value, ends) {
         return None;
@@ -432,7 +622,7 @@ fn canary_load(insns: &[Insn], landings: &FxHashSet<u64>, load: usize, reader: u
     let mut found = vec![(insns[load].addr, leaves(value))];
     let mut next = Some((place, load));
     while let Some((register, reader)) = next {
-        let Some(index) = setter(insns, landings, reader, register).filter(|&index| only_reader(insns, index, reader, register, ends)) else { break };
+        let Some(index) = setter(flow, insns, reader, register).filter(|&index| only_reader(insns, index, reader, register, ends)) else { break };
         let insn = insns[index];
         next = match insn.word {
             word if word == READ_SP_EL0 | register => None,
@@ -457,17 +647,18 @@ fn clear(insns: &[Insn], at: usize, register: u32, ends: &dyn Fn(Insn) -> bool) 
 }
 
 /// The stack protector: the store of the canary into the frame, and each comparison of the two
-/// that leads to a call at an address `fails` accepts.
-fn canary(code: &[Vec<Insn>], entry: u64, fails: &dyn Fn(u64) -> bool) -> Option<Vec<(u64, Fold)>> {
-    let mut landings: Option<FxHashSet<u64>> = None;
+/// that leads to `__stack_chk_fail`. The decompiler leaves it out only where the
+/// comparisons get what was stored, and nothing else does.
+fn canary(flow: &Flow) -> Option<Vec<(u64, Fold)>> {
+    let fails = flow.fails;
     // GCC's sequence compares with `subs`, and clears the register of the canary at its end.
     let mut by_gcc = false;
     let ends = |insn: Insn| fails(insn.addr) || calls(insn) || returns(insn);
     // The slot of the canary and where it is loaded from, the same at every check.
-    let mut place = None;
-    let mut checks = 0;
+    let mut place: Option<((u32, i64), Value)> = None;
+    let mut checks = FxHashSet::default();
     let mut found = Vec::new();
-    for insns in code {
+    for insns in flow.code {
         for (at, &branch) in insns.iter().enumerate() {
             // `b.ne` to the failure, or `b.eq` past it.
             let passes = match (branch.word & 0xFF00_001F, branch.conditional()) {
@@ -475,7 +666,6 @@ fn canary(code: &[Vec<Insn>], entry: u64, fails: &dyn Fn(u64) -> bool) -> Option
                 (0x5400_0000, Some(target)) if leads_to_failure(insns, branch.addr + 4, fails) => 0x1400_0000 | (target.wrapping_sub(branch.addr) >> 2) as u32 & 0x03FF_FFFF,
                 _ => continue,
             };
-            let landings = landings.get_or_insert_with(|| code.iter().flatten().filter_map(|insn| insn.conditional().or_else(|| Some(insn.direct()?.1))).collect());
             // `cmp xn, xm` or `subs`.
             let compare = (at.saturating_sub(4)..at).rev().find(|&index| uses(insns[index]).1 & FLAGS != 0).filter(|&index| insns[index].word & 0xFFE0_FC00 == 0xEB00_0000)?;
             let difference = low(insns[compare]);
@@ -483,34 +673,57 @@ fn canary(code: &[Vec<Insn>], entry: u64, fails: &dyn Fn(u64) -> bool) -> Option
             if by_gcc && !is_unread(insns, compare + 1, difference, &ends) {
                 return None;
             }
-            let load = |register| setter(insns, landings, compare, register);
+            let load = |register| Some((register, setter(flow, insns, compare, register)?));
             let loads = [load(base(insns[compare]))?, load(insns[compare].word >> 16 & 31)?];
-            let slot = loads.iter().find_map(|&load| frame_slot(insns[load]).filter(|_| is_load(insns[load])))?;
-            let (canary, offset) = loads.iter().find_map(|&load| Some((load, canary_offset(insns[load])?)))?;
-            if *place.get_or_insert((slot, offset)) != (slot, offset) {
+            let (stored, slot) = loads.iter().find_map(|&(register, load)| Some((register, frame_slot(insns[load]).filter(|_| is_load(insns[load]))?)))?;
+            let canary = loads.iter().map(|&(_, load)| load).find(|&load| canary_offset(insns[load]).is_some())?;
+            let source = canary_source(flow, insns, canary)?;
+            if place.get_or_insert_with(|| (slot, source.clone())) != &(slot, source) {
                 return None;
             }
-            found.extend(canary_load(insns, landings, canary, compare, &ends)?);
+            found.extend(canary_load(flow, insns, canary, compare, &ends)?);
+            found.push((insns[compare].addr, Fold::CanaryCheck(stored)));
             found.push((branch.addr, Fold::Canary(passes)));
-            checks += 1;
+            checks.insert(branch.addr);
             found.extend(clear(insns, compare + 1, low(insns[canary]), &ends).filter(|_| by_gcc));
         }
     }
-    let (slot, offset) = place?;
-    let landings = landings?;
+    let (slot, source) = place?;
     // A check that was not matched, or something else, reads the slot.
-    if code.iter().flatten().filter(|insn| is_load(**insn) && frame_slot(**insn) == Some(slot)).count() != checks {
+    if flow.code.iter().flatten().filter(|insn| is_load(**insn) && frame_slot(**insn) == Some(slot)).count() != checks.len() {
         return None;
     }
-    let mut stores = code.iter().flat_map(|insns| (0..insns.len()).map(move |at| (insns, at))).filter(|&(insns, at)| !is_load(insns[at]) && frame_slot(insns[at]) == Some(slot));
+    let mut stores = flow.code.iter().flat_map(|insns| (0..insns.len()).map(move |at| (insns, at))).filter(|&(insns, at)| !is_load(insns[at]) && frame_slot(insns[at]) == Some(slot));
     let (insns, at) = stores.next()?;
-    let load = setter(insns, &landings, at, low(insns[at]))?;
-    if stores.next().is_some() || canary_offset(insns[load])? != offset {
+    let load = setter(flow, insns, at, low(insns[at]))?;
+    if stores.next().is_some() || canary_source(flow, insns, load)? != source {
         return None;
     }
-    found.extend(canary_load(insns, &landings, load, at, &ends)?);
+    // Every way out of the function has a check behind it, unless the canary was never stored.
+    let is_checked = |insn: Insn| match insn.addr {
+        addr if checks.contains(&addr) => Some(true),
+        addr if addr == insns[at].addr || calls(insn) => Some(false),
+        _ => None,
+    };
+    let leaves = |insns: &[Insn], at: usize| returns(insns[at]) || jump(insns[at]).is_some_and(|target| flow.at(target).is_none()) || is_tail_call(insns, at);
+    if !flow.code.iter().all(|insns| (0..insns.len()).all(|at| !leaves(insns, at) || flow.all_before(insns[at].addr, true, &mut |insn| is_checked(insn)))) {
+        return None;
+    }
+    found.extend(canary_load(flow, insns, load, at, &ends)?);
     found.extend(clear(insns, at + 1, low(insns[at]), &|_| false).filter(|_| by_gcc));
-    found.push((insns[at].addr, Fold::Canary(insns[at].word | 31)));
-    found.push((insns[at].addr, Fold::CanarySlot(from_entry(insns, entry, at, slot)?)));
+    found.push((insns[at].addr, Fold::CanaryStore(low(insns[at]))));
+    found.push((insns[at].addr, Fold::CanarySlot(from_entry(insns, flow.entry, at, slot)?)));
     Some(found)
+}
+
+/// Where the canary that the instruction at `load` loads is.
+fn canary_source(flow: &Flow, insns: &[Insn], load: usize) -> Option<Value> {
+    let offset = canary_offset(insns[load])? * 8;
+    value(flow, insns, load, base(insns[load]), 0).map(|value| Value { offset: value.offset + u64::from(offset), ..value })
+}
+
+/// Whether the `br` at `at` goes to another function: the return address has been given back.
+fn is_tail_call(insns: &[Insn], at: usize) -> bool {
+    let line = insns[..at].iter().rev().take(LONGEST_CHECK).take_while(|insn| jump(**insn).is_none() && !branches_through_register(**insn) && insn.direct().is_none());
+    jumps_through_register(insns[at]) && line.into_iter().any(|insn| insn.registers().written >> 30 & 1 == 1)
 }

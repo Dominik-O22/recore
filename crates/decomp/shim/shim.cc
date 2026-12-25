@@ -77,6 +77,8 @@ enum : uint32_t {
   RD_FOLD_LEFT_OVER,
   RD_FOLD_CANARY_LEFT_OVER,
   RD_FOLD_CANARY_SLOT,
+  RD_FOLD_CANARY_STORE,
+  RD_FOLD_CANARY_CHECK,
 };
 
 // Pointers stay valid until the next call on the same session.
@@ -242,8 +244,15 @@ class SectionImage : public LoadImage {
   unordered_set<uint64_t> atomic_loads, atomic_stores;
   // The registers that instructions of an idiom leave without a value of the program's.
   unordered_map<uint64_t, uint32_t> left_over;
-  // The instructions of each function's stack protector, in `reads_as` or `left_over`.
+  // The instructions of each function's stack protector, in `reads_as`, `left_over` or
+  // `canary_places`.
   unordered_map<uint64_t, vector<uint64_t>> canaries;
+  // The store and the comparisons of each canary, with the register that holds it there.
+  struct CanaryPlace {
+    uint32_t reg;
+    bool checked;
+  };
+  unordered_map<uint64_t, CanaryPlace> canary_places;
   // Where each of those functions keeps its canary, from the stack pointer at its entry.
   unordered_map<uint64_t, int32_t> canary_slots;
   // The addresses that `reads_as` is decoded at: those of its instructions with this bit turned
@@ -388,12 +397,13 @@ class Placed : public PcodeEmit {
   }
 };
 
-// The operations an idiom can read as, which come after the processor's own. The last two are
-// not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
+// The operations an idiom can read as, which come after the processor's own. All but the first two
+// are not printed. One stands before the load of an atomic operation: see Heritage::guardAtomicLoads.
 // The other sets a register that an idiom leaves without a value of the program's: see
-// AncestorRealistic::enterNode.
-static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "atomic_load", "left_over"};
-enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, ATOMIC_LOAD, LEFT_OVER };
+// AncestorRealistic::enterNode. The last two give the canary that a function stores, and take what
+// a check of it reads: see canary_uses.
+static const char *const OPERATIONS[] = {"uaccess_ttbr0_enable", "uaccess_ttbr0_disable", "atomic_load", "left_over", "canary", "canary_check"};
+enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, ATOMIC_LOAD, LEFT_OVER, CANARY, CANARY_CHECK };
 
 // The translator, which decodes what the image lets the function being decompiled see.
 class SectionSleigh : public Sleigh {
@@ -423,6 +433,20 @@ class SectionSleigh : public Sleigh {
         VarnodeData index = {getConstantSpace(), image.first_operation + LEFT_OVER, 4};
         emit.dump(addr, CPUI_CALLOTHER, &value, &index, 1);
         return 4;
+      }
+      auto canary = image.canary_places.find(at);
+      if (canary != image.canary_places.end()) {
+        VarnodeData value = getRegister("x" + to_string(canary->second.reg));
+        VarnodeData in[] = {{getConstantSpace(), image.first_operation + (canary->second.checked ? CANARY_CHECK : CANARY), 4}, value};
+        if (canary->second.checked) {
+          emit.dump(addr, CPUI_CALLOTHER, nullptr, in, 2);
+          return Sleigh::oneInstruction(emit, addr);
+        }
+        emit.dump(addr, CPUI_CALLOTHER, &value, in, 1);
+        int4 length = Sleigh::oneInstruction(emit, addr);
+        in[0].offset = image.first_operation + LEFT_OVER;
+        emit.dump(addr, CPUI_CALLOTHER, &value, in, 1);
+        return length;
       }
       if (image.reads_as.count(at) != 0) {
         Placed placed(emit, addr);
@@ -648,7 +672,7 @@ class SectionArchitecture : public SleighArchitecture {
     return !image->atomic_loads.empty() && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
   }
   bool isLeftOver(const PcodeOp *op) const override {
-    return !image->left_over.empty() && image->left_over.count(op->getAddr().getOffset()) != 0;
+    return image->folds && op->getIn(0)->getOffset() == image->first_operation + LEFT_OVER;
   }
   bool isAtomicStore(const PcodeOp *op) const override {
     if (image->atomic_stores.empty() || image->atomic_stores.count(op->getAddr().getOffset()) == 0) return false;
@@ -1342,50 +1366,105 @@ static Symbol *local_at(Funcdata *fd, const string &place) {
   return symbol != nullptr && symbol->getScope() == scope ? symbol : nullptr;
 }
 
+// What only the stack protector uses of the function at `addr`, once it is decompiled: the values
+// that are the canary it stored, `values`, and the operations on them, `uses`. Returns false if a
+// check gets something else, such as what a write past the end of a buffer left in the slot, or if
+// something besides the checks reads the canary.
+static bool canary_uses(const RdSession *session, uint64_t addr, Funcdata *fd, const Address &slot, set<const Varnode *> &values, vector<PcodeOp *> &uses) {
+  const SectionImage &image = *session->image;
+  vector<const Varnode *> pending;
+  vector<PcodeOp *> checks;
+  for (uint64_t part : image.canaries.at(addr)) {
+    auto place = image.canary_places.find(part);
+    if (place == image.canary_places.end()) continue;
+    Address at = session->address(part);
+    for (auto it = fd->beginOpMain(at); it != fd->endOpMain(at); ++it) {
+      PcodeOp *op = it->second;
+      if (op->isDead() || op->code() != CPUI_CALLOTHER) continue;
+      uintb operation = op->getIn(0)->getOffset() - image.first_operation;
+      if (operation == CANARY_CHECK) checks.push_back(op);
+      else if (operation == CANARY && op->getOut() != nullptr) pending.push_back(op->getOut());
+      else continue;
+      uses.push_back(op);
+    }
+  }
+  if (pending.size() != 1) return false;
+  vector<const PcodeOp *> merges;
+  values.insert(pending[0]);
+  while (!pending.empty()) {
+    const Varnode *value = pending.back();
+    pending.pop_back();
+    for (auto it = value->beginDescend(); it != value->endDescend(); ++it) {
+      PcodeOp *op = *it;
+      if (find(checks.begin(), checks.end(), op) != checks.end()) continue;
+      if (op->code() == CPUI_MULTIEQUAL) merges.push_back(op);
+      else if (op->code() == CPUI_COPY) uses.push_back(op);
+      else if (op->code() != CPUI_INDIRECT || op->getIn(0) != value) return false;
+      const Varnode *out = op->getOut();
+      if (out->getSize() != value->getSize() || (out->isAddrTied() && out->getAddr() != slot)) return false;
+      if (values.insert(out).second) pending.push_back(out);
+    }
+  }
+  auto is_canary = [&](const Varnode *value) { return values.count(value) != 0; };
+  for (const PcodeOp *op : checks)
+    if (!is_canary(op->getIn(1))) return false;
+  for (const PcodeOp *op : merges)
+    for (int4 i = 0; i < op->numInput(); ++i)
+      if (!is_canary(op->getIn(i))) return false;
+  // What the slot holds before the canary, if it has a variable, is part of nothing.
+  for (const Varnode *value : values) {
+    const HighVariable *high = value->getHigh();
+    for (int4 i = 0; i < high->numInstances(); ++i) {
+      const Varnode *instance = high->getInstance(i);
+      if (is_canary(instance)) continue;
+      if (instance->isWritten() && !instance->getDef()->isMarker()) return false;
+      for (auto reader = instance->beginDescend(); reader != instance->endDescend(); ++reader)
+        if (!(*reader)->isMarker()) return false;
+    }
+  }
+  return true;
+}
+
+// Whether the C names the address `at` of the stack.
+static bool names_address(Funcdata *fd, const Address &at) {
+  const Varnode *base = fd->findSpacebaseInput(at.getSpace());
+  if (base == nullptr) return false;
+  for (auto it = base->beginDescend(); it != base->endDescend(); ++it)
+    if ((*it)->code() == CPUI_PTRSUB && at.getSpace()->wrapOffset((*it)->getIn(1)->getOffset()) == at.getOffset()) return true;
+  return false;
+}
+
 // Keeps what stands in for an idiom without being part of the program out of the C: the marks
-// before atomic loads, and the slot of the canary. Returns false, with nothing done about the
-// slot, if it is not a variable that only the stack protector uses.
+// before atomic loads, and the canary. Returns false, with nothing done about the canary, if it is
+// not the stack protector's alone.
 static bool hide_folded(RdSession *session, uint64_t addr, Funcdata *fd) {
   const SectionImage &image = *session->image;
-  if (!image.atomic_loads.empty() || !image.left_over.empty()) {
+  ScopeLocal *scope = fd->getScopeLocal();
+  if (image.folds) {
     for (auto it = fd->beginOp(CPUI_CALLOTHER); it != fd->endOp(CPUI_CALLOTHER); ++it) {
       PcodeOp *op = *it;
       uintb operation = op->getIn(0)->getOffset();
       if (operation != image.first_operation + ATOMIC_LOAD && operation != image.first_operation + LEFT_OVER) continue;
       fd->opMarkNonPrinting(op);
       HighVariable *left = op->getOut() == nullptr ? nullptr : op->getOut()->getHigh();
-      if (left != nullptr && left->numInstances() == 1 && left->getSymbol() != nullptr) fd->getScopeLocal()->renameSymbol(left->getSymbol(), "");
+      if (left != nullptr && left->numInstances() == 1 && left->getSymbol() != nullptr) scope->renameSymbol(left->getSymbol(), "");
     }
   }
-  auto canary = image.canaries.find(addr);
-  if (canary == image.canaries.end()) return true;
-  ScopeLocal *scope = fd->getScopeLocal();
-  vector<pair<PcodeOp *, Symbol *>> hidden;
-  for (uint64_t part : canary->second) {
-    Address at = session->address(part);
-    for (auto it = fd->beginOpMain(at); it != fd->endOpMain(at); ++it) {
-      PcodeOp *op = it->second;
-      if (op->isDead() || op->isMarker()) continue;
-      if (image.left_over.count(part) != 0) continue;
-      const Varnode *slot = op->getOut();
-      if (slot == nullptr || slot->getSpace()->getType() != IPTR_SPACEBASE || op->code() != CPUI_COPY) return false;
-      Symbol *symbol = slot->getHigh()->getSymbol();
-      if (symbol == nullptr || symbol->getScope() != scope || symbol->numEntries() != 1 || symbol->getFirstWholeMap()->getSize() != slot->getSize()) return false;
-      const HighVariable *high = slot->getHigh();
-      for (int4 i = 0; i < high->numInstances(); ++i) {
-        const Varnode *instance = high->getInstance(i);
-        const PcodeOp *setter = instance->getDef();
-        if (setter != nullptr && setter != op && !setter->isMarker()) return false;
-        for (auto reader = instance->beginDescend(); reader != instance->endDescend(); ++reader)
-          if (!(*reader)->isMarker()) return false;
-      }
-      hidden.push_back({op, symbol});
-    }
-  }
-  for (const auto &store : hidden) {
-    fd->opMarkNonPrinting(store.first);
-    // The printer declares no variable without a name.
-    scope->renameSymbol(store.second, "");
+  if (image.canary_slots.count(addr) == 0) return true;
+  set<const Varnode *> values;
+  vector<PcodeOp *> uses;
+  AddrSpace *stack = session->arch->getStackSpace();
+  Address slot(stack, stack->wrapOffset((uintb)(intb)image.canary_slots.at(addr)));
+  if (!canary_uses(session, addr, fd, slot, values, uses)) return false;
+  for (PcodeOp *op : uses) fd->opMarkNonPrinting(op);
+  // The printer declares no variable without a name. The slot keeps its own where the code takes
+  // its address, as a loop does that ends at the canary.
+  bool named = names_address(fd, slot);
+  for (const Varnode *value : values) {
+    Symbol *symbol = value->getHigh()->getSymbol();
+    if (symbol == nullptr || symbol->getScope() != scope || symbol->getName().empty()) continue;
+    if (named && symbol->getFirstWholeMap() == scope->findAddr(slot, Address())) continue;
+    scope->renameSymbol(symbol, "");
   }
   return true;
 }
@@ -1905,6 +1984,11 @@ void rd_fold(RdSession *session, uint64_t function, uint64_t addr, uint32_t kind
       return;
     case RD_FOLD_CANARY_SLOT:
       image.canary_slots[function] = (int32_t)word;
+      return;
+    case RD_FOLD_CANARY_STORE:
+    case RD_FOLD_CANARY_CHECK:
+      image.canaries[function].push_back(addr);
+      image.canary_places[addr] = {word, kind == RD_FOLD_CANARY_CHECK};
       return;
     case RD_FOLD_LEFT_OVER:
       image.left_over[addr] = word;
@@ -3622,10 +3706,11 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       fd->warningHeader("Decompiled again without recovered structs the code reaches past the end of: " + names);
     }
     if (!hide_folded(session, addr, fd)) {
-      // The slot of the canary holds something else too, so the function keeps its text.
+      // The function writes over its canary or reads it, so it keeps its text.
       for (uint64_t part : session->image->canaries[addr]) {
         session->image->reads_as.erase(part);
         session->image->left_over.erase(part);
+        session->image->canary_places.erase(part);
       }
       session->image->canaries.erase(addr);
       session->image->canary_slots.erase(addr);

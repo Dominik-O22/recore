@@ -78,7 +78,7 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   shim puts before the load, as a store through a pointer gives it one. Without the loop the
   engine would take the value it read last for the one the operation loads, find that the two
   agree, and remove the comparison that notices another processor's write. `PrintC` prints
-  `/* atomic */` after the store. Marked with `recore:` comments.
+  `/* atomic with its load */` after the store. Marked with `recore:` comments.
 
 - `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
   `AncestorRealistic::enterNode`: a register that an idiom used, such as the stack

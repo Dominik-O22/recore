@@ -750,6 +750,8 @@ impl Session {
                 Fold::AtomicLoad => (ffi::RD_FOLD_ATOMIC_LOAD, 0),
                 Fold::AtomicStore(word) => (ffi::RD_FOLD_ATOMIC_STORE, word),
                 Fold::Canary(word) => (ffi::RD_FOLD_CANARY, word),
+                Fold::CanaryStore(register) => (ffi::RD_FOLD_CANARY_STORE, register),
+                Fold::CanaryCheck(register) => (ffi::RD_FOLD_CANARY_CHECK, register),
                 Fold::CanarySlot(offset) => (ffi::RD_FOLD_CANARY_SLOT, offset as u32),
                 Fold::LeftOver(register) => (ffi::RD_FOLD_LEFT_OVER, register),
                 Fold::CanaryLeftOver(register) => (ffi::RD_FOLD_CANARY_LEFT_OVER, register),
