@@ -256,6 +256,10 @@ fn a_register_cleared_before_the_return_is_no_half_of_a_result() {
     // str w1, [x0]; mov x0, #0; mov x1, #0; ret
     let function = alone(Target::Aarch64, &arm64(&[0xb900_0001, 0xd280_0000, 0xd280_0001, 0xd65f_03c0]));
     assert!(!function.returns_value, "{}", function.c_text);
+    // stp x29, x30, [sp, #-16]!; mov x0, #0; mov x1, #0; ldp x29, x30, [sp], #16; ret, which has
+    // nothing else to do than to return them
+    let function = alone(Target::Aarch64, &arm64(&[0xa9bf_7bfd, 0xd280_0000, 0xd280_0001, 0xa8c1_7bfd, 0xd65f_03c0]));
+    assert_eq!(function.return_shape.size, 16, "{}", function.c_text);
     // ldr x0, [x0]; mov x1, #0; ret
     let function = alone(Target::Aarch64, &arm64(&[0xf940_0000, 0xd280_0001, 0xd65f_03c0]));
     assert_eq!(function.return_shape.size, 8, "{}", function.c_text);

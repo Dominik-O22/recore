@@ -2577,11 +2577,21 @@ static bool cleared_in_turn(const Funcdata &fd, const Varnode *low, const Varnod
   return second->getAddr() == first->getAddr() + fd.getArch()->translate->instructionLength(first->getAddr());
 }
 
+// Whether `fd` calls a function or writes to memory outside its stack frame.
+static bool has_effect(const Funcdata &fd) {
+  return any_of(fd.beginOpAlive(), fd.endOpAlive(), [&](const PcodeOp *op) {
+    OpCode code = op->code();
+    uintb at;
+    return code == CPUI_CALL || code == CPUI_CALLIND || (code == CPUI_STORE && !in_frame(fd, op->getIn(1), at)) || (op->getOut() != nullptr && op->getOut()->isPersist());
+  });
+}
+
 // Code built with -fzero-call-used-regs, as Debian's OpenSSH is, clears each register it used that
 // holds no result before it returns, and gcc's check of the stack canary clears the one it used. So a
 // zero in the upper result register at every return, or what a call left there, is no half of a
 // result, unless a caller reads it. The lower register holds none either where it is cleared in turn
-// with it: `returnsNoValue` finds from its callers a function that returns zero there.
+// with it: `returnsNoValue` finds from its callers a function that returns zero there. A function
+// that does nothing but clear the two returns them, as Rust's `Default` of a struct of two words does.
 static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) {
   VarnodeData lower, upper;
   bool whole;
@@ -2595,12 +2605,14 @@ static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) 
   }
   if (high == nullptr || bytes_returned(fd, *high, true) != 0) return;
   if (bytes_callers_read(session, session->offset(fd.getAddress()), upper, 1) != 0) return;
-  high->markInactive();
-  if (low == nullptr || bytes_returned(fd, *low, false) != 0) return;
-  for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op) {
+  bool both = low != nullptr && bytes_returned(fd, *low, false) == 0;
+  for (auto op = fd.beginOp(CPUI_RETURN); both && op != fd.endOp(CPUI_RETURN); ++op) {
     set<const Varnode *> seen;
-    if (!(*op)->isDead() && (*op)->getHaltType() == 0 && !cleared_in_turn(fd, (*op)->getIn(low->getSlot()), (*op)->getIn(high->getSlot()), seen)) return;
+    both = (*op)->isDead() || (*op)->getHaltType() != 0 || cleared_in_turn(fd, (*op)->getIn(low->getSlot()), (*op)->getIn(high->getSlot()), seen);
   }
+  if (both && !has_effect(fd)) return;
+  high->markInactive();
+  if (!both) return;
   low->markInactive();
   // Nor does the float register hold one where the function sets it to zero, as to clear memory, or
   // not at all.
