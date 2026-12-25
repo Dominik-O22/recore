@@ -208,8 +208,9 @@ number:
 runtime.erodata:
 full:
     .asciz "the disk is nearly full"
-    .section .gopclntab, "a"
-    .quad 0
+    .section .go.buildinfo, "aw"
+    .balign 16
+    .ascii "\377 Go buildinf:\010\002"
 
     .section .debug_abbrev, "", @progbits
     .macro abbrev code, tag, children, rest:vararg

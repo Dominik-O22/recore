@@ -1377,8 +1377,10 @@ mod tests {
         let mut code = vec![0xe8, 0x0b, 0x00, 0x00, 0x00, RET]; // call 0x401010; ret
         code.resize(0x10, INT3);
         code.push(RET);
-        let section = |name: &str, addr, data, executable| Section { name: name.into(), addr, data, file_offset: None, executable, writable: false };
-        let sections = vec![section(".text", BASE, code, true), section(".gopclntab", 0x402000, vec![0; 8], false)];
+        let section = |name: &str, addr, data, executable| Section { name: name.into(), addr, data, file_offset: None, executable, writable: !executable };
+        // Go's linker puts this into the data of each program.
+        let record = b"\xff Go buildinf:\x08\x02".to_vec();
+        let sections = vec![section(".text", BASE, code, true), section(".go.buildinfo", 0x402000, record, false)];
         let mut image = Image::bare(String::new(), Format::Elf, Machine::X86_64, BASE, sections);
         image.symbol_names.insert(0x401010, "runtime.fatalthrow".into());
         assert!(function(&crate::analyze(&image).functions, BASE).noreturn);

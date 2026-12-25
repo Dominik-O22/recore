@@ -493,12 +493,6 @@ impl Image {
         index > 0 && addr < self.patched_code[index - 1].1
     }
 
-    /// Whether Go's compiler built the program: its linker writes a table of the functions, which
-    /// stripping leaves.
-    pub fn is_go(&self) -> bool {
-        self.sections.iter().any(|section| section.name.ends_with("gopclntab"))
-    }
-
     /// Where a Go program keeps its constants, as its linker's symbols and section names say. No
     /// string there ends in a zero.
     pub fn go_constants(&self) -> Vec<Range<u64>> {
