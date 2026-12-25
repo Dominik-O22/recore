@@ -208,6 +208,8 @@ unsafe extern "C" {
     pub fn rd_variadic_on_stack(session: *mut RdSession, on: i32);
     pub fn rd_keep_prototypes_exact(session: *mut RdSession, exact: i32);
     pub fn rd_result_in_first_argument(session: *mut RdSession, shared: i32);
+    pub fn rd_returns_as_entered(session: *mut RdSession);
+    pub fn rd_zero_filled(session: *mut RdSession, start: u64, end: u64);
     pub fn rd_takes_variable_arguments(session: *mut RdSession, addr: u64);
     pub fn rd_saves_argument_registers(session: *mut RdSession, addr: u64);
     #[allow(clippy::too_many_arguments)]
@@ -229,6 +231,8 @@ unsafe extern "C" {
     pub fn rd_register(session: *mut RdSession, name: *const c_char, space: *mut *const c_char, offset: *mut u64, size: *mut i32, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_add_global(session: *mut RdSession, addr: u64, name: *const c_char, type_name: *const c_char, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_add_types(session: *mut RdSession, xml: *const c_char, out: *mut *const c_char, err: *mut c_char, errlen: usize) -> i32;
+    pub fn rd_set_record(session: *mut RdSession, function: u64, type_name: *const c_char, err: *mut c_char, errlen: usize) -> i32;
+    pub fn rd_set_current(session: *mut RdSession, type_name: *const c_char, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_type_layout(session: *mut RdSession, name: *const c_char, out: *mut *const c_char, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_decompile(session: *mut RdSession, addr: u64, out: *mut RdDecompiled, err: *mut c_char, errlen: usize) -> i32;
 }
