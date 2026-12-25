@@ -4,11 +4,38 @@
 use rustc_hash::FxHashMap;
 
 use anyhow::{Result, ensure};
-use object::pe::RT_VERSION;
+use object::pe::{ImageDosHeader, ImageNtHeaders32, ImageNtHeaders64, ImageSectionHeader, RT_VERSION};
 use object::read::pe::{ImageNtHeaders, Import, PeFile, ResourceDirectoryTable};
-use object::{LittleEndian as LE, Object};
+use object::{FileKind, LittleEndian as LE, Object, pod};
 
 use crate::image::{Section, SectionFinder};
+
+/// `data` with a size for each section whose header gives a VirtualSize of 0, as Watcom's linker
+/// writes them all. Windows then takes SizeOfRawData for it, and a section with a size and no
+/// place in the file is zero-filled memory. Any other file comes back as it is.
+pub fn with_section_sizes(mut data: Vec<u8>) -> Vec<u8> {
+    let table = match FileKind::parse(&*data) {
+        Ok(FileKind::Pe32) => section_table::<ImageNtHeaders32>(&data),
+        Ok(FileKind::Pe64) => section_table::<ImageNtHeaders64>(&data),
+        _ => None,
+    };
+    let Some((offset, count)) = table else { return data };
+    let headers = data.get_mut(offset..).and_then(|rest| pod::slice_from_bytes_mut::<ImageSectionHeader>(rest, count).ok());
+    for header in headers.into_iter().flat_map(|(headers, _)| headers).filter(|header| header.virtual_size.get(LE) == 0) {
+        header.virtual_size = header.size_of_raw_data;
+        if header.pointer_to_raw_data.get(LE) == 0 {
+            header.size_of_raw_data.set(LE, 0);
+        }
+    }
+    data
+}
+
+/// Where the section headers begin in the file, and how many there are.
+fn section_table<Pe: ImageNtHeaders>(data: &[u8]) -> Option<(usize, usize)> {
+    let mut offset = ImageDosHeader::parse(data).ok()?.nt_headers_offset().into();
+    let (headers, _) = Pe::parse(data, &mut offset).ok()?;
+    Some((offset.try_into().ok()?, headers.file_header().number_of_sections.get(LE).into()))
+}
 
 /// What a PE file contributes to an `Image` beyond its sections.
 pub struct Metadata {

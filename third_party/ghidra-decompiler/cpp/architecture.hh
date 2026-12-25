@@ -257,6 +257,12 @@ public:
   /// to be its output. It may mark trials of \e active as active, which then make the output,
   /// and says whether it did.
   virtual bool returnsNoValue(Funcdata &data,ParamActive &active) { return false; }
+  /// recore: called when a call is printed. The names to print in front of its arguments, an empty
+  /// one for an argument that gets none, or no names at all.
+  virtual vector<string> argumentNames(const FuncCallSpecs &call) { return vector<string>(); }
+  /// recore: called when a member of \e holder is printed on the way to a member inside it. Says
+  /// whether C lets a program leave it out, as it does an unnamed struct or union.
+  virtual bool isLeftOut(const Datatype *holder,const TypeField &field) { return false; }
   string getScopeDelimiter(void) const { return print->getScopeDelimiter(); }	///< Get the character string separating scope names
 #ifdef OPACTION_DEBUG
   void setDebugStream(ostream *s) { debugstream = s; }	///< Establish the debug console stream

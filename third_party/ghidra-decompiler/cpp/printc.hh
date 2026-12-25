@@ -21,6 +21,7 @@
 
 #include "printlanguage.hh"
 #include "comment.hh"
+#include "expression.hh"
 
 namespace ghidra {
 
@@ -146,6 +147,7 @@ protected:
   bool option_NULL;		///< Set to \b true if we should emit NULL keyword
   bool option_inplace_ops;	///< Set to \b true if we should use '+=' '&=' etc.
   bool option_convention;	///< Set to \b true if we should print calling convention
+  const Datatype *memberOf = (const Datatype *)0;	///< recore: Set while a value is pushed that a member of this type is taken of
   bool option_nocasts;		///< Don't print a cast if \b true
   bool option_unplaced;		///< Set to \b true if we should display unplaced comments
   bool option_hide_exts;	///< Set to \b true if we should hide implied extension operations
@@ -177,6 +179,9 @@ protected:
   virtual bool doEmitWideCharPrefix(void) const;
   
   bool checkArrayDeref(const Varnode *vn) const;	///< Determine whether a LOAD/STORE expression requires pointer '*' syntax
+  void skipUnnamed(const Varnode *&vn,const PcodeOp *&op) const;	///< recore: Step back over unnamed structs that \b vn points into
+  void pushBitField(const BitFieldExpression &expr,const Varnode *structPtr,const PcodeOp *access,
+		    const PcodeOp *op,uint4 valueMod);	///< recore: Push a bitfield reached through a pointer
   bool checkBitFieldMember(const Varnode *vn,const TypeBitField *field) const;	///< Determine whether a ZPULL/SPULL/INSERT should use '->' or '.' notation
   bool checkAddressOfCast(const PcodeOp *op) const;	///< Check if CAST can be printed as an '&'
   void emitStructDefinition(const TypeStruct *ct);	///< Emit the definition of a \e structure data-type

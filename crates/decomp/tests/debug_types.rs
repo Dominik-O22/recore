@@ -11,8 +11,8 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// The C of `function` in the fixture `name`, decompiled with its debug information, and the
-/// engine's layout of `struct shape`.
-fn decompiled(name: &str, function: &str) -> (String, String) {
+/// engine's layout of the struct `layout`.
+fn decompiled(name: &str, function: &str, layout: &str) -> (String, String) {
     let path = fixture(name);
     let image = recore::Image::load(&path).unwrap();
     let analysis = recore::analyze(&image);
@@ -22,19 +22,78 @@ fn decompiled(name: &str, function: &str) -> (String, String) {
     importer.globals(&mut session);
     let addr = debug.functions.iter().find(|found| found.name == function).expect("the function is described").addr;
     importer.functions(&mut session, [addr]);
-    (session.decompile(addr).unwrap().c_text, session.type_layout("shape").unwrap())
+    (session.decompile(addr).unwrap().c_text, session.type_layout(layout).unwrap())
 }
 
 const SHAPE: &str = "struct shape, 32 bytes, alignment 8
   +0x0 color tint (4 bytes)
   +0x4 number size (4 bytes)
   +0x10 node * points (8 bytes)
-  +0x18 _func_int4_shape_ptr_int4() * area (8 bytes)
+  +0x18 int4 (*area)(shape *, int4) (8 bytes)
 ";
+
+/// C names the members of an unnamed struct as those of the struct around it. `type` says where
+/// each is, and an unnamed struct that is itself meant keeps the whole path to it.
+#[test]
+fn a_member_of_an_unnamed_struct_is_named_without_it() {
+    let (c_text, layout) = decompiled("unnamed.elf", "sums", "request");
+    assert!(c_text.contains("return request->id + request->second;"), "{c_text}");
+    assert!(layout.contains("\n    +0x10 anon_union_"), "{layout}");
+    assert!(layout.contains("\n        +0x14 int4 second (4 bytes)\n"), "{layout}");
+    let (c_text, _) = decompiled("unnamed.elf", "passes", "request");
+    assert!(c_text.contains("(&(request->anon_8).anon_8,request->id)"), "{c_text}");
+    // A bitfield, written and read.
+    let (c_text, _) = decompiled("unnamed.elf", "sets", "flags");
+    assert!(c_text.contains("  flags->state = 9;\n"), "{c_text}");
+    assert!(c_text.contains("->kind;\n") && !c_text.contains(").kind"), "{c_text}");
+    // One of a struct in a union, whose pointer is read as one to the struct.
+    let (c_text, _) = decompiled("unnamed.elf", "marks", "packet");
+    assert!(c_text.contains("  packet->sent = 1;\n") && c_text.contains("packet->type"), "{c_text}");
+}
+
+/// Malformed debug information can hold an unnamed union in itself, which is left out, or the same
+/// one twice at each of forty levels, which is more members than there is time to list.
+#[test]
+fn unnamed_members_without_end_are_followed_so_far() {
+    let path = fixture("unnamed.elf");
+    let image = recore::Image::load(&path).unwrap();
+    let analysis = recore::analyze(&image);
+    let sums = types::load(&path, &image).unwrap().functions.into_iter().find(|function| function.name == "sums").unwrap();
+    let mut debug = types::Types::new(8);
+    let int = debug.add(Type::Base { base: Base::Int, size: 4 });
+    let field = |name: &str, offset, kind| types::Field { name: name.to_string(), offset, kind, bits: None };
+    let (itself, _) = debug.named(types::Named::Union, "anon_union_self", 16);
+    debug.set_fields(itself, vec![field("anon_0", 0, itself), field("z", 12, int)]);
+    let (mut inner, _) = debug.named(types::Named::Union, "anon_union_inner", 16);
+    debug.set_fields(inner, vec![field("z", 12, int)]);
+    let holds = |name: &str, kind| (name.to_string(), vec![field("id", 0, int), field("anon_8", 8, kind)]);
+    let endless = holds("endless", itself);
+    for level in 0..40 {
+        let (outer, _) = debug.named(types::Named::Union, &format!("anon_union_{level}"), 16);
+        debug.set_fields(outer, vec![field("anon_0", 0, inner), field("anon_0", 0, inner)]);
+        inner = outer;
+    }
+    let ends = ["  +0x0 int4 id (4 bytes)\n", "  ... the members of unnamed structs and unions go on\n"];
+    for ((name, fields), end) in [endless, holds("doubled", inner)].into_iter().zip(ends) {
+        let (holder, _) = debug.named(types::Named::Struct, &name, 24);
+        debug.set_fields(holder, fields);
+        let pointer = debug.add(Type::Pointer(holder));
+        let prototype = types::Prototype { returns: int, params: vec![("held".to_string(), pointer)], variadic: false, convention: None };
+        let prototype = debug.add(Type::Function(prototype));
+        debug.functions = vec![types::Function { prototype, ..sums.clone() }];
+        let mut session = Session::from_image(&image, &analysis).unwrap();
+        let mut importer = Importer::new(&debug, Default::default());
+        importer.functions(&mut session, [sums.addr]);
+        assert!(session.decompile(sums.addr).unwrap().c_text.contains("held->id"));
+        let layout = session.type_layout(&name).unwrap();
+        assert!(layout.starts_with(&format!("struct {name}, 24 bytes")) && layout.lines().count() < 3000, "{layout}");
+        assert!(layout.ends_with(end), "{layout}");
+    }
+}
 
 #[test]
 fn dwarf_gives_fields_their_names() {
-    let (c_text, layout) = decompiled("types.elf", "draw");
+    let (c_text, layout) = decompiled("types.elf", "draw", "shape");
     assert!(c_text.contains("(shape *shape)\n"), "{c_text}");
     // A bitfield, a call through a typed function pointer, and an enum field.
     assert!(c_text.contains("if (shape->visible == 0)"), "{c_text}");
@@ -45,7 +104,7 @@ fn dwarf_gives_fields_their_names() {
 
 #[test]
 fn a_pdb_gives_fields_their_names() {
-    let (c_text, layout) = decompiled("types.exe", "draw");
+    let (c_text, layout) = decompiled("types.exe", "draw", "shape");
     assert!(c_text.contains("(shape *shape)\n"), "{c_text}");
     assert!(c_text.contains("if (shape->visible == 0)"), "{c_text}");
     assert!(c_text.contains("(*shape->area)(shape,3)"), "{c_text}");

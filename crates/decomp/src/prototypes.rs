@@ -586,15 +586,14 @@ pub fn source(platform: Platform, name: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether the prototype of the import `name` is worth printing next to a call: not for a routine
-/// of the C library that every reader of C knows, nor for one of the kernel's whose arguments are
-/// not known to be those of the kernel the module was built for.
-pub(crate) fn explains(platform: Platform, name: &str) -> bool {
-    let known = match platform {
+/// Whether the parameter names [`declare`] gives the import `name` hold for `platform`: not those
+/// of a kernel function whose arguments are not known to be those of the kernel the module was
+/// built for.
+fn explains(platform: Platform, name: &str) -> bool {
+    match platform {
         Platform::LinuxKernel(built_for) => kernel(built_for, name).is_none_or(|(_, known)| known),
         _ => true,
-    };
-    known && !C_RUNTIME.iter().any(|prototype| name_of(prototype) == name)
+    }
 }
 
 /// The function name in a prototype: the identifier before the parameter list.
@@ -612,6 +611,11 @@ pub fn declare<'a>(session: &mut Session, target: Target, platform: Platform, im
     let long = if platform == Platform::Windows || target.pointer_bytes() == 4 { "4" } else { "8" };
     for declaration in TYPES {
         session.declare(&declaration.replace("{ptr}", pointer).replace("{long}", long))?;
+    }
+    // Every reader of C knows which argument of `memset` is which.
+    let runtime = C_RUNTIME.iter().map(|prototype| name_of(prototype));
+    for name in runtime.chain(imports.iter().copied().filter(|name| !explains(platform, name))) {
+        session.leave_unexplained(name)?;
     }
     // Only 32-bit Windows has more than one convention to choose from.
     let windows32 = target == Target::X86Windows;

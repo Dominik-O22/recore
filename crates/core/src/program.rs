@@ -3,10 +3,12 @@
 use std::collections::BTreeSet;
 use rustc_hash::FxHashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 
 use crate::Image;
+use crate::image::Machine;
 use crate::report::{Analysis, AnalyzedFunction, CallSite, CallTarget, DataRef, MessageSend, StringLiteral};
 
 /// Part of a function's body.
@@ -36,6 +38,9 @@ pub struct Program {
     /// Method entry to the indices in `Analysis::sends` of the message sends that only it can
     /// answer.
     sends_to: FxHashMap<u64, Vec<usize>>,
+    /// Import slot to the index in `Analysis::imports` of the first import there, built when a
+    /// name is first asked for, so that loading a program does not pay for it.
+    import_at: OnceLock<FxHashMap<u64, usize>>,
 }
 
 /// The address a call or tail call goes to: a function entry or an import slot.
@@ -135,7 +140,7 @@ impl Program {
                 sends_to.entry(method).or_default().push(index);
             }
         }
-        Program { image, analysis, extents, reach, by_owner, refs_to, calls_to, sends_to }
+        Program { image, analysis, extents, reach, by_owner, refs_to, calls_to, sends_to, import_at: OnceLock::new() }
     }
 
     /// The function entered at `entry`, if it is one in its own right and not a fragment.
@@ -166,6 +171,25 @@ impl Program {
         owners
     }
 
+    /// The instructions that load the word of a literal pool at `addr`, each with the
+    /// `[start, end)` it loads. None when `addr` is in a function's code.
+    pub fn pool_loads(&self, addr: u64) -> Vec<(u64, (u64, u64))> {
+        /// Further than a PC-relative load of 32-bit ARM reaches from its own address.
+        const REACH: u64 = 4096 + 8;
+        if !matches!(self.image.machine, Machine::Arm | Machine::Thumb) || !self.image.is_code(addr) || !self.owners(addr).is_empty() {
+            return Vec::new();
+        }
+        let first = self.reach.partition_point(|&end| end.saturating_add(REACH) <= addr);
+        let last = self.extents.partition_point(|extent| extent.start <= addr.saturating_add(REACH));
+        // Functions that share code each have an extent of it.
+        let mut code: Vec<(u64, u64)> = self.extents[first..last].iter().map(|extent| (extent.start, extent.end)).collect();
+        code.dedup();
+        let mut loads = crate::cfg::literal_loads(&self.image, &code, addr);
+        loads.sort_unstable();
+        loads.dedup();
+        loads
+    }
+
     /// The body of the function at `entry` as `[start, end)` ranges, sorted: its own ranges and
     /// those of its fragments.
     pub fn body(&self, entry: u64) -> Vec<(u64, u64)> {
@@ -190,6 +214,23 @@ impl Program {
         }
     }
 
+    /// The function that the one at `entry` does nothing but jump to, after a landing pad or none,
+    /// as an entry of the jump tables of Clang's CFI does: what a pointer to that entry stands for.
+    pub fn behind(&self, entry: u64) -> Option<u64> {
+        const BTI_C: [u8; 4] = [0x5f, 0x24, 0x03, 0xd5];
+        let function = self.function(entry)?;
+        let &[(start, end)] = function.ranges.as_slice() else { return None };
+        let lands = self.image.machine == Machine::Aarch64 && end - start == 8 && self.image.bytes_from(start).is_some_and(|bytes| bytes.starts_with(&BTI_C));
+        if !function.thunk && !lands {
+            return None;
+        }
+        let calls = &self.analysis.calls;
+        calls[calls.partition_point(|call| call.at < start)..].iter().take_while(|call| call.at < end).find_map(|call| match call.target {
+            CallTarget::Function(target) if call.tail && target != entry => Some(target),
+            _ => None,
+        })
+    }
+
     /// The functions containing an instruction, as labels; `?` if none does.
     pub fn site_label(&self, site: u64) -> String {
         let owners = self.owners(site);
@@ -202,7 +243,8 @@ impl Program {
     }
 
     pub fn import_name(&self, slot: u64) -> Option<&str> {
-        self.analysis.imports.iter().find(|i| i.slot == slot).map(|i| i.name.as_str()).or_else(|| self.image.import_slots.get(&slot).map(String::as_str))
+        let at = self.import_at.get_or_init(|| self.analysis.imports.iter().enumerate().rev().map(|(index, import)| (import.slot, index)).collect());
+        at.get(&slot).map(|&index| self.analysis.imports[index].name.as_str()).or_else(|| self.image.import_slots.get(&slot).map(String::as_str))
     }
 
     pub fn string_at(&self, addr: u64) -> Option<&StringLiteral> {
