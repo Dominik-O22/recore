@@ -653,6 +653,47 @@ impl Arch for Arm64 {
         }
     }
 
+    /// Of `adr`, and of `adrp` with each `add` to its register soon after, up to where the
+    /// register is written again.
+    fn formed_addresses(image: &Image) -> Vec<u64> {
+        /// How many instructions after an `adrp` its `add` is looked for.
+        const NEAR: usize = 64;
+        /// How many instructions are asked at once whether any is an `adr` or an `adrp`, which
+        /// the compiler makes vector code of.
+        const BLOCK: usize = 8;
+        let mut formed = Vec::new();
+        for section in image.sections.iter().filter(|section| section.executable) {
+            let words = section.data.as_chunks::<4>().0;
+            let insn = |at: usize| Insn { word: u32::from_le_bytes(words[at]), addr: section.addr + 4 * at as u64 };
+            let (blocks, rest) = words.as_chunks::<BLOCK>();
+            let near = blocks.iter().enumerate().filter(|(_, block)| block.iter().fold(false, |any, word| any | (u32::from_le_bytes(*word) & 0x1F00_0000 == 0x1000_0000)));
+            let near = near.map(|(block, _)| block * BLOCK..(block + 1) * BLOCK).chain(std::iter::once(words.len() - rest.len()..words.len()));
+            for block in near {
+                for at in block {
+                    let Some((is_page, address)) = insn(at).pc_relative() else { continue };
+                    if !is_page {
+                        formed.push(address);
+                        continue;
+                    }
+                    let register = (insn(at).word & 31) as usize;
+                    for next in (at + 1..words.len()).take(NEAR).map(insn) {
+                        if let Some(immediate) = next.add_immediate().filter(|_| next.rn() == register) {
+                            formed.push(address.wrapping_add(immediate));
+                        }
+                        // Most forms write the register in the low bits. One that does not only
+                        // ends a guess.
+                        if (next.word & 31) as usize == register {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        formed.sort_unstable();
+        formed.dedup();
+        formed
+    }
+
     /// `adr` forms the address of any byte, but only one on a word can be code.
     fn code_pointer(_: &Image, target: u64) -> bool {
         target.is_multiple_of(4)
