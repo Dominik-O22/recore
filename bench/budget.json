@@ -83,7 +83,7 @@
   "corpus-armel/bin/deb__gzip__gzip": {
     "analysis": 28851045,
     "again": 8890383,
-    "setup": 218417872,
+    "setup": 218418713,
     "decompile": 1493988567,
     "lookups": 67725649,
     "dataflow": 1804790653,
@@ -137,7 +137,7 @@
   "corpus-armhf/bin/deb__gzip__gzip": {
     "analysis": 29292168,
     "again": 9530609,
-    "setup": 219786487,
+    "setup": 219794688,
     "decompile": 2343958482,
     "lookups": 71328737,
     "dataflow": 1964882161,
@@ -146,7 +146,7 @@
   "corpus-armhf/bin/deb__openssh-client__ssh-agent": {
     "analysis": 90065133,
     "again": 14997700,
-    "setup": 256822780,
+    "setup": 256835908,
     "decompile": 756121622,
     "lookups": 62052200,
     "dataflow": 903861338,
@@ -282,7 +282,7 @@
     "analysis": 1443961288,
     "again": 48236165,
     "setup": 1352875696,
-    "decompile": 772247427,
+    "decompile": 764238824,
     "lookups": 222577774,
     "dataflow": 1046169616,
     "diff": 1390990766
@@ -335,7 +335,7 @@
   "corpus/bin/htop__htop": {
     "analysis": 88894725,
     "again": 6746947,
-    "setup": 437795382,
+    "setup": 437798704,
     "decompile": 853077805,
     "lookups": 66283302,
     "dataflow": 780432386,
