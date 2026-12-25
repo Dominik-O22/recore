@@ -63,6 +63,136 @@ fn answers_queries_and_reports_bad_input_as_tool_errors() {
     assert!(client.tool("summary", json!({ "path": "/dev/null" })).unwrap_err().contains("/dev/null is not a regular file"));
 }
 
+/// Whatever a binary holds, an answer no option asked to be long is one an agent can read, and says
+/// what it leaves out and how to get it.
+#[test]
+fn an_answer_stays_readable_and_tells_how_to_get_the_rest() {
+    const READABLE: usize = 25_000;
+    // The server's own binary: hundreds of classes, functions of tens of thousands of bytes.
+    let mut client = Client::start();
+    let goes_on = |line: &str| line.split("shown; `from` ").nth(1).map(|rest| rest.split(' ').next().unwrap().parse::<usize>().unwrap());
+    for tool in ["strings", "imports", "functions", "unnamed", "classes", "symbols"] {
+        // The parts, each from where the one before says it goes on, are the list as a whole has it.
+        let mut parts = String::new();
+        let mut from = 1;
+        for part in 0..3 {
+            let text = client.tool(tool, json!({ "from": from })).unwrap();
+            assert!(text.len() < READABLE, "{tool}: {} characters\n{text}", text.len());
+            let head = if tool == "functions" { 2 } else { 1 };
+            parts.extend(text.split_inclusive('\n').skip(head));
+            match goes_on(text.lines().next().unwrap()) {
+                Some(next) => from = next,
+                None => assert!(part > 0, "{tool}: {text}"),
+            }
+        }
+        let whole = client.tool(tool, json!({ "limit": from - 1 })).unwrap();
+        assert!(whole.ends_with(&parts), "{tool} to {from}");
+        let past = client.tool(tool, json!({ "from": 10_000_000 })).unwrap();
+        assert!(past.contains(" (none from 10000000 on, of ") && past.lines().count() <= 2, "{past}");
+    }
+    assert!(client.tool("strings", json!({ "limit": 0 })).unwrap_err().contains("`limit` is at least 1"));
+    // The function that lists every rule of the decompiler, with thousands of calls and lines of C.
+    let long = "ActionDatabase::universalAction";
+    let function = client.tool("function", json!({ "name": long })).unwrap();
+    // How many calls fit depends on how long the names are that this binary's compiler left.
+    let calls = |text: &str| goes_on(text.lines().find(|line| line.starts_with("calls (")).unwrap());
+    let from = calls(&function).unwrap();
+    assert!(function.len() < READABLE && from > 1 && function.contains(&format!("\ncalls ({} of ", from - 1)), "{function}");
+    let next = client.tool("function", json!({ "name": long, "from": from })).unwrap();
+    let after = calls(&next).unwrap();
+    assert!(after > from && next.contains(&format!("\ncalls ({from} to {} of ", after - 1)), "{next}");
+    for pcode in [false, true] {
+        let listing = client.tool("disassemble", json!({ "function": long, "pcode": pcode })).unwrap();
+        assert!(listing.len() < READABLE && listing.lines().last().unwrap().contains(" shown; continue with addr 0x"), "{listing}");
+    }
+    let pcode = client.tool("pcode", json!({ "function": long, "timeout": 120.0 })).unwrap();
+    let next = client.tool("pcode", json!({ "function": long, "timeout": 120.0, "from": goes_on(pcode.lines().last().unwrap()).unwrap(), "limit": 1 })).unwrap();
+    let after = client.tool("pcode", json!({ "function": long, "timeout": 120.0, "limit": 1_000_000 })).unwrap();
+    let operations = |text: &str| text.lines().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>();
+    assert_eq!(operations(&next), [operations(&after)[operations(&pcode).len()].clone()]);
+    assert!(pcode.len() < READABLE);
+
+    // The C in parts, the second from where the first says it goes on, is the C as a whole has it.
+    let mut c_lines = |arguments: Value| -> Vec<String> {
+        let text = client.tool("decompile", arguments).unwrap();
+        text.lines().skip(1).map(String::from).collect()
+    };
+    let whole = c_lines(json!({ "functions": [long], "limit": 1_000_000, "timeout": 120.0 }));
+    assert!(whole.iter().map(String::len).sum::<usize>() > 2 * READABLE);
+    let (mut parts, mut from) = (Vec::new(), 1);
+    for _ in 0..2 {
+        let part = c_lines(json!({ "functions": [long], "from": from, "timeout": 120.0 }));
+        assert!(part.iter().map(|line| line.len() + 1).sum::<usize>() < READABLE);
+        let more = part.iter().position(|line| line.starts_with("  ... (")).unwrap();
+        from = part[more].split("`from` ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        parts.extend_from_slice(&part[..more]);
+    }
+    assert_eq!(parts, whole[..from - 1]);
+}
+
+/// One long function among several leaves room for the others.
+#[test]
+fn several_functions_share_an_answer() {
+    let mut client = Client::start();
+    let long = "ActionDatabase::universalAction";
+    let entry = client.entry();
+    let text = client.tool("decompile", json!({ "functions": [long, entry], "timeout": 120.0 })).unwrap();
+    assert!(text.len() < 25_000 && text.contains(" goes on)\n"), "{text}");
+    assert!(text.rsplit("\n// ").next().unwrap().starts_with(&entry), "{text}");
+    let listed = client.tool("functions", json!({ "sort": "size", "limit": 2_000 })).unwrap();
+    let many: Vec<&str> = listed.lines().rev().take(60).map(|line| line.split(' ').next().unwrap()).collect();
+    let text = client.tool("decompile", json!({ "functions": many, "timeout": 120.0 })).unwrap();
+    // Names of nothing are counted, and cost the functions among them no room.
+    let mut names: Vec<String> = (0..1_500).map(|index| format!("no_such_function_{index}")).collect();
+    names.push(entry.clone());
+    names.push(long.to_string());
+    let mistaken = client.tool("decompile", json!({ "functions": names, "timeout": 120.0 })).unwrap();
+    assert!((20_000..25_000).contains(&mistaken.len()) && mistaken.contains(&format!("\n// {entry}")) && mistaken.contains("\n// 1495 more of the 1502 asked for are no function either: no_such_function_5 "), "{mistaken}");
+    assert!(text.len() < 25_000 && text.trim_end().lines().last().unwrap().contains(" of the 60 functions are left out, for the answer is full. Ask for them again: 0x"), "{text}");
+}
+
+/// Every tool that takes a `function` takes the same one for the same text: a name, a part of one,
+/// the entry or any address inside.
+#[test]
+fn a_function_is_the_same_one_in_every_tool() {
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data");
+    let (path, later) = (format!("{data}/chain.elf"), format!("{data}/lines.elf"));
+    let mut client = Client::start();
+    client.tool("rename", json!({ "path": path, "function": "0x401032", "name": "tripled_sum" })).unwrap();
+    let label = "0x401030(tripled_sum)";
+    let tools = client.request("tools/list", json!({}))["result"]["tools"].clone();
+    let taking = tools.as_array().unwrap().iter().filter(|tool| !tool["inputSchema"]["properties"]["function"].is_null()).map(|tool| tool["name"].as_str().unwrap());
+    for tool in taking {
+        for text in ["tripled_sum", "tripled", "0x401030", "401032", "0x401036"] {
+            let mut arguments = json!({ "path": path, "function": text });
+            // What else the tool needs, and the start of the line that tells the function it took.
+            let (more, line) = match tool {
+                "function" | "disassemble" | "pcode" => (json!({}), format!("function {label}: ")),
+                "decompile" => (json!({}), format!("// {label} (")),
+                "structs" => (json!({}), format!("{label}: ")),
+                "trace" => (json!({ "returns": true }), format!("where the value {label} returns")),
+                "run" => (json!({ "args": [1] }), format!("{label} returned ")),
+                "xrefs" => (json!({}), format!("0x401030: function {label}")),
+                "rename" => (json!({ "var": "param_1", "name": "param_1" }), format!("param_1 in {label} is now")),
+                // The other program holds no such function, which the error says of the one found.
+                "diff" => (json!({ "to": later }), format!("{label} has no counterpart")),
+                _ => panic!("`{tool}` takes a `function` and is not tested here"),
+            };
+            arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let answer = client.tool(tool, arguments).unwrap_or_else(|error| error);
+            assert!(answer.lines().any(|told| told.starts_with(&line)), "{tool} {text}: {answer}");
+        }
+    }
+    // `run` starts inside the function only where asked to.
+    let run = |client: &mut Client, given: Value| client.tool("run", given).unwrap();
+    assert!(run(&mut client, json!({ "path": path, "function": "0x401035" })).starts_with(&format!("0x401035 is inside {label}, which ran from its entry; `addr` starts")));
+    assert!(run(&mut client, json!({ "path": path, "addr": "0x401035", "steps": 1 })).starts_with("0x401035 did not return in 1 instructions"));
+    // The names this argument had before still work.
+    let function = client.tool("function", json!({ "path": path, "name": "tripled_sum" })).unwrap();
+    assert_eq!(client.tool("function", json!({ "path": path, "addr": "0x401030" })).unwrap(), function);
+    assert!(client.tool("decompile", json!({ "path": path, "functions": ["0x401032"] })).unwrap().starts_with(&format!("// {label} (")));
+}
+
 #[test]
 fn decompiling_survives_a_dead_child() {
     let mut client = Client::start();
@@ -76,6 +206,91 @@ fn decompiling_survives_a_dead_child() {
     assert!(Command::new("pkill").args(["-KILL", "-P", &server]).status().unwrap().success());
     std::thread::sleep(Duration::from_millis(200));
     assert!(decompile(&mut client, 60.0).unwrap().contains('{'));
+}
+
+#[test]
+fn a_timeout_of_nothing_is_refused_and_costs_no_decompiler() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/chain.elf");
+    let mut client = Client::start();
+    client.tool("decompile", json!({ "path": path, "functions": ["0x401000"] })).unwrap();
+    let server = client.child.id().to_string();
+    let decompiler = || String::from_utf8(Command::new("pgrep").args(["-P", &server]).output().unwrap().stdout).unwrap();
+    let before = decompiler();
+    assert!(!before.is_empty());
+    for (tool, given) in [("decompile", json!({ "functions": ["0x401000"] })), ("pcode", json!({ "function": "0x401000" })), ("trace", json!({ "function": "0x401000", "returns": true })), ("structs", json!({ "function": "0x401000" })), ("run", json!({ "function": "0x401000" }))] {
+        for seconds in [0.0, -1.0, -1e308] {
+            let mut given = given.clone();
+            given["path"] = json!(path);
+            given["timeout"] = json!(seconds);
+            assert_eq!(client.tool(tool, given).unwrap_err(), format!("`timeout` is a number of seconds above 0, not {seconds:?}"), "{tool}");
+        }
+    }
+    client.tool("decompile", json!({ "path": path, "functions": ["0x401000"], "timeout": 1e308 })).unwrap();
+    assert_eq!(decompiler(), before);
+}
+
+/// The next part of a long function comes from the C already there, which an edit makes stale.
+#[test]
+fn the_next_part_of_a_function_costs_no_decompilation() {
+    let mut client = Client::start();
+    let part = |client: &mut Client, more: Value| {
+        let mut arguments = json!({ "path": ORACLE_ELF, "functions": ["0x1254"] });
+        arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        client.tool("decompile", arguments)
+    };
+    let server = client.child.id().to_string();
+    let decompiler = || String::from_utf8(Command::new("pgrep").args(["-P", &server]).output().unwrap().stdout).unwrap();
+    let wholes = [false, true].map(|addresses| part(&mut client, json!({ "addresses": addresses })).unwrap());
+    let first = decompiler();
+    // Without its decompiler the server would start another to decompile again.
+    assert!(Command::new("kill").arg(first.trim()).status().unwrap().success());
+    for (addresses, whole) in [false, true].into_iter().zip(&wholes) {
+        let second = part(&mut client, json!({ "addresses": addresses, "from": 2, "limit": 1 })).unwrap();
+        assert_eq!(second.lines().nth(1), whole.lines().nth(2), "{second}\n{whole}");
+    }
+    assert!(decompiler().lines().all(|child| child == first.trim()));
+    // The same for the operations, in the worker a first part starts again.
+    let operations = |client: &mut Client, from: usize| {
+        let text = client.tool("pcode", json!({ "path": ORACLE_ELF, "function": "0x1254", "from": from, "limit": 3 })).unwrap();
+        text.lines().filter(|line| line.starts_with("  ")).map(String::from).collect::<Vec<_>>()
+    };
+    let start = operations(&mut client, 1);
+    let first = decompiler();
+    assert!(Command::new("kill").args(first.split_whitespace()).status().unwrap().success());
+    assert_eq!(operations(&mut client, 2)[..2], start[1..]);
+    assert!(decompiler().lines().all(|child| first.contains(child)));
+    client.tool("rename", json!({ "path": ORACLE_ELF, "addr": "0x1254", "name": "turned" })).unwrap();
+    assert!(part(&mut client, json!({})).unwrap().contains(" turned("));
+}
+
+/// A request that runs out of time answers with what it has, says what is missing, and leaves
+/// nothing behind that changes a later answer.
+#[test]
+fn a_request_out_of_time_says_what_is_missing() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/chain.elf");
+    let top = "0x401030";
+    let decompile = |client: &mut Client, more: Value| {
+        let mut arguments = json!({ "path": path, "functions": ["0x401000", top, top] });
+        arguments.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let text = client.tool("decompile", arguments).unwrap();
+        // How long each function took differs from call to call.
+        text.lines().map(|line| if line.starts_with("// 0x") { line.split(" (").next().unwrap() } else { line }).collect::<Vec<_>>().join("\n")
+    };
+    let mut client = Client::start();
+    let alone = decompile(&mut client, json!({ "functions": [top], "deadline": 1e-9 }));
+    assert!(alone.starts_with(&format!("// {top}\n// the request ran out of time before 1 of the functions this one calls")), "{alone}");
+    // Its later parts are of that same text, and say so too.
+    let part = decompile(&mut client, json!({ "functions": [top], "from": 6 }));
+    let (note, rest) = part.split_once("\n").unwrap().1.split_once("\n").unwrap();
+    assert!(note.starts_with("// the request ran out of time before 1 of"), "{part}");
+    assert_eq!(rest.split("\n  ... (").next().unwrap(), alone.lines().skip(2 + 5).collect::<Vec<_>>().join("\n").trim_end(), "{part}\n{alone}");
+    // The small one comes first, though the large one was asked for first.
+    let cut = decompile(&mut client, json!({ "deadline": 1e-9 }));
+    assert!(cut.starts_with(&format!("// {top}\n")) && cut.contains("return"), "{cut}");
+    assert!(cut.ends_with(&format!("// 2 of the 3 functions are left out, for the request ran out of time. Ask for them again: 0x401000 {top}")), "{cut}");
+    // With the time for all, they are in the order asked for.
+    assert!(decompile(&mut client, json!({})).starts_with("// 0x401000\n"));
+    assert_eq!(decompile(&mut client, json!({})), decompile(&mut Client::start(), json!({})));
 }
 
 #[test]
@@ -212,7 +427,16 @@ fn a_function_changed_in_numbers_only_shows_the_numbers() {
     // and on line 1009 in the other.
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data");
     let diff = Client::start().tool("diff", json!({ "path": format!("{data}/lines.elf"), "to": format!("{data}/lines-moved.elf") })).unwrap();
-    assert!(diff.contains("\n0x1160 -> 0x1160  0x3e9 -> 0x3f1\n"), "{diff}");
+    assert!(diff.contains("\n0x1160 -> 0x1160  0x3e9 -> 0x3f1\n\n"), "{diff}");
+    // With another text for the assertion too, that comes under the numbers.
+    let mut reworded = std::fs::read(format!("{data}/lines-moved.elf")).unwrap();
+    let at = reworded.windows(9).position(|text| text == b"value > 0").unwrap();
+    reworded[at + 8] = b'1';
+    let path = edits_dir().with_extension("elf");
+    std::fs::write(&path, reworded).unwrap();
+    let diff = Client::start().tool("diff", json!({ "path": format!("{data}/lines.elf"), "to": path })).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(diff.contains("\n0x1160 -> 0x1160  0x3e9 -> 0x3f1\n    no longer uses \"value > 0\"\n    now uses \"value > 1\"\n\n"), "{diff}");
 }
 
 #[test]
@@ -227,6 +451,37 @@ fn a_line_of_c_is_found_by_the_address_of_its_instruction() {
     assert!(near.contains("\n401017|     list = list->next;\n"), "{near}");
     let plain = client.tool("decompile", json!({ "path": path, "functions": ["0x401000"] })).unwrap();
     assert!(plain.contains("\n    list = list->next;\n"), "{plain}");
+}
+
+#[test]
+fn a_literal_pool_word_leads_to_the_code_that_loads_it() {
+    // The stack pointer and the reset handler, 8: LDR R0, =0x20000000; LDR R1, =0x18;
+    // STR R1, [R0]; BX LR; then the pool at 0x10 and 0x14, and the text at 0x18.
+    let code = b"\x00\x10\x00\x20\x09\x00\x00\x00\x01\x48\x02\x49\x01\x60\x70\x47\x00\x00\x00\x20\x18\x00\x00\x00Host\0\0\0\0";
+    let dir = edits_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("code.bin"), code).unwrap();
+    std::fs::write(dir.join("image.toml"), format!("machine = \"cortex-m\"\n[[region]]\nfile = \"code.bin\"\noffset = 0\nlength = {}\naddress = 0\nexecutable = true\n", code.len())).unwrap();
+    let path = dir.join("image.toml");
+    let mut client = Client::start_in(&dir.join("edits"));
+    let near = client.tool("decompile", json!({ "path": path, "around": "0x14" })).unwrap();
+    assert!(near.starts_with("// 0x14: a literal pool word, not code, holding 0x18 (string \"Host\"), loaded at 0xa in 0x8\n// 0x8 ("), "{near}");
+    assert!(near.contains("0x18;\n"), "{near}");
+    let users = client.tool("xrefs", json!({ "path": path, "addr": "0x14" })).unwrap();
+    assert!(users.ends_with("1 references\n0xa in 0x8 loads it\n"), "{users}");
+    drop(client);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_literal_pool_word_of_position_independent_code_is_no_address() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/pool-arm.so");
+    let mut client = Client::start();
+    let offset = client.tool("addr", json!({ "path": path, "addr": "0x101c4" })).unwrap();
+    assert!(offset.contains("holding 0x20080 (an offset or a number, not an address in this file), loaded at 0x10198 in 0x10198(greet)"), "{offset}");
+    // Of the four loads of the next word, the description names three.
+    let number = client.tool("xrefs", json!({ "path": path, "addr": "0x101c8" })).unwrap();
+    assert!(number.contains("0x101a8 in 0x10198(greet), and 1 more\n4 references\n"), "{number}");
 }
 
 #[test]
@@ -325,9 +580,12 @@ fn a_table_of_pointers_is_told_to_its_end() {
     part["limit"] = json!(4);
     let part = client.tool("xrefs", part).unwrap();
     assert!(part.ends_with("+0x18 -> import seq_release\n  ... the table goes on; `xrefs` of 0xffffffffc0000068 reads on\n"), "{part}");
-    // Code refers to the second table by its start, and to nothing inside it.
-    let inside = client.tool("addr", json!({ "path": path, "addr": "0xffffffffc00001c8" })).unwrap();
-    assert!(inside.contains("; nothing refers to this address, so they may be several tables; `xrefs`"), "{inside}");
+    // An address inside a table is told by its slot, not as a table of the slots after it.
+    let inside = client.tool("addr", json!({ "path": path, "addr": "0xffffffffc00000a8" })).unwrap();
+    assert!(inside.ends_with("\nslot 12 (+0x60) of the table at 0xffffffffc0000048, which has 47 slots to the next name, reference or string, at 0xffffffffc00001c0: 2 with a function, 3 with an import; `xrefs` of 0xffffffffc0000048 lists them\n"), "{inside}");
+    // So is an empty slot, though what follows it holds pointers too.
+    let empty = client.tool("addr", json!({ "path": path, "addr": "0xffffffffc0000070" })).unwrap();
+    assert!(empty.contains("\nslot 5 (+0x28) of the table at 0xffffffffc0000048, which has 47 slots"), "{empty}");
     // Longer than the 256 bytes shown of anything else.
     assert!(client.tool("bytes", table).unwrap().starts_with("376 bytes at"));
     // A slot of the loader's table, which `say` calls `puts` through, is not a table.
@@ -337,25 +595,56 @@ fn a_table_of_pointers_is_told_to_its_end() {
 }
 
 #[test]
+fn a_table_of_stubs_names_the_functions_behind_them() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../decomp/tests/data/unnamed.elf");
+    let table = Client::start().tool("xrefs", json!({ "path": path, "addr": "0x220368" })).unwrap();
+    assert!(table.contains("+0x0 -> 0x21026c function 0x21027c(sums) through a stub\n"), "{table}");
+    assert!(table.contains("+0x10 -> 0x21027c function 0x21027c(sums)\n"), "{table}");
+}
+
+#[test]
 fn a_call_that_passes_a_constant_says_which_parameter_it_is() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/calls.o");
     let mut client = Client::start();
-    let mut prototypes = |mut arguments: Value| {
-        arguments["path"] = path.into();
-        let text = client.tool("decompile", arguments).unwrap();
-        text.lines().skip(1).filter_map(|line| line.strip_prefix("// ")).map(str::to_owned).collect::<Vec<_>>()
-    };
-    let allocation = "void *kmalloc_trace(void *s, uint4 gfpflags, size_t size)";
-    // Once for two calls. `memset` needs no telling, `usb_submit_urb` takes a single number, and
-    // the module's own function has no names to tell.
-    assert_eq!(prototypes(json!({ "functions": ["allocates"] })), [allocation]);
-    assert_eq!(prototypes(json!({ "around": "0xffffffffc0000037" })), [allocation]);
-    assert!(prototypes(json!({ "around": "0xffffffffc00000b3" })).is_empty());
-    assert_eq!(prototypes(json!({ "functions": ["adds"] })), ["int4 idr_alloc(void *idr, void *ptr, int4 start, int4 end, uint4 gfp)"]);
-    // Kernels disagree on its parameters: in 5.15 the flags came first.
-    assert!(prototypes(json!({ "functions": ["reserves"] })).is_empty());
+    let mut c_text = |function: &str| client.tool("decompile", json!({ "path": path, "functions": [function] })).unwrap();
+    let text = c_text("allocates");
+    assert!(text.contains("kmalloc_trace(param_1,/*gfpflags*/0xdc0,/*size*/0x168)"), "{text}");
+    // `memset` needs no telling, `usb_submit_urb` takes a single number, and the module's own
+    // function has no names to tell.
+    assert_eq!(text.matches("/*").count(), 4, "{text}");
+    // A variable has its name too, in a call that passes a constant beside it.
+    let text = c_text("adds");
+    assert!(text.contains("/*start*/param_3,/*end*/param_4,/*gfp*/0xcc0)"), "{text}");
+    // Not where the variable already has the parameter's name.
+    let rename = json!({ "path": path, "addr": "adds", "var": "param_3", "name": "start" });
+    client.tool("rename", rename).unwrap();
+    let mut c_text = |function: &str| client.tool("decompile", json!({ "path": path, "functions": [function] })).unwrap();
+    let text = c_text("adds");
+    assert!(text.contains(",start,/*end*/param_4,/*gfp*/0xcc0)"), "{text}");
+    // Kernels disagree on the parameters of `bio_alloc_bioset`: in 5.15 the flags came first.
+    assert!(!c_text("reserves").contains("/*"));
     // Every number it passes is a variable.
-    assert!(prototypes(json!({ "functions": ["passes"] })).is_empty());
+    assert!(!c_text("passes").contains("/*"));
+}
+
+#[test]
+fn a_name_only_one_build_has_for_an_argument_is_no_change() {
+    // The same module, that says which kernel it is built for, and so which `bio_alloc_bioset` it calls.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/calls.o");
+    let mut known = std::fs::read(path).unwrap();
+    let license = known.windows(12).position(|bytes| bytes == b"license=GPL\0").unwrap();
+    known[license..license + 12].copy_from_slice(b"vermagic=6.1");
+    let dir = edits_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let known_path = dir.join("known.o");
+    std::fs::write(&known_path, known).unwrap();
+    let mut client = Client::start();
+    let text = client.tool("decompile", json!({ "path": known_path, "functions": ["reserves"] })).unwrap();
+    assert!(text.contains("/*gfp_mask*/"), "{text}");
+    // The names move the ends of the call's lines.
+    assert!(text.lines().count() > client.tool("decompile", json!({ "path": path, "functions": ["reserves"] })).unwrap().lines().count(), "{text}");
+    let diff = client.tool("diff", json!({ "path": path, "to": known_path, "function": "reserves" })).unwrap();
+    assert!(diff.contains("the C is the same line for line"), "{diff}");
 }
 
 #[test]
@@ -524,8 +813,16 @@ fn a_function_runs_on_the_arguments_it_is_given() {
     // are reported as the memory they landed in.
     let overrun = run(&mut client, "0x1400", json!(["buf:8", 40])).unwrap();
     assert!(overrun.contains("argument 1, a buffer at 0x7ee01000, now: 07 07 07 07 07 07 07 07\nwrote 32 bytes at 0x7ee01008: 07"), "{overrun}");
-    // A lock prefix and a float in an SSE register: 2.5 cuts to 2, and not a number to the lowest integer.
-    assert_eq!(run(&mut client, "0x1416", json!(["hex:0a000000"])).unwrap(), "0x1416 returned RAX = 0xa (10) after 3 instructions\nargument 1, a buffer at 0x7ee01000, now: 0d 00 00 00\n");
+    // The analysis takes this one for a part of the function before it, so `addr` starts it. A lock
+    // prefix and a float in an SSE register: 2.5 cuts to 2, and not a number to the lowest integer.
+    let bumped = client.tool("run", json!({ "path": ORACLE_ELF, "addr": "0x1416", "args": ["hex:0a000000"] })).unwrap();
+    assert_eq!(bumped, "0x1416 returned RAX = 0xa (10) after 3 instructions\nargument 1, a buffer at 0x7ee01000, now: 0d 00 00 00\n");
+    // An address to skip, or to run before, is that place and not the function around it.
+    let around = |option: &str, place: &str| json!({ "path": ORACLE_ELF, "function": "0x1400", "args": ["buf:8", 4], option: [place] });
+    let filled = "0x1400(fill) returned RAX = 0x7ee01000 (2128613376) after 6 instructions\nargument 1, a buffer at 0x7ee01000, now: 07 07 07 07 00 00 00 00\nran stand-ins for: memset x1\n";
+    assert_eq!(client.tool("run", around("skip", "0x1416:0")).unwrap(), filled);
+    assert_eq!(client.tool("run", around("skip", "fill:0")).unwrap().lines().last().unwrap(), "skipped: 0x1400(fill) x1");
+    assert!(client.tool("run", json!({ "path": ORACLE_ELF, "coverage": true, "addr": "0x1400" })).unwrap_err().contains("not `addr`"));
     let truncate = |client: &mut Client, bits: &str| client.tool("run", json!({ "path": ORACLE_ELF, "function": "0x1420", "set": [format!("XMM0={bits}")], "bits": 32 })).unwrap();
     assert_eq!(truncate(&mut client, "0x4004000000000000"), "0x1420(truncate) returned RAX = 0x2 (2) after 2 instructions\n");
     assert_eq!(truncate(&mut client, "0x7ff8000000000000"), "0x1420(truncate) returned RAX = 0x80000000 (2147483648, -2147483648 signed) after 2 instructions\n");

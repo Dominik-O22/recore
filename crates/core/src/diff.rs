@@ -8,8 +8,10 @@
 
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
+
 use crate::program::Program;
-use crate::report::CallTarget;
+use crate::report::{AnalyzedFunction, CallTarget};
 use crate::{FxHashMap, FxHashSet};
 
 /// Why two functions are taken for the same one.
@@ -85,19 +87,20 @@ struct Side<'a> {
 impl<'a> Side<'a> {
     fn new(program: &'a Program) -> Side<'a> {
         let slots: FxHashMap<u64, u64> = program.image.relative_targets.iter().copied().collect();
-        let (mut bodies, mut callees) = (FxHashMap::default(), FxHashMap::default());
-        for function in &program.analysis.functions {
+        let read = |function: &AnalyzedFunction| {
             let body = program.body(function.addr);
-            if function.fragment_of.is_none()
-                && let Some(hashes) = crate::signature::hashes(&program.image, &slots, &body)
-            {
-                bodies.insert(function.addr, hashes);
-            }
+            let hashes = if function.fragment_of.is_none() { crate::signature::hashes(&program.image, &slots, &body) } else { None };
             let callee = |target| match target {
                 CallTarget::Function(callee) => Callee::Function(callee),
                 CallTarget::Import(slot) => Callee::Import(program.import_name(slot).unwrap_or_default()),
             };
-            callees.insert(function.addr, body.into_iter().flat_map(|(start, end)| program.calls_in(start, end)).map(|call| callee(call.target)).collect());
+            (function.addr, hashes, body.into_iter().flat_map(|(start, end)| program.calls_in(start, end)).map(|call| callee(call.target)).collect())
+        };
+        let functions: Vec<_> = program.analysis.functions.par_iter().map(read).collect();
+        let (mut bodies, mut callees) = (FxHashMap::default(), FxHashMap::default());
+        for (entry, hashes, calls) in functions {
+            bodies.extend(hashes.map(|hashes| (entry, hashes)));
+            callees.insert(entry, calls);
         }
         Side { program, bodies, callees }
     }
@@ -260,7 +263,7 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
 mod tests {
     use super::*;
     use crate::image::{Format, Image, Machine, Section};
-    use crate::report::{Analysis, AnalyzedFunction, CallSite};
+    use crate::report::{Analysis, CallSite};
 
     /// A program of `code` at 0 that is one function, `main`.
     fn program(machine: Machine, code: Vec<u8>) -> Program {
