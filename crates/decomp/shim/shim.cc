@@ -4964,6 +4964,9 @@ class AsDeclared {
   ~AsDeclared() {
     fd->getFuncProto().restore(declared);
     fd->getOverride().copyFound(given);
+    // The part of the stack that may hold its variables goes by the convention, which was the
+    // recovered one when the analysis was cleared.
+    fd->getScopeLocal()->resetLocalWindow();
   }
 };
 
