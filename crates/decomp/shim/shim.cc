@@ -3886,15 +3886,18 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
     below.insert(start.first);
     next.push_back(start.first);
   }
-  // Nor does a struct below one of them replace a declared type.
+  // Nor does a struct below one of them replace a declared type. One without a layout is no type to
+  // replace: a recovered struct prints under its name.
   while (!next.empty()) {
     int cls = next.back();
     next.pop_back();
     for (const auto &field : pointed[cls]) {
       int child = objects.find(field.second).first;
       if (!below.insert(child).second) continue;
+      RdObject &object = out.objects[numbers[child]];
+      if (object.label != nullptr) continue;
       if (typed.count(child) != 0 || first.count(child) != 0)
-        out.objects[numbers[child]].locked = 1;
+        object.locked = 1;
       else
         next.push_back(child);
     }
