@@ -109,17 +109,16 @@ impl Program {
 
     pub fn new(image: Image, analysis: Analysis) -> Program {
         // A fragment is a piece of its owner, whether or not the owner's ranges list it.
-        let mut by_owner: Vec<(u64, u64, u64)> = analysis
+        let mut extents: Vec<(u64, u64, u64)> = analysis
             .functions
             .iter()
-            .flat_map(|f| f.ranges.iter().map(move |&(start, end)| (f.fragment_of.unwrap_or(f.addr), start, end)))
+            .flat_map(|f| f.ranges.iter().map(move |&(start, end)| (start, end, f.fragment_of.unwrap_or(f.addr))))
             .collect();
-        // The functions come by address, so both lists are long runs in order, which only the
-        // stable sort makes use of.
-        by_owner.sort();
-        by_owner.dedup();
-        let mut extents: Vec<(u64, u64, u64)> = by_owner.iter().map(|&(owner, start, end)| (start, end, owner)).collect();
+        // Stable sorts, for these lists are long runs in order and only those make use of it.
         extents.sort();
+        extents.dedup();
+        let mut by_owner: Vec<(u64, u64, u64)> = extents.iter().map(|&(start, end, owner)| (owner, start, end)).collect();
+        by_owner.sort();
         let extents: Vec<Extent> = extents.into_iter().map(|(start, end, owner)| Extent { start, end, owner }).collect();
         let reach = extents
             .iter()
