@@ -94,9 +94,13 @@ fn an_answer_stays_readable_and_tells_how_to_get_the_rest() {
     // The function that lists every rule of the decompiler, with thousands of calls and lines of C.
     let long = "ActionDatabase::universalAction";
     let function = client.tool("function", json!({ "name": long })).unwrap();
-    assert!(function.len() < READABLE && function.contains("\ncalls (100 of "), "{function}");
-    let next = client.tool("function", json!({ "name": long, "from": 101 })).unwrap();
-    assert!(next.contains("\ncalls (101 to 200 of ") && next.contains("; `from` 201 goes on):\n"), "{next}");
+    // How many calls fit depends on how long the names are that this binary's compiler left.
+    let calls = |text: &str| goes_on(text.lines().find(|line| line.starts_with("calls (")).unwrap());
+    let from = calls(&function).unwrap();
+    assert!(function.len() < READABLE && from > 1 && function.contains(&format!("\ncalls ({} of ", from - 1)), "{function}");
+    let next = client.tool("function", json!({ "name": long, "from": from })).unwrap();
+    let after = calls(&next).unwrap();
+    assert!(after > from && next.contains(&format!("\ncalls ({from} to {} of ", after - 1)), "{next}");
     for pcode in [false, true] {
         let listing = client.tool("disassemble", json!({ "function": long, "pcode": pcode })).unwrap();
         assert!(listing.len() < READABLE && listing.lines().last().unwrap().contains(" shown; continue with addr 0x"), "{listing}");
