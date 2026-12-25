@@ -3145,6 +3145,26 @@ int4 ActionNameVars::apply(Funcdata &data)
   return 0;
 }
 
+/// \brief recore: Whether what a LOAD reads may be printed where it is used
+///
+/// The load of an atomic operation may not give what the same expression gives elsewhere in the
+/// function, since another processor may have written the location. So its value stays in an
+/// expression only where that is part of the atomic operation's own store, and gets a variable
+/// anywhere else, such as in a comparison with an earlier read.
+/// \param op is the LOAD
+/// \return \b false if the load is atomic and its value goes anywhere but into the store
+static bool staysWithAtomicStore(const PcodeOp *op)
+
+{
+  Architecture *glb = op->getParent()->getFuncdata()->getArch();
+  if (!glb->isAtomicLoad(op)) return true;
+  while((op = op->getOut()->loneDescend()) != (const PcodeOp *)0) {
+    if (glb->isAtomicStore(op)) return true;
+    if (op->getOut() == (const Varnode *)0 || op->isMarker()) return false;
+  }
+  return false;
+}
+
 /// If the given Varnode is defined by CPUI_NEW, return -2 indicating it should be explicit
 /// and that it needs special printing.
 /// \param vn is the given Varnode
@@ -3213,6 +3233,8 @@ int4 ActionMarkExplicit::baseExplicit(Varnode *vn,int4 maxref)
     if (storeOp == (PcodeOp *)0 || storeOp->code() != CPUI_STORE)
       return -1;		// INSERT output is explicit unless it is immediately used by STORE
   }
+
+  if (def->code() == CPUI_LOAD && !staysWithAtomicStore(def)) return -1;	// recore
 
   if (def->code() == CPUI_PTRSUB) { // A dereference
     Varnode *basevn = def->getIn(0);
