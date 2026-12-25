@@ -3491,20 +3491,30 @@ static const Varnode *accessed(const PcodeOp *op, AddrSpace *data, const Varnode
   return op->getIn(1);
 }
 
-// The member of `type`, or of a struct in it, that starts at `offset` and is `size` bytes, or null.
-static Datatype *member_at(Datatype *type, int8 offset, int4 size) {
-  while (type != nullptr && (offset != 0 || type->getSize() != size)) {
-    if (type->getSize() < size || (type->getMetatype() != TYPE_STRUCT && type->getMetatype() != TYPE_ARRAY)) return nullptr;
+// The member of `type`, or of a struct in it, that starts at `offset` and is `size` bytes: one for
+// each alternative of a union, and none where nothing starts there.
+static vector<Datatype *> members_at(Datatype *type, int8 offset, int4 size) {
+  while (type != nullptr && type->getSize() >= size) {
+    if (type->getMetatype() == TYPE_UNION) {
+      vector<Datatype *> all;
+      for (int4 i = 0; i < type->numDepend(); ++i)
+        for (Datatype *member : members_at(type->getDepend(i), offset, size)) all.push_back(member);
+      return all;
+    }
+    if (type->getMetatype() != TYPE_STRUCT && type->getMetatype() != TYPE_ARRAY) {
+      if (offset == 0 && type->getSize() == size) return {type};
+      break;
+    }
     type = type->getSubType(offset, &offset);
   }
-  return type;
+  return {};
 }
 
-// The struct `type` points to, or null.
+// The struct or union `type` points to, or null.
 static Datatype *struct_behind(const Datatype *type) {
   if (type->getMetatype() != TYPE_PTR) return nullptr;
   Datatype *to = static_cast<const TypePointer *>(type)->getPtrTo();
-  return to->getMetatype() == TYPE_STRUCT ? to : nullptr;
+  return to->getMetatype() == TYPE_STRUCT || to->getMetatype() == TYPE_UNION ? to : nullptr;
 }
 
 // Whether `type` says nothing of what a pointer of it points to.
@@ -3694,10 +3704,24 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
       known.push_back({at.first, to, at.second});
   };
   auto takes = [&](const PcodeOp *call, const FuncProto &callee) {
-    for (int4 i = 0; i < callee.numParams() && i + 1 < call->numInput(); ++i) declare(call->getIn(i + 1), callee.getParam(i)->getType());
+    for (int4 i = 0; i < callee.numParams() && i + 1 < call->numInput(); ++i) {
+      const Varnode *vn = call->getIn(i + 1);
+      const Datatype *type = callee.getParam(i)->getType();
+      declare(vn, type);
+      // The address of a struct on the stack says what its members hold.
+      const PcodeOp *def = vn->isWritten() ? vn->getDef() : nullptr;
+      Datatype *to = struct_behind(type);
+      if (to == nullptr || def == nullptr || (def->code() != CPUI_INT_ADD && def->code() != CPUI_PTRSUB) || !def->getIn(0)->isSpacebase() || !def->getIn(1)->isConstant()) continue;
+      for (const Varnode *held : objects.nodes) {
+        if (held->getSpace() != stack) continue;
+        uintb offset = stack->wrapOffset(held->getOffset() - def->getIn(1)->getOffset());
+        if (offset >= (uintb)to->getSize()) continue;
+        for (Datatype *member : members_at(to, (int8)offset, word)) declare(held, member);
+      }
+    }
   };
-  for (const Varnode *root : roots)
-    if (root->isTypeLock()) declare(root, root->getType());
+  for (const Varnode *vn : objects.nodes)
+    if (vn->isTypeLock()) declare(vn, vn->getType());
   for (int4 i = 0; i < fd.numCalls(); ++i) {
     const FuncCallSpecs *fc = fd.getCallSpecs(i);
     if (fc->isOutputLocked()) declare(fc->getOp()->getOut(), fc->getOutputType());
@@ -3709,15 +3733,16 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
   for (size_t i = 0; i < known.size(); ++i) {
     const Known at = known[i];
     for (const auto &field : pointed[at.cls]) {
-      Datatype *type = field.first < at.start ? nullptr : member_at(at.type, field.first - at.start, word);
-      if (type == nullptr) continue;
-      declare(field.second, type);
-      // A member that points to a function says what a call through it takes.
-      const Datatype *to = type->getMetatype() == TYPE_PTR ? static_cast<TypePointer *>(type)->getPtrTo() : type;
-      const FuncProto *callee = to->getMetatype() == TYPE_CODE ? static_cast<const TypeCode *>(to)->getPrototype() : nullptr;
-      for (int4 call = 0; callee != nullptr && call < fd.numCalls(); ++call) {
-        const PcodeOp *op = fd.getCallSpecs(call)->getOp();
-        if (op->code() == CPUI_CALLIND && objects.has(op->getIn(0)) && objects.find(op->getIn(0)) == objects.find(field.second)) takes(op, *callee);
+      if (field.first < at.start) continue;
+      for (const Datatype *type : members_at(at.type, field.first - at.start, word)) {
+        declare(field.second, type);
+        // A member that points to a function says what a call through it takes.
+        const Datatype *to = type->getMetatype() == TYPE_PTR ? static_cast<const TypePointer *>(type)->getPtrTo() : type;
+        const FuncProto *callee = to->getMetatype() == TYPE_CODE ? static_cast<const TypeCode *>(to)->getPrototype() : nullptr;
+        for (int4 call = 0; callee != nullptr && call < fd.numCalls(); ++call) {
+          const PcodeOp *op = fd.getCallSpecs(call)->getOp();
+          if (op->code() == CPUI_CALLIND && objects.has(op->getIn(0)) && objects.find(op->getIn(0)) == objects.find(field.second)) takes(op, *callee);
+        }
       }
     }
     // A pointer compared with one to a struct points to that struct too.
@@ -3763,12 +3788,13 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
     for (const Known &at : known) {
       if (at.cls != reached[i]) continue;
       for (const auto &field : pointed[at.cls]) {
-        Datatype *type = field.first < at.start ? nullptr : member_at(at.type, field.first - at.start, word);
-        if (type == nullptr) continue;
+        if (field.first < at.start) continue;
+        vector<Datatype *> types = members_at(at.type, field.first - at.start, word);
+        if (types.empty()) continue;
         pair<int, int64_t> child = objects.find(field.second);
         ostringstream slot;
         slot << slots[at.cls] << '_' << hex << field.first - first[at.cls];
-        if (!points_to_anything(type)) {
+        if (!all_of(types.begin(), types.end(), points_to_anything)) {
           if (slots.emplace(child.first, slot.str()).second) reached.push_back(child.first);
         } else if (typed.count(child.first) == 0 && first.count(child.first) == 0 && child.second == bases[numbers[child.first]]) {
           starts.emplace(child.first, slot.str());
