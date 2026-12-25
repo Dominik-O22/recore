@@ -706,7 +706,7 @@ class SectionArchitecture : public SleighArchitecture {
   }
 
   bool isAtomicLoad(const PcodeOp *op) const override {
-    return !image->atomic_loads.empty() && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
+    return image->folds && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
   }
   bool runsOtherCode(const PcodeOp *op) const override {
     uintb operation = op->getIn(0)->getOffset() - image->first_operation;
@@ -720,7 +720,7 @@ class SectionArchitecture : public SleighArchitecture {
     return image->folds && op->getIn(0)->getOffset() == image->first_operation + LEFT_OVER;
   }
   bool isAtomicStore(const PcodeOp *op) const override {
-    if (image->atomic_stores.empty() || image->atomic_stores.count(op->getAddr().getOffset()) == 0) return false;
+    if (!image->folds || image->atomic_stores.count(op->getAddr().getOffset()) == 0) return false;
     // A copy into a register that the engine placed here is no store.
     return op->code() == CPUI_STORE || (op->getOut() != nullptr && op->getOut()->isAddrTied());
   }
@@ -1167,6 +1167,44 @@ static vector<Datatype *> format_arguments(const string &format, bool scans, boo
 // Whether a format takes a floating-point number, which travels in a register of its own.
 static bool takes_float(const vector<Datatype *> &arguments) {
   return any_of(arguments.begin(), arguments.end(), [](Datatype *type) { return type->getMetatype() == TYPE_FLOAT; });
+}
+
+// Gives the slot of the canary a variable of its own where the engine made it an element of an array
+// or a member of a structure below it. Returns whether it did, which shows once the function is
+// decompiled again.
+static bool part_canary(const SectionImage &image, Funcdata *fd) {
+  if (!image.folds || image.canary_loads.empty()) return false;
+  ScopeLocal *scope = fd->getScopeLocal();
+  bool changed = false;
+  for (auto it = fd->beginOp(CPUI_CALLOTHER); it != fd->endOp(CPUI_CALLOTHER); ++it) {
+    const Varnode *canary = (*it)->getOut();
+    if ((*it)->isDead() || canary == nullptr || (*it)->getIn(0)->getOffset() != image.first_operation + STACK_CANARY) continue;
+    // The variable it is stored in, which a cast can come before.
+    HighVariable *high = canary->getHigh();
+    const PcodeOp *use = canary->loneDescend();
+    if (use != nullptr && (use->code() == CPUI_CAST || use->code() == CPUI_COPY)) high = use->getOut()->getHigh();
+    for (int4 i = 0; i < high->numInstances(); ++i) {
+      Address at = high->getInstance(i)->getAddr();
+      if (at.getSpace() != scope->getSpaceId()) continue;
+      SymbolEntry *entry = scope->findContainer(at, 1, Address());
+      if (entry == nullptr || entry->getSize() == canary->getSize() || entry->getSymbol()->isTypeLocked()) continue;
+      scope->removeSymbol(entry->getSymbol());
+      entry = scope->addSymbol("", fd->getArch()->types->getBase(8, TYPE_UINT), at, Address());
+      scope->setAttribute(entry->getSymbol(), Varnode::typelock);
+      changed = true;
+      break;
+    }
+  }
+  return changed;
+}
+
+// Whether the function uses what an idiom left in a register, which is no value of the program's: it
+// can return that on one way out and on another what a function it ends with a jump to returns.
+static bool uses_left_over(const SectionImage &image, Funcdata *fd) {
+  if (!image.folds || image.left_over.empty()) return false;
+  return any_of(fd->beginOp(CPUI_CALLOTHER), fd->endOp(CPUI_CALLOTHER), [&](const PcodeOp *op) {
+    return !op->isDead() && op->getOut() != nullptr && op->getIn(0)->getOffset() == image.first_operation + LEFT_OVER && !op->getOut()->hasNoDescend();
+  });
 }
 
 // Gives each call that passes a printf format to a function taking a variable number of
@@ -3690,6 +3728,25 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       arch->clearAnalysis(fd);
       fd->getFuncProto().setPieces(aligned);
       fd->getFuncProto().setOutputLock(false);
+      root->reset(*fd);
+      if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
+    }
+
+    // Once more with nothing folded in it, until its C is printed.
+    struct Unfold {
+      SectionImage &image;
+      bool folds;
+      ~Unfold() { image.folds = folds; }
+    } unfold = {*session->image, session->image->folds};
+    if (uses_left_over(*session->image, fd)) {
+      session->image->folds = false;
+      arch->clearAnalysis(fd);
+      root->reset(*fd);
+      if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
+    }
+
+    if (part_canary(*session->image, fd)) {
+      arch->clearAnalysis(fd);
       root->reset(*fd);
       if (root->perform(*fd) < 0) throw LowlevelError("decompilation stopped at a breakpoint");
     }

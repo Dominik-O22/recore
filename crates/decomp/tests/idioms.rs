@@ -127,19 +127,17 @@ fn a_check_of_a_canary_says_what_it_compares() {
 }
 
 #[test]
-fn an_array_that_takes_in_the_slot_of_a_canary_is_one_of_numbers() {
+fn a_buffer_below_the_canary_ends_there() {
     let c = decompiled("indexes_buffer");
-    assert!(says(&c, "uint8 auStack_28 [3];") && says(&c, "auStack_28[param_2] = param_1;"), "{c:#?}");
+    assert!(says(&c, "uint8 auStack_28 [2];") && says(&c, "auStack_28[param_2] = param_1;") && says(&c, "stack_canary_check(uStack_18);"), "{c:#?}");
 }
 
 #[test]
 fn what_a_check_leaves_is_there_for_what_reads_it() {
-    for (function, reads) in [("reads_slot_after", "*param_1 = iStack_18;"), ("reads_flags_after", "return 1;")] {
+    for (function, reads) in [("reads_slot_after", "*param_1 = iStack_18;"), ("reads_flags_after", "return 1;"), ("hands_on", "return (int8)_table;")] {
         let c = decompiled(function);
         assert!(says(&c, reads) && says(&c, "__stack_chk_fail();"), "{c:#?}");
     }
-    let c = decompiled("hands_on");
-    assert!(says(&c, "iVar1 = _table;") && says(&c, "stack_canary_check(uStack_18);"), "{c:#?}");
 }
 
 #[test]
