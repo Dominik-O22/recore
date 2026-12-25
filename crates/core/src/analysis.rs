@@ -52,6 +52,11 @@ struct Function {
 }
 
 impl Function {
+    /// Whether a jump to `target` leaves the function's extent.
+    fn is_left_for(&self, target: u64) -> bool {
+        target < self.start || target >= self.end
+    }
+
     /// Each direct call, with the function it calls.
     fn calls(&self) -> impl Iterator<Item = (&Control, u64)> {
         self.controls.iter().filter_map(|control| if let Flow::Call(target) = control.flow { Some((control, target)) } else { None })
@@ -666,12 +671,12 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         // not a cold block of one of them, and so is one that opens like a function. Not inside a
         // sized symbol. Only jumps to the top of a chunk matter, and most images have no chunks.
         let mut jumped_to: FxHashMap<u64, FxHashSet<u64>> = chunks.iter().map(|chunk| (chunk.start, FxHashSet::default())).collect();
-        if let (Some(first), Some(last)) = (chunks.first(), chunks.last()) {
-            let (first, length) = (first.start, last.start - first.start);
+        if !chunks.is_empty() {
             for function in &functions {
                 for control in &function.controls {
+                    // No extent holds a chunk, and most jumps stay in their function's.
                     if let Flow::Jump(target) | Flow::Branch(target) = control.flow
-                        && target.wrapping_sub(first) <= length
+                        && function.is_left_for(target)
                         && let Some(sources) = jumped_to.get_mut(&target)
                     {
                         sources.insert(function.start);
@@ -911,7 +916,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
         let reaches_chunk = |f: &&Function| {
             image.data_in_code
                 || f.controls.iter().any(|control| match control.flow {
-                    Flow::Jump(target) | Flow::Branch(target) => (target < f.start || target >= f.end) && in_chunk(target),
+                    Flow::Jump(target) | Flow::Branch(target) => f.is_left_for(target) && in_chunk(target),
                     Flow::JumpIndirect(_) => tables.get(&control.addr).is_some_and(|targets| targets.iter().any(|&target| in_chunk(target))),
                     _ => false,
                 })
@@ -934,14 +939,13 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
 
     _phase = phase::scope("fragments");
     let is_start = |addr: u64| starts.at(addr).is_some();
-    let leaves = |function: &Function, target: u64| target < function.start || target >= function.end;
 
     // A frame nothing refers to as a function, entered only by jumps from one other function,
     // is a split-off piece of that function.
     let mut jumped_from: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
     for function in &functions {
         for control in &function.controls {
-            if let Flow::Jump(target) | Flow::Branch(target) = control.flow && leaves(function, target) && is_start(target) {
+            if let Flow::Jump(target) | Flow::Branch(target) = control.flow && function.is_left_for(target) && is_start(target) {
                 jumped_from.entry(target).or_default().push(function.start);
             }
         }
@@ -998,7 +1002,7 @@ fn analyze_with<A: Arch>(image: &Image) -> Analysis {
                 let (target, noreturn, tail) = match control.flow {
                     Flow::Call(target) => imports.stub_slot(target).and_then(|slot| import(slot, false)).or_else(|| local(target, false)),
                     Flow::CallIndirect(Some(slot)) => through_slot(slot, false),
-                    Flow::Jump(target) | Flow::Branch(target) if leaves(function, target) => {
+                    Flow::Jump(target) | Flow::Branch(target) if function.is_left_for(target) => {
                         imports.stub_slot(target).and_then(|slot| import(slot, true)).or_else(|| local(target, true))
                     }
                     Flow::JumpIndirect(Some(slot)) => through_slot(slot, true),
