@@ -2,11 +2,13 @@
 //!
 //! Functions are paired by what stays the same between two builds: a name, then a body that no
 //! other function has, then a place among functions already paired, since a function is called
-//! by the same callers and calls the same callees in the same order. A pair whose bodies differ
+//! by the same callers and calls the same callees in the same order, and last by instructions
+//! that no other function has, whatever the numbers in them. A pair whose bodies differ
 //! in more than the addresses they hold is a change. Code that cannot be hashed, as the 8051's,
 //! is paired all the same, and says it was not compared.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 
@@ -21,6 +23,9 @@ pub enum Evidence {
     Name,
     /// Both have the body, and no other function of either build does.
     Body,
+    /// Both have the shape, which is the instructions without the numbers in them, and no other
+    /// function of either build does. Neither is very short.
+    Shape,
     /// The same call, counted from the start, of two functions already paired goes to them.
     Callee,
     /// Each is the one function left unpaired that a set of paired functions calls.
@@ -45,6 +50,9 @@ pub struct Pair {
 pub enum Change {
     /// In nothing but the addresses it holds.
     Same,
+    /// The code is the same and uses another variable of a name that several have: see
+    /// [`Diff::switched`].
+    Variable,
     /// The instructions are the same and only numbers in them differ: a constant, or the
     /// offsets of fields, as in every function that uses a structure which gained one.
     Numbers,
@@ -64,6 +72,22 @@ pub struct Diff {
     pub removed: Vec<u64>,
     /// Entries of the new build's functions that the old build has no counterpart for.
     pub added: Vec<u64>,
+    /// By the old address of a paired function, the variables it uses in place of others of the
+    /// same name, whatever else changed in it.
+    pub switched: BTreeMap<u64, Vec<Switch>>,
+}
+
+/// A function that uses another variable than it did, where the name does not say so: static
+/// variables of two source files can share one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    pub name: String,
+    /// The address in the old build of the variable the function used there.
+    pub before: u64,
+    /// Where that variable is in the new build, if other functions show it.
+    pub moved: Option<u64>,
+    /// The address in the new build of the variable it uses now.
+    pub after: u64,
 }
 
 /// What a call goes to, in terms two builds share.
@@ -142,7 +166,7 @@ impl Pairing {
     fn pair_unique<K: std::hash::Hash + Eq>(&mut self, old: impl Iterator<Item = (K, u64)>, new: impl Iterator<Item = (K, u64)>, evidence: Evidence) -> bool {
         /// Each key to its one function, or to `None` when several have it.
         fn unique<K: std::hash::Hash + Eq>(keyed: impl Iterator<Item = (K, u64)>) -> FxHashMap<K, Option<u64>> {
-            let mut by_key = FxHashMap::default();
+            let mut by_key = FxHashMap::with_capacity_and_hasher(keyed.size_hint().0, Default::default());
             for (key, entry) in keyed {
                 by_key.entry(key).and_modify(|seen| *seen = None).or_insert(Some(entry));
             }
@@ -158,7 +182,7 @@ impl Pairing {
 /// Pairs, in address order, the unpaired functions that lie between two neighbouring pairs on
 /// both sides, where both sides have as many. Says whether it paired any.
 fn pair_in_order(old: &Side, new: &Side, pairing: &mut Pairing) -> bool {
-    let new_entries: Vec<u64> = new.entries().collect();
+    let left: Vec<u64> = new.entries().filter(|entry| !pairing.new.contains(entry)).collect();
     let mut found = Vec::new();
     // The unpaired old functions since the last pair, and the new address of that pair.
     let (mut run, mut after) = (Vec::new(), 0);
@@ -171,16 +195,122 @@ fn pair_in_order(old: &Side, new: &Side, pairing: &mut Pairing) -> bool {
             Some(Ok(paired)) => paired,
             None => u64::MAX,
         };
-        let (first, end) = (new_entries.partition_point(|&entry| entry < after), new_entries.partition_point(|&entry| entry < before));
-        let candidates: Vec<u64> = new_entries[first..end.max(first)].iter().filter(|entry| !pairing.new.contains(*entry)).copied().collect();
-        if candidates.len() == run.len() {
-            found.extend(run.iter().copied().zip(candidates));
+        if !run.is_empty() {
+            let (first, end) = (left.partition_point(|&entry| entry < after), left.partition_point(|&entry| entry < before));
+            let candidates = &left[first..end.max(first)];
+            if candidates.len() == run.len() {
+                found.extend(run.iter().copied().zip(candidates.iter().copied()));
+            }
+            run.clear();
         }
-        run.clear();
         after = before;
     }
     found.into_iter().fold(false, |any, (old, new)| pairing.pair(old, new, Evidence::Order) | any)
 }
+
+/// The variables of names that several variables of either build share, by name and in order.
+fn alike<'a>(old: &'a Program, new: &'a Program) -> [FxHashMap<&'a str, Vec<u64>>; 2] {
+    let [mut old, mut new] = [old, new].map(|program| {
+        let mut by_name: FxHashMap<&str, Vec<u64>> = FxHashMap::default();
+        for (&addr, name) in program.image.symbol_names.iter().filter(|&(&addr, _)| !program.image.is_code(addr)) {
+            by_name.entry(name).or_default().push(addr);
+        }
+        by_name.values_mut().for_each(|addrs| addrs.sort_unstable());
+        by_name
+    });
+    old.retain(|name, addrs| new.get(name).is_some_and(|others| addrs.len().max(others.len()) > 1));
+    new.retain(|name, _| old.contains_key(name));
+    [old, new]
+}
+
+/// Which functions use another variable than before of the same name. Which variable of the old
+/// build is which of the new, functions whose instructions did not change tell, use by use.
+/// Only where they disagree is there a switch, so variables that merely moved are none, and the
+/// most functions then decide which of them switched.
+fn switches(old: &Program, new: &Program, pairs: &[Pair]) -> BTreeMap<u64, Vec<Switch>> {
+    let names = alike(old, new);
+    if names[0].is_empty() {
+        return BTreeMap::new();
+    }
+    let [names_before, names_after] = names.each_ref().map(|names| -> FxHashMap<u64, &str> { names.iter().flat_map(|(&name, addrs)| addrs.iter().map(move |&addr| (addr, name))).collect() });
+    // What each function uses of them, in the order of its code.
+    let uses = |program: &Program, names: &FxHashMap<u64, &str>| -> FxHashMap<u64, Vec<u64>> {
+        let mut found: Vec<(u64, u64, u64)> = names.keys().flat_map(|&addr| program.refs_to(addr)).flat_map(|reference| program.owners(reference.from).into_iter().map(|entry| (entry, reference.from, reference.to))).collect();
+        found.sort_unstable();
+        let mut by_function: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+        for (entry, _, to) in found {
+            by_function.entry(entry).or_default().push(to);
+        }
+        by_function
+    };
+    let (mut before, mut after) = (uses(old, &names_before), uses(new, &names_after));
+    // In a pair of which only one uses any, none took the place of another. All evidence but the
+    // name may pair two functions that differ in nothing but the variable they use, crosswise.
+    let named = pairs.iter().filter(|pair| pair.evidence == Evidence::Name);
+    let used: Vec<(&Pair, Vec<u64>, Vec<u64>)> = named.filter_map(|pair| Some((pair, before.remove(&pair.old)?, after.remove(&pair.new)?))).collect();
+
+    // Use by use, which variable of the new build stands where one of the old did, in a function
+    // whose instructions did not change.
+    let in_place = |pair: &Pair, before: &[u64], after: &[u64]| -> Option<BTreeSet<(u64, u64)>> {
+        let same_names = before.iter().map(|addr| names_before[addr]).eq(after.iter().map(|addr| names_after[addr]));
+        (matches!(pair.change, Change::Same | Change::Numbers) && same_names).then(|| before.iter().copied().zip(after.iter().copied()).collect())
+    };
+    // How many functions say that the one variable is the other.
+    let mut votes: BTreeMap<(u64, u64), usize> = BTreeMap::new();
+    for (pair, before, after) in &used {
+        for vote in in_place(pair, before, after).into_iter().flatten() {
+            *votes.entry(vote).or_default() += 1;
+        }
+    }
+    let (mut claims_before, mut claims_after): (FxHashMap<u64, usize>, FxHashMap<u64, usize>) = Default::default();
+    for &(before, after) in votes.keys() {
+        *claims_before.entry(before).or_default() += 1;
+        *claims_after.entry(after).or_default() += 1;
+    }
+    // Between as many functions, for the variables that fewer others are said to be, and then
+    // for those at the same place among the ones of the name.
+    let place = |names: &FxHashMap<&str, Vec<u64>>, name: &str, addr: u64| (names[name].len(), names[name].binary_search(&addr));
+    let mut ranked: Vec<_> = votes
+        .iter()
+        .map(|(&(before, after), &count)| {
+            let name = names_before[&before];
+            let elsewhere = place(&names[0], name, before) != place(&names[1], name, after);
+            (Reverse(count), claims_before[&before] + claims_after[&after], elsewhere, before, after)
+        })
+        .collect();
+    ranked.sort_unstable();
+    let (mut moved, mut came): (FxHashMap<u64, u64>, FxHashMap<u64, u64>) = Default::default();
+    for (.., before, after) in ranked {
+        if !moved.contains_key(&before) && !came.contains_key(&after) {
+            moved.insert(before, after);
+            came.insert(after, before);
+        }
+    }
+
+    // In code that changed, a variable gone is taken to be replaced by one of its name that came.
+    let replaced = |before: &[u64], after: &[u64]| -> BTreeSet<(u64, u64)> {
+        let [had, has] = [before, after].map(|used| used.iter().copied().collect::<FxHashSet<u64>>());
+        let mut gone: FxHashMap<&str, BTreeSet<u64>> = FxHashMap::default();
+        for &from in had.iter().filter(|addr| moved.get(addr).is_none_or(|to| !has.contains(to))) {
+            gone.entry(names_before[&from]).or_default().insert(from);
+        }
+        let came_in: BTreeSet<u64> = has.iter().copied().filter(|addr| came.get(addr).is_none_or(|from| !had.contains(from))).collect();
+        came_in.into_iter().filter_map(|to| Some((gone.get_mut(names_after[&to])?.pop_first()?, to))).collect()
+    };
+    // Of two variables that no function pairs with others, nothing says that they are not one.
+    let another = |&(from, to): &(u64, u64)| moved.get(&from) != Some(&to) && (moved.contains_key(&from) || came.contains_key(&to));
+    let switches_of = |(pair, before, after): &(&Pair, Vec<u64>, Vec<u64>)| {
+        let changed = in_place(pair, before, after).unwrap_or_else(|| replaced(before, after));
+        let switches: Vec<Switch> = changed.into_iter().filter(another).map(|(from, to)| Switch { name: names_after[&to].to_string(), before: from, moved: moved.get(&from).copied(), after: to }).collect();
+        (!switches.is_empty()).then_some((pair.old, switches))
+    };
+    used.iter().filter_map(switches_of).collect()
+}
+
+/// The fewest bytes of code in functions paired by their shape: shorter ones have the same few
+/// instructions without being the same function. Of the least sizes tried on two releases each of
+/// six Debian libraries and programs for five processors, the largest that lost no right pair.
+const LEAST_SHAPED: u64 = 24;
 
 /// Pairs the functions of `old` with those of `new`.
 pub fn diff(old: &Program, new: &Program) -> Diff {
@@ -235,10 +365,19 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
         let by_callers_old: Vec<(Vec<u64>, u64)> = old.entries().filter(|entry| open_old(&pairing, entry)).filter_map(|entry| Some((callers_of_old(entry)?, entry))).collect();
         let by_callers_new: Vec<(Vec<u64>, u64)> = new.entries().filter(|entry| open_new(&pairing, entry)).filter_map(|entry| Some((callers_of_new(entry)?, entry))).collect();
         progress |= pairing.pair_unique(by_callers_old.into_iter(), by_callers_new.into_iter(), Evidence::Callers);
-        // Last, since it is the weakest: the linker keeps functions in order, so what is
+        // Late, since it is weak: the linker keeps functions in order, so what is
         // left between two pairs is the same functions if it is as many.
         if !progress {
             progress = pair_in_order(&old, &new, &mut pairing);
+        }
+        // Last, since two functions left over can swap shapes, where a compiler arranged their
+        // code otherwise, and their order then still tells them apart.
+        if !progress && old.entries().any(|entry| open_old(&pairing, &entry)) && new.entries().any(|entry| open_new(&pairing, &entry)) {
+            let shapes = |side: &Side| -> Vec<(u64, u64)> {
+                let sizes = side.program.sizes();
+                side.bodies.iter().filter(|(entry, _)| sizes.get(entry).is_some_and(|&size| size >= LEAST_SHAPED)).map(|(&entry, hashes)| (hashes.1, entry)).collect()
+            };
+            progress = pairing.pair_unique(shapes(&old).into_iter(), shapes(&new).into_iter(), Evidence::Shape);
         }
         if !progress {
             break;
@@ -251,9 +390,14 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
         (Some(_), Some(_)) => Change::Code,
         _ => Change::Unknown,
     };
-    let pairs = pairing.by_old.iter().map(|(&from, &(to, evidence))| Pair { old: from, new: to, evidence, change: change(from, to) }).collect();
+    let mut pairs: Vec<Pair> = pairing.by_old.iter().map(|(&from, &(to, evidence))| Pair { old: from, new: to, evidence, change: change(from, to) }).collect();
+    let switched = switches(old.program, new.program, &pairs);
+    for pair in pairs.iter_mut().filter(|pair| pair.change == Change::Same && switched.contains_key(&pair.old)) {
+        pair.change = Change::Variable;
+    }
     Diff {
         pairs,
+        switched,
         removed: old.entries().filter(|entry| !pairing.by_old.contains_key(entry)).collect(),
         added: new.entries().filter(|entry| !pairing.new.contains(entry)).collect(),
     }
@@ -263,7 +407,7 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
 mod tests {
     use super::*;
     use crate::image::{Format, Image, Machine, Section};
-    use crate::report::{Analysis, CallSite};
+    use crate::report::{Analysis, CallSite, DataRef};
 
     /// A program of `code` at 0 that is one function, `main`.
     fn program(machine: Machine, code: Vec<u8>) -> Program {
@@ -283,6 +427,99 @@ mod tests {
         assert_eq!(change(Machine::Arm, &one, &two), Change::Numbers);
         // The 8051 is not hashed: mov a, #1; ret, the same in both, is not known to be.
         assert_eq!(change(Machine::I8051, &[0x74, 1, 0x22], &[0x74, 1, 0x22]), Change::Unknown);
+    }
+
+    /// Position-independent 32-bit x86 `code` at 0, with its global offset table at `table`.
+    fn with_offset_table(table: u32, code: Vec<u8>) -> Program {
+        let Program { mut image, analysis, .. } = program(Machine::X86, code);
+        (image.got, image.position_independent) = (Some(table.into()), true);
+        Program::new(image, analysis)
+    }
+
+    #[test]
+    fn an_offset_from_a_moved_offset_table_is_no_change() {
+        // call 5; pop ebx; add ebx, <table - 5>; lea eax, [ebx+global]; mov ecx, [esi+field];
+        // `other`; mov edx, [ebx+later]; ret, where ebx holds the table until `other`.
+        let build = |other: [u8; 2], table: u32, global: u32, field: u32, later: u32| {
+            let parts: [(&[u8], u32); 4] = [(&[0xE8, 0, 0, 0, 0, 0x5B, 0x81, 0xC3], table - 5), (&[0x8D, 0x83], global), (&[0x8B, 0x8E], field), (&[other[0], other[1], 0x8B, 0x93], later)];
+            with_offset_table(table, parts.into_iter().flat_map(|(bytes, number)| [bytes, &number.to_le_bytes()].concat()).chain([0xC3]).collect())
+        };
+        // mov ebx, esi; and push esi; pop ebx.
+        for other in [[0x89, 0xF3], [0x56, 0x5B]] {
+            let before = build(other, 0x2000, 0x140, 0x128, 0x130);
+            let change = |after| diff(&before, &after).pairs[0].change;
+            assert_eq!(change(build(other, 0x2100, 0x180, 0x128, 0x130)), Change::Same);
+            assert_eq!(change(build(other, 0x2000, 0x140, 0x12C, 0x130)), Change::Numbers);
+            assert_eq!(change(build(other, 0x2000, 0x140, 0x128, 0x134)), Change::Numbers);
+        }
+    }
+
+    #[test]
+    fn a_local_far_down_the_stack_is_no_offset_from_the_offset_table() {
+        // push ebp; `second`; mov eax, [ebp+offset]; ret, with a table 0x2000 past the code.
+        let build = |second: [u8; 2], offset: i32| with_offset_table(0x2000, [&[0x55, second[0], second[1], 0x8B, 0x85], &offset.to_le_bytes()[..], &[0xC3]].concat());
+        let change = |second| diff(&build(second, -0x1FFC), &build(second, -0x1FF8)).pairs[0].change;
+        // mov ebp, esp makes it the frame.
+        assert_eq!(change([0x89, 0xE5]), Change::Numbers);
+        // After xor eax, eax it may be the table, got back from the stack.
+        assert_eq!(change([0x31, 0xC0]), Change::Same);
+        // One that lands in the image in one build only is told as an address there.
+        let numbers = |offset| {
+            let Program { image, .. } = build([0x31, 0xC0], offset);
+            crate::signature::numbers(&image, &Default::default(), &[(0, 10)])
+        };
+        assert_eq!([numbers(-0x1FFC), numbers(-0x2FFC)], [[None], [Some(0xFFFF_D004)]]);
+    }
+
+    #[test]
+    fn a_function_left_over_is_paired_by_instructions_no_other_has() {
+        // Each word is a function: that instruction as often as given, and `bx lr`. Nothing calls
+        // them, so only their code and their order can pair them.
+        let build = |times: usize, words: &[u32]| {
+            let code = words.iter().flat_map(|&word| std::iter::repeat_n(word, times).chain([0xE12F_FF1E]).flat_map(u32::to_le_bytes)).collect();
+            let Program { image, mut analysis, .. } = program(Machine::Arm, code);
+            let main = analysis.functions[0].clone();
+            let size = times as u64 * 4 + 4;
+            analysis.functions = (0..words.len() as u64).map(|index| AnalyzedFunction { addr: index * size, ranges: vec![(index * size, index * size + size)], name: None, ..main.clone() }).collect();
+            Program::new(image, analysis)
+        };
+        // The place of each paired function among those of its build, and why it is paired.
+        let paired = |times: usize, before: &[u32], after: &[u32]| -> Vec<(u64, u64, Evidence)> {
+            let size = times as u64 * 4 + 4;
+            diff(&build(times, before), &build(times, after)).pairs.iter().map(|pair| (pair.old / size, pair.new / size, pair.evidence)).collect()
+        };
+        // mov r0, #n; add r0, r0, #n; and sub r0, r0, #n.
+        let (mov, add, sub) = (0xE3A0_0000, 0xE280_0000, 0xE240_0000);
+        assert_eq!(paired(5, &[mov | 1], &[add | 1, mov | 2]), [(0, 1, Evidence::Shape)]);
+        // Two instructions are too few to go by.
+        assert_eq!(paired(1, &[mov | 1], &[add | 1, mov | 2]), []);
+        // Another function has them too, though that one is paired.
+        assert_eq!(paired(5, &[mov | 9, mov | 1], &[add | 1, mov | 9, mov | 2, sub | 1]), [(0, 1, Evidence::Body)]);
+        // Where both builds have as many, their order goes before their instructions.
+        assert_eq!(paired(5, &[mov | 1, add | 1], &[add | 2, mov | 2]), [(0, 0, Evidence::Order), (1, 1, Evidence::Order)]);
+    }
+
+    #[test]
+    fn only_functions_paired_by_name_say_which_variable_is_which() {
+        // Two source files, each with a static `count`, a static function that reads it and calls
+        // another that reads it, and a named one that sets it. The linker of the later build put
+        // the static ones, alike but for the variable, the other way round.
+        let build = |counts: [u64; 2], extra: &[Option<&str>]| {
+            let names: Vec<_> = [None, None, Some("set_a"), None, None].iter().chain(extra).chain(&[Some("set_b")]).copied().collect();
+            // mov eax, [rip]; ret
+            let Program { mut image, mut analysis, .. } = program(Machine::X86_64, [0x8B, 5, 0, 0, 0, 0, 0xC3, 0xCC].repeat(names.len()));
+            let main = analysis.functions[0].clone();
+            let last = names.len() as u64 * 8 - 8;
+            analysis.functions = names.into_iter().zip((0..).step_by(8)).map(|(name, addr)| AnalyzedFunction { addr, ranges: vec![(addr, addr + 7)], name: name.map(Into::into), ..main.clone() }).collect();
+            analysis.calls = [(0, 0x18), (8, 0x20)].map(|(at, to)| CallSite { at, target: CallTarget::Function(to), noreturn: false, tail: false, conditional: false }).to_vec();
+            image.symbol_names.extend([(0x100, "count".into()), (0x104, "count".into())]);
+            analysis.data_refs = [(0, counts[0]), (8, counts[1]), (0x10, 0x100), (0x18, counts[0]), (0x20, counts[1]), (last, 0x104)].map(|(from, to)| DataRef { from, to, access: true }).to_vec();
+            Program::new(image, analysis)
+        };
+        // One function more among those called, so that their order does not pair them.
+        let found = diff(&build([0x100, 0x104], &[]), &build([0x104, 0x100], &[None]));
+        assert_eq!([0, 1, 3, 4].map(|index| found.pairs[index].evidence), [Evidence::Order, Evidence::Order, Evidence::Callee, Evidence::Callee]);
+        assert_eq!(found.switched, BTreeMap::new());
     }
 
     #[test]
