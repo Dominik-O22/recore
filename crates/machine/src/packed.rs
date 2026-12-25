@@ -338,11 +338,6 @@ mod tests {
         assert_eq!(amd("PackedFloatingReciprocalIter2", step, first), [0.25; 2]);
     }
 
-    #[cfg(target_arch = "x86_64")]
-    fn same(a: u128, b: u128, width: usize) -> bool {
-        a == b || float(a, width).is_nan() && float(b, width).is_nan()
-    }
-
     /// The numbers of the first line are worked out by hand: the product is 1 - 2^-60.
     #[test]
     fn a_fused_product_rounds_once() {
