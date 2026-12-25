@@ -1053,9 +1053,15 @@ impl Arch for Thumb {
         insn.in_conditional_block()
     }
 
-    /// A pointer to code: one with the Thumb bit.
-    fn address_taken(insn: &Insn, state: &State, _: &Image) -> Option<u64> {
-        Self::completed_address(insn, state).filter(|address| address & 1 != 0).map(|address| u64::from(address & !1))
+    /// A pointer to code, which has the Thumb bit, or to a region the layout says holds data, where
+    /// text begins at any byte. An even number in the code is as often no address at all, and
+    /// [`Arch::text_pointers`] finds the text there.
+    fn address_taken(insn: &Insn, state: &State, image: &Image) -> Option<u64> {
+        let address = u64::from(Self::completed_address(insn, state)?);
+        if image.section_at(address).is_some_and(|section| !section.executable) {
+            return Some(address);
+        }
+        (address & 1 != 0).then_some(address & !1)
     }
 
     /// The address in the base register of a load or a store. A number the code forms is as
@@ -1576,6 +1582,18 @@ mod tests {
         // 0x00: PUSH {R4, LR}; BL 0x0A; MOVS R0, #0; POP {R4, PC}. 0x0A: POP {R0, R1}; BX R1, as an
         // RTOS starts its first task from a stack of the task's own.
         assert_eq!(functions(&[&[0xB510][..], &bl(0x02, 0x0A), &[0x2000, 0xBD10, 0xBC03, 0x4708]].concat()), [0x00, 0x0A]);
+    }
+
+    #[test]
+    fn text_in_a_region_of_its_own_is_found_from_the_pool_word_that_points_to_it() {
+        // LDR R0, [PC, #4]; LDR R1, [PC, #8]; BX LR; padding; the pool: 0x2000 and 0x2005.
+        let mut image = image(&[0x01, 0x48, 0x02, 0x49, 0x70, 0x47, 0x00, 0xBF, 0x00, 0x20, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00], 0x1000);
+        image.sections.push(Section { name: String::new(), addr: 0x2000, data: b"Host\0Port\0".to_vec(), file_offset: None, executable: false, writable: false });
+        let analysis = crate::analysis::analyze(&image);
+        let strings: Vec<(u64, &str)> = analysis.strings.iter().map(|string| (string.addr, string.text.as_str())).collect();
+        assert_eq!(strings, [(0x2000, "Host"), (0x2005, "Port")]);
+        let taken: Vec<(u64, u64)> = analysis.data_refs.iter().map(|reference| (reference.from, reference.to)).collect();
+        assert_eq!(taken, [(0x1000, 0x2000), (0x1002, 0x2005)]);
     }
 
     #[test]
