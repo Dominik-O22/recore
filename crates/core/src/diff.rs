@@ -7,6 +7,7 @@
 //! in more than the addresses they hold is a change. Code that cannot be hashed, as the 8051's,
 //! is paired all the same, and says it was not compared.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,9 +22,11 @@ use crate::{FxHashMap, FxHashSet};
 pub enum Evidence {
     /// Both have the name, and no other function of either build does.
     Name,
-    /// Both have the body, and no other function of either build does. Both refer to the same texts
-    /// too, if a function with their shape finds no body like its own.
+    /// Both have the body, and no other function of either build does.
     Body,
+    /// Both have the shape and refer to the same texts, and no other function of either build does
+    /// both.
+    Texts,
     /// Both have the shape, which is the instructions without the numbers in them, and no other
     /// function of either build does. Neither is very short.
     Shape,
@@ -140,12 +143,13 @@ impl<'a> Side<'a> {
     }
 
     /// The texts the function refers to, in an order that two builds of it share.
-    fn texts(&self, entry: u64) -> impl Iterator<Item = &'a str> {
+    fn texts(&self, entry: u64) -> Vec<Cow<'a, str>> {
         let program = self.program;
         let body = program.body(entry);
-        let from_table = crate::signature::reached_from_offset_table(&program.image, &body);
-        let referred = body.into_iter().flat_map(|(start, end)| program.refs_in(start, end)).map(|reference| reference.to);
-        referred.chain(from_table).filter_map(|to| Some(program.string_at(to)?.text.as_str()))
+        let referred = body.iter().flat_map(|&(start, end)| program.refs_in(start, end)).filter_map(|reference| Some(Cow::Borrowed(program.string_at(reference.to)?.text.as_str())));
+        // The analysis lists a short text only where it saw a reference to it.
+        let from_table = crate::signature::reached_from_offset_table(&program.image, &body).into_iter().filter_map(|to| Some(Cow::Owned(crate::strings::string_at(&program.image, to, true)?.text)));
+        referred.chain(from_table).collect()
     }
 
     /// The functions that call the function.
@@ -328,7 +332,7 @@ fn switches(old: &Program, new: &Program, pairs: &[Pair]) -> BTreeMap<u64, Vec<S
 const LEAST_SHAPED: u64 = 24;
 
 /// Pairs the functions of `old` with those of `new`.
-pub fn diff(old: &Program, new: &Program) -> Diff {
+pub fn diff<'a>(old: &'a Program, new: &'a Program) -> Diff {
     let (old, new) = (Side::new(old), Side::new(new));
     let mut pairing = Pairing::default();
     let named = |side: &Side| -> Vec<(String, u64)> { side.program.functions().filter_map(|function| Some((function.name.clone()?, function.addr))).collect() };
@@ -344,15 +348,21 @@ pub fn diff(old: &Program, new: &Program) -> Diff {
         let found = unique_in_both(bodies(&left_old).into_iter(), bodies(&left_new).into_iter());
         // Functions of one shape can differ in nothing but the line of the source they report. When
         // the lines move, one gets the number another had, and some of the shape find no body like
-        // theirs. The texts, such as the function's name beside the line, then tell which is which.
+        // theirs. The texts, such as the function's name beside the line, then go before the body.
         let (paired_old, paired_new): (FxHashSet<u64>, FxHashSet<u64>) = found.iter().copied().unzip();
         let alone_old = left_old.iter().filter(|(entry, _)| !paired_old.contains(entry));
         let alone_new = left_new.iter().filter(|(entry, _)| !paired_new.contains(entry));
         let unsure: FxHashSet<u64> = alone_old.chain(alone_new).map(|&(_, (_, shape))| shape).collect();
+        let texts = |side: &Side<'a>, left: &[(u64, (u64, u64))]| -> Vec<((u64, Vec<Cow<'a, str>>), u64)> {
+            let unsure = left.iter().filter(|(_, (_, shape))| unsure.contains(shape));
+            unsure.map(|&(entry, (_, shape))| ((shape, side.texts(entry)), entry)).filter(|((_, texts), _)| !texts.is_empty()).collect()
+        };
+        for (from, to) in unique_in_both(texts(&old, &left_old).into_iter(), texts(&new, &left_new).into_iter()) {
+            let evidence = if old.bodies[&from].0 == new.bodies[&to].0 { Evidence::Body } else { Evidence::Texts };
+            progress |= pairing.pair(from, to, evidence);
+        }
         for (from, to) in found {
-            if !unsure.contains(&old.bodies[&from].1) || old.texts(from).eq(new.texts(to)) {
-                progress |= pairing.pair(from, to, Evidence::Body);
-            }
+            progress |= pairing.pair(from, to, Evidence::Body);
         }
 
         // Two paired functions that make the same number of calls make them to the same
@@ -502,42 +512,52 @@ mod tests {
 
     #[test]
     fn functions_that_differ_in_a_line_number_are_told_apart_by_their_texts() {
-        // Two functions 0x20 apart, each moving the number of a line into a register and taking
-        // the address of a text at 0x40 or 0x44, which is `a` or `b`.
-        let build = |machine, uses: [(u32, u64); 2]| {
-            const TABLE: u32 = 0x100;
-            let mut code = Vec::new();
-            for (at, (line, text)) in [0, 0x20].into_iter().zip(uses) {
+        // Functions 0x20 apart, each moving the number of a line into a register and taking the
+        // address of its text, which lies 0x10 after the one before.
+        let build = |machine, uses: &[(u32, &str)]| {
+            const TEXTS: u32 = 0x1000;
+            const TABLE: u32 = 0x2000;
+            let (mut code, mut data) = (Vec::new(), Vec::new());
+            for (index, &(line, text)) in uses.iter().enumerate() {
+                let (at, to) = (index as u32 * 0x20, TEXTS + index as u32 * 0x10);
                 let parts: &[(&[u8], u32)] = match machine {
                     // mov esi, line; lea rdi, [rip+text]; ret
-                    Machine::X86_64 => &[(&[0xBE], line), (&[0x48, 0x8D, 0x3D], text as u32 - at - 12), (&[0xC3], 0)],
+                    Machine::X86_64 => &[(&[0xBE], line), (&[0x48, 0x8D, 0x3D], to - at - 12), (&[0xC3], 0)],
                     // call to the next instruction; pop ebx; add ebx, table; mov ecx, line;
                     // lea eax, [ebx+text]; ret
-                    _ => &[(&[0xE8], 0), (&[0x5B, 0x81, 0xC3], TABLE - at - 5), (&[0xB9], line), (&[0x8D, 0x83], (text as u32).wrapping_sub(TABLE)), (&[0xC3], 0)],
+                    _ => &[(&[0xE8], 0), (&[0x5B, 0x81, 0xC3], TABLE - at - 5), (&[0xB9], line), (&[0x8D, 0x83], to.wrapping_sub(TABLE)), (&[0xC3], 0)],
                 };
                 code.resize(at as usize, 0xCC);
                 code.extend(parts.iter().flat_map(|(bytes, number)| [bytes, &number.to_le_bytes()[..]].concat()));
+                data.resize(index * 0x10, 0);
+                data.extend([text.as_bytes(), &[0]].concat());
             }
-            code.resize(0x48, 0);
             let Program { mut image, mut analysis, .. } = program(machine, code);
+            image.sections.push(Section { name: ".rodata".into(), addr: TEXTS.into(), data, file_offset: None, executable: false, writable: false });
             let (main, size) = (analysis.functions[0].clone(), if machine == Machine::X86 { 24 } else { 13 });
-            analysis.functions = [0, 0x20].map(|addr| AnalyzedFunction { addr, ranges: vec![(addr, addr + size)], name: None, ..main.clone() }).to_vec();
-            analysis.strings = [(0x40, "a"), (0x44, "b")].map(|(addr, text)| StringLiteral { addr, text: text.into(), wide: false }).to_vec();
+            let entries = (0..uses.len() as u64).map(|index| index * 0x20);
+            analysis.functions = entries.clone().map(|addr| AnalyzedFunction { addr, ranges: vec![(addr, addr + size)], name: None, ..main.clone() }).collect();
             // The analysis does not follow offsets from the table of the 32-bit code.
             if machine == Machine::X86 {
                 (image.got, image.position_independent) = (Some(TABLE.into()), true);
             } else {
-                analysis.data_refs = [0, 0x20].into_iter().zip(uses).map(|(addr, (_, to))| DataRef { from: addr + 5, to, access: false }).collect();
+                let texts = (u64::from(TEXTS)..).step_by(0x10);
+                analysis.data_refs = entries.zip(texts.clone()).map(|(addr, to)| DataRef { from: addr + 5, to, access: false }).collect();
+                analysis.strings = texts.zip(uses).map(|(addr, &(_, text))| StringLiteral { addr, text: text.into(), wide: false }).collect();
             }
             Program::new(image, analysis)
         };
         for machine in [Machine::X86_64, Machine::X86] {
-            let before = build(machine, [(10, 0x40), (20, 0x44)]);
-            let paired = |after| diff(&before, &build(machine, after)).pairs.iter().map(|pair| (pair.old, pair.new, pair.evidence)).collect::<Vec<_>>();
-            // Ten lines more before them give the first the number the second had.
-            assert_eq!(paired([(20, 0x40), (30, 0x44)]), [(0, 0, Evidence::Order), (0x20, 0x20, Evidence::Order)]);
-            // The linker put them the other way round.
-            assert_eq!(paired([(20, 0x44), (10, 0x40)]), [(0, 0x20, Evidence::Body), (0x20, 0, Evidence::Body)]);
+            // The place of each paired function among those of its build, and why it is paired.
+            let paired = |before, after| diff(&build(machine, before), &build(machine, after)).pairs.iter().map(|pair| (pair.old / 0x20, pair.new / 0x20, pair.evidence)).collect::<Vec<_>>();
+            let before = [(10, "dh"), (20, "dhx"), (30, "rsa")];
+            // Ten lines more before them give each the number the next one had. One is new, so that
+            // their order does not pair them.
+            assert_eq!(paired(&before, &[(20, "dh"), (30, "dhx"), (40, "rsa"), (50, "ec")]), [(0, 0, Evidence::Texts), (1, 1, Evidence::Texts), (2, 2, Evidence::Texts)]);
+            // The linker put two the other way round.
+            assert_eq!(paired(&before, &[(20, "dhx"), (10, "dh"), (30, "rsa")]), [(0, 1, Evidence::Body), (1, 0, Evidence::Body), (2, 2, Evidence::Body)]);
+            // The text of one changed and its line did not, one is gone and one is new.
+            assert_eq!(paired(&before, &[(40, "ec"), (10, "dh: bad"), (30, "rsa")]), [(0, 1, Evidence::Body), (2, 2, Evidence::Body)]);
         }
     }
 
