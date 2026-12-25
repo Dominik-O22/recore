@@ -68,7 +68,7 @@ fn a_new_child_learns_the_callees_the_lost_one_knew() {
         [ -n "$line" ] || continue
         echo "$line" >> "$0"
         case "$line" in
-            *Callees*) echo '{"Callees":[{"function":2,"depth":0},{"function":3,"depth":0},{"function":4,"depth":0}]}' ;;
+            *Callees*) echo '{"Callees":{"wanted":[{"function":2,"depth":0},{"function":3,"depth":0},{"function":4,"depth":0}],"knows":true}}' ;;
             *:3,*) exec sleep 600 ;;
             *) printf '{"Done":{"record":%s,"c_text":null}}\n' "$1" ;;
         esac; done"#;
@@ -98,11 +98,11 @@ fn a_crash_is_tried_again_and_a_timeout_is_not() {
     let first_try = |goes_wrong: &'static str| {
         let failed = std::env::temp_dir().join(format!("recore-retry-{}", std::process::id()));
         let _ = std::fs::remove_file(&failed);
-        // Stands in for the engine: 1 calls 2, and goes wrong the first time it is asked for.
+        // Stands in for the engine: 1 calls one it has learned already, and goes wrong the first time it is asked for.
         let script = r#"echo '"Ready"'; while read -r line; do
             case "$line" in
                 "") continue ;;
-                *Callees*) echo '{"Callees":[{"function":2,"depth":0}]}'; continue ;;
+                *Callees*) echo '{"Callees":{"wanted":[],"knows":true}}'; continue ;;
                 *Decompile*) [ -e "$0" ] || { : > "$0"; eval "$2"; } ;;
             esac
             printf '{"Done":{"record":%s,"c_text":null}}\n' "$1"; done"#;
@@ -171,11 +171,12 @@ fn structs_worker() -> Worker {
 }
 
 /// Each function of a program gets the same C whatever a worker decompiled before it: on its own, after
-/// all those at lower addresses, after all those at higher ones, and once more.
+/// all those at lower addresses, after all those at higher ones, once more, and after the time ran out
+/// before what they call was learned.
 #[test]
 fn the_c_of_a_function_does_not_depend_on_those_decompiled_before_it() {
     let timeout = Duration::from_secs(60);
-    for name in ["chain.elf", "structs.elf", "structs.exe", "shadow_stack.elf"] {
+    for name in ["chain.elf", "structs.elf", "structs.exe", "shadow_stack.elf", "letters.so"] {
         let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name);
         let program = recore::program::Program::load(&binary).unwrap();
         let mut functions: Vec<u64> = program.analysis.functions.iter().filter(|function| function.fragment_of.is_none()).map(|function| function.addr).collect();
@@ -202,6 +203,15 @@ fn the_c_of_a_function_does_not_depend_on_those_decompiled_before_it() {
         functions.reverse();
         for &function in &functions {
             assert_eq!(c_of(&mut worker, function), alone[&function], "{name} {function:#x}, from the last to the first");
+        }
+        let mut worker = start();
+        worker.until(Some(Instant::now()));
+        for &function in &functions {
+            c_of(&mut worker, function);
+        }
+        worker.until(None);
+        for &function in &functions {
+            assert_eq!(c_of(&mut worker, function), alone[&function], "{name} {function:#x}, after the time was over");
         }
     }
 }

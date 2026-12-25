@@ -270,6 +270,10 @@ fn called_from_elsewhere(program: &Program, entry: u64) -> bool {
 /// large functions take most of the time, and leaving them out costs no measurable accuracy.
 const CALLEE_LIMIT: u64 = 4096;
 
+/// Nor are those with more code than this for the sake of a function that is itself only learned for
+/// its callers. That would nearly double the time a function takes with all it needs, for a few types.
+const FAR_CALLEE_LIMIT: u64 = 512;
+
 /// Ends this process within a fifth of a second of its parent's death. The parent enforces the
 /// time limit, and a child busy with a function does not read stdin, so without this a killed
 /// parent leaves its child running for as long as the function takes, which may be forever.
@@ -541,7 +545,7 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     // not by which it decompiled before, so that a function's C is the same in whatever order they are
     // asked for. For its callers' sake a function is learned at one of two depths. At depth 0 it knows
     // only the functions it jumps to: it passes on what those take and return, and without them seems to
-    // pass on every register. At depth 1 it knows that much of each other function it calls or jumps to.
+    // pass on every register. At depth 1 it knows that much of each small function it calls too.
     let jumps = |entry: u64| tail_targets(&tail_callees, entry, &small);
     let called = |entry: u64| {
         let mut seen: Vec<u64> = if callees_first { callees(entry).filter(small).collect() } else { Vec::new() };
@@ -552,12 +556,21 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
         seen
     };
     let knows = |learned: Learned| -> Vec<Learned> {
-        let others = if learned.depth == 0 { jumps(learned.function) } else { called(learned.function) };
+        let mut others = jumps(learned.function);
+        if learned.depth > 0 {
+            others.extend(called(learned.function).into_iter().filter(|callee| sizes[callee] <= FAR_CALLEE_LIMIT));
+            others.sort_unstable();
+            others.dedup();
+        }
         others.into_iter().map(Learned::first).collect()
     };
-    // Decompiled to be shown, it knows the most that is learned of each, which for one that calls
-    // nothing it does not jump to is found at depth 0.
-    let most = |function: u64| Learned { function, depth: (called(function) != jumps(function)).into() };
+    // Decompiled to be shown, it knows the most that is learned of each, which is found at depth 0 for
+    // one that would know no more at depth 1.
+    let most = |function: u64| {
+        let first = Learned::first(function);
+        let second = Learned { depth: 1, ..first };
+        if knows(second) == knows(first) { first } else { second }
+    };
     let shown_with = |entry: u64| -> Vec<Learned> { called(entry).into_iter().map(most).collect() };
     // What was learned so far, or could not be.
     let mut learned: HashSet<Learned> = HashSet::new();
