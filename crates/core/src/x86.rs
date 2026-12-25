@@ -105,18 +105,33 @@ impl<const BITS: u32, const WINDOWS: bool> Arch for X86<BITS, WINDOWS> {
             return formed;
         }
         for section in image.sections.iter().filter(|section| section.executable) {
-            for (at, bytes) in section.data.windows(7).enumerate() {
+            let mut look = |at: usize| {
+                let Some(&[first, second, third, ref rest @ ..]) = section.data[at..].first_chunk::<7>() else { return };
                 // `lea reg, [rip+disp]`
-                if bytes[1] == 0x8D && bytes[0] & 0xFB == 0x48 && bytes[2] & 0xC7 == 0x05 {
-                    let offset = i32::from_le_bytes(bytes[3..].try_into().unwrap());
-                    formed.push((section.addr + at as u64 + 7).wrapping_add_signed(offset.into()));
+                if first & 0xFB == 0x48 && second == 0x8D && third & 0xC7 == 0x05 {
+                    formed.push((section.addr + at as u64 + 7).wrapping_add_signed(i32::from_le_bytes(*rest).into()));
                 }
                 // `[base + index*4 + disp]` and `[base + index + disp]`, with the image's base in
-                // `base`: how MSVC reads its tables.
-                if WINDOWS && matches!(bytes[0], 0x8B | 0xB6 | 0xB7) && bytes[1] & 0xC7 == 0x84 && matches!(bytes[2] >> 6, 0 | 2) {
-                    formed.push(image.base.wrapping_add(u32::from_le_bytes(bytes[3..].try_into().unwrap()).into()));
+                // `base`: how MSVC reads its tables. Not `[rsp + disp]`, which has no index.
+                if WINDOWS && matches!(first, 0x8B | 0xB6 | 0xB7) && second & 0xC7 == 0x84 && third & 0x38 != 0x20 && matches!(third >> 6, 0 | 2) {
+                    formed.push(image.base.wrapping_add(u32::from_le_bytes(*rest).into()));
                 }
+            };
+            // Few places are either. A block at a time, the compiler makes vector code of the
+            // tests that rule most out.
+            const BLOCK: usize = 32;
+            let mut at = 0;
+            while let Some(bytes) = section.data[at..].first_chunk::<{ BLOCK + 2 }>() {
+                let maybe: [bool; BLOCK] = std::array::from_fn(|i| {
+                    let (first, second, third) = (bytes[i], bytes[i + 1], bytes[i + 2]);
+                    (second == 0x8D) & (third & 0xC7 == 0x05) | WINDOWS & (second & 0xC7 == 0x84) & (third & 0x38 != 0x20) & ((first == 0x8B) | (first & 0xFE == 0xB6))
+                });
+                if maybe != [false; BLOCK] {
+                    (0..BLOCK).filter(|&i| maybe[i]).for_each(|i| look(at + i));
+                }
+                at += BLOCK;
             }
+            (at..section.data.len()).for_each(look);
         }
         formed.sort_unstable();
         formed.dedup();
