@@ -196,7 +196,8 @@ enum Command {
     },
     /// Prints how much of the C of a `corpus` run with `--emit-c` is hard to read: flags kept as
     /// bits of a status register, values seen only as their bytes, registers no convention
-    /// accounts for, and lines that spell out what C leaves unsaid.
+    /// accounts for, lines that spell out what C leaves unsaid, and lines of the sequences a
+    /// kernel's compiler inlines everywhere.
     Noise {
         out_dir: PathBuf,
         /// Also list the functions or lines that carry this mark, by the name the report gives it.

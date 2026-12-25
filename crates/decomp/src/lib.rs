@@ -34,8 +34,9 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 use anyhow::{Context, Result, bail};
+use recore::idioms::Fold;
 use recore::Image;
-use recore::image::{Compiler, Format, Machine};
+use recore::image::{Bug, Compiler, Format, Machine};
 use recore::report::Analysis;
 use recore::structs::{Layout, Recovered, Slot};
 use std::collections::BTreeMap;
@@ -756,6 +757,29 @@ impl Session {
             self.add_global(slot, &name, Some("void *"))?;
         }
         Ok(())
+    }
+
+    /// Has the instructions of idioms read as what stands in for them: see
+    /// [`recore::idioms`].
+    pub fn fold(&mut self, folds: &[(u64, Fold)]) {
+        for &(addr, fold) in folds {
+            let (kind, word) = match fold {
+                Fold::Reads(word) => (ffi::RD_FOLD_READS, word),
+                Fold::AtomicLoad => (ffi::RD_FOLD_ATOMIC_LOAD, 0),
+                Fold::AtomicStore(word) => (ffi::RD_FOLD_ATOMIC_STORE, word),
+                Fold::LeftOver(register) => (ffi::RD_FOLD_LEFT_OVER, register),
+                Fold::StackCanary(register) => (ffi::RD_FOLD_STACK_CANARY, register),
+                Fold::StackCanaryCheck(register) => (ffi::RD_FOLD_STACK_CANARY_CHECK, register),
+                Fold::Bug(Bug::Bug) => (ffi::RD_FOLD_BUG, 0),
+                Fold::Bug(Bug::Warn) => (ffi::RD_FOLD_WARN, 0),
+                Fold::CfiFailure => (ffi::RD_FOLD_CFI_FAILURE, 0),
+                Fold::Trap => (ffi::RD_FOLD_TRAP, 0),
+                Fold::UbsanTrap(kind) => (ffi::RD_FOLD_UBSAN_TRAP, kind),
+                Fold::OpensUserAccess => (ffi::RD_FOLD_OPENS_USER_ACCESS, 0),
+                Fold::ClosesUserAccess => (ffi::RD_FOLD_CLOSES_USER_ACCESS, 0),
+            };
+            unsafe { ffi::rd_fold(self.raw.as_ptr(), addr, kind, word) };
+        }
     }
 
     /// States that the indirect call at `call` in `function` goes through the import slot
