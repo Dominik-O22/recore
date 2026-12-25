@@ -462,9 +462,9 @@ fn the_callers_of_a_function_are_all_found_or_said_not_to_be() {
     many.resize(0x10, 0xcc);
     many.push(0xc3);
     many.resize(0x20, 0xcc);
-    for call in 0..33 {
+    for call in 0..33i32 {
         many.push(0xe8);
-        many.extend((0x1010 - (0x1020 + 5 * call + 5) as i32).to_le_bytes());
+        many.extend((0x1010 - (0x1020 + 5 * call + 5)).to_le_bytes());
     }
     many.push(0xc3);
     assert!(!found_callers("many-callers", &many).all);
