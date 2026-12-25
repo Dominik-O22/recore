@@ -776,12 +776,15 @@ impl Arch for Arm {
     }
 
     /// A pointer to code: to Thumb code with the Thumb bit, to A32 code at a word without it.
+    /// Only code has the bit. An address outside it is one of data, which text begins at any
+    /// byte of.
     fn address_taken(insn: &Insn, state: &State, image: &Image) -> Option<u64> {
-        let address = completed_address(insn, state, image)?;
+        let address = u64::from(completed_address(insn, state, image)?);
         match address & 3 {
-            0 => Some(u64::from(address)),
-            1 | 3 => Some(u64::from(address & !1)),
-            _ => None,
+            0 => Some(address),
+            _ if !image.is_code(address) => Some(address),
+            2 => None,
+            _ => Some(address & !1),
         }
     }
 
@@ -1277,9 +1280,9 @@ mod tests {
 
     #[test]
     fn position_independent_code_takes_the_address_of_a_function() {
-        // LDR R3, [PC, #0] reads 0x1001 at 0x2008; ADD R3, PC, R3 at 0x2004 adds 0x200C: the
-        // Thumb function at 0x300C.
-        let mut image = image(&[0xE59F_3000, 0xE08F_3003, 0x0000_1001], &[], 0x2000);
+        // LDR R3, [PC, #0] reads 1 at 0x2008; ADD R3, PC, R3 at 0x2004 adds 0x200C: the Thumb
+        // function at 0x200C, BX LR.
+        let mut image = image(&[0xE59F_3000, 0xE08F_3003, 1], &[0x4770], 0x2000);
         // A relocation says the image is loaded anywhere, so the literal is no address itself.
         image.relative_targets = vec![(0x4000, 0x2000)];
         let section = &image.sections[0];
@@ -1293,7 +1296,22 @@ mod tests {
                 taken
             })
             .collect();
-        assert_eq!(taken, [None, Some(0x300C)]);
+        assert_eq!(taken, [None, Some(0x200C)]);
+    }
+
+    #[test]
+    fn a_pool_word_with_bit_0_set_is_text_at_an_odd_address_or_a_pointer_to_thumb_code() {
+        // LDR R0, LDR R1 and LDR R2 of the pool after BX LR: text at 0x2001 and 0x2006, and the
+        // Thumb code at 0x101C, PUSH {R4, LR}; POP {R4, PC}.
+        let mut image = image(&[0xE59F_0008, 0xE59F_1008, 0xE59F_2008, 0xE12F_FF1E, 0x2001, 0x2006, 0x101D], &[0xB510, 0xBD10], 0x1000);
+        image.sections.push(Section { name: ".rodata".into(), addr: 0x2000, data: b"\0Host\0Port\0".to_vec(), file_offset: None, executable: false, writable: false });
+        image.instruction_sets = vec![(0x1000, InstructionSet::A32), (0x101C, InstructionSet::Thumb)];
+        let analysis = crate::analysis::analyze(&image);
+        let strings: Vec<(u64, &str)> = analysis.strings.iter().map(|string| (string.addr, string.text.as_str())).collect();
+        assert_eq!(strings, [(0x2001, "Host"), (0x2006, "Port")]);
+        let taken: Vec<(u64, u64)> = analysis.data_refs.iter().filter(|reference| !reference.access).map(|reference| (reference.from, reference.to)).collect();
+        assert_eq!(taken, [(0x1000, 0x2001), (0x1004, 0x2006), (0x1008, 0x101C)]);
+        assert!(analysis.functions.iter().any(|function| function.addr == 0x101C));
     }
 
     /// The jump tables that analysis finds in `words` at 0x1000.
