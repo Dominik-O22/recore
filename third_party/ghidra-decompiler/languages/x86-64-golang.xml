@@ -228,6 +228,12 @@
       <register name="R14"/>
       <register name="XMM15"/>
     </unaffected>
+    <pcode inject="uponentry">
+      <body><![CDATA[
+        XMM15_Qa = 0;
+        XMM15_Qb = 0;
+      ]]></body>
+    </pcode>
   </prototype>
   <!-- `runtime.gcWriteBarrier1` to `8`, which make room for pointers the garbage collector is
        told of and keep every register but the one they return that room in. -->
@@ -253,6 +259,7 @@
       <register name="R14"/>
       <register name="R15"/>
       <register name="RBP"/>
+      <register name="XMM15"/>
       <register name="RSP"/>
     </unaffected>
   </prototype>

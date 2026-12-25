@@ -273,6 +273,9 @@ fn a_go_function_takes_and_returns_what_its_source_says() {
     // Nothing says what new memory holds, but a string is stored there with its length.
     let boxed = c_of("main.boxed");
     assert!(boxed.contains(" = \"some\";"), "{boxed}");
+    // X15 is always zero.
+    let clear = c_of("main.clear");
+    assert!(clear.contains("->len = 0;"), "{clear}");
     // The routine that makes room for a pointer the collector is told of keeps `p` and `v`.
     let keep = c_of("main.keep");
     assert!(keep.contains("= v;") && keep.contains("[1] = *p;") && keep.contains("  *p = v;"), "{keep}");

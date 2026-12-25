@@ -13,6 +13,7 @@
 #   func packed(a, b, c, d, e, f, g, h, i int, x, y uint8) uint8 { return x + y }
 #   func boxes(p *any) { *p = "none" }
 #   func boxed() any { return "some" }
+#   func clear(p *string) { log(nil, 0); *p = "" }
 #   func wrapped(n int) int { return n }
 # called with its argument on the stack, and `reports`, of C, which calls
 #   func log(b *_Ctype_char, n int) {}
@@ -139,6 +140,17 @@ boxed:
     add rsp, 8
     ret
 boxed_end:
+clear:
+    sub rsp, 8
+    mov [rsp + 16], rax
+    xor eax, eax
+    xor ebx, ebx
+    call log
+    mov rax, [rsp + 16]
+    movups [rax], xmm15
+    add rsp, 8
+    ret
+clear_end:
 main.wrapped.abi0:
 wrapped:
     mov rax, [rsp + 8]
@@ -188,7 +200,7 @@ none:
 some:
     .ascii "some of the strings that follow"
     .balign 8
-    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, boxed, wrapped, reports
+    .quad apply, table, keep, same, name, pads, calls, imaginary, packed, boxes, boxed, clear, wrapped, reports
 runtime.erodata:
 full:
     .asciz "the disk is nearly full"
@@ -405,6 +417,9 @@ first_xs:
     .byte 0
     function "main.boxed", boxed
     parameter "~r0", 1, any
+    .byte 0
+    function "main.clear", clear
+    parameter "p", 0, strings
     .byte 0
     function "main.wrapped", wrapped
     parameter "n", 0, int
