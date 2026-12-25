@@ -261,12 +261,15 @@ pub fn serve(binary: &Path, options: &str) -> Result<()> {
     let image = recore::Image::load(binary)?;
     // The engine reads its language files, and debug information is read if there is any,
     // while the analysis runs.
-    let (session, mut analysis, debug) = std::thread::scope(|scope| {
+    let (session, mut analysis, mut debug) = std::thread::scope(|scope| {
         let session = scope.spawn(|| Session::load(&image));
         let debug = scope.spawn(|| crate::types::load(binary, &image));
         let analysis = recore::cache::analyze(binary, &image);
         (session.join().expect("loading does not panic"), analysis, debug.join().ok().flatten())
     });
+    if let Some(types) = &mut debug {
+        crate::compiled::size_parameters(types, &image, &analysis);
+    }
     // The limit is on what the engine takes from here on. Loading a large binary, with its
     // analysis and an IL2CPP build's metadata, takes gigabytes of its own, and is bounded by
     // the binary. Where the system does not say how much that was, there is no limit: one

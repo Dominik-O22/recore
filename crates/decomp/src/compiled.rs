@@ -24,6 +24,7 @@ use recore::arguments::{Arguments, Registers, arguments, set_before};
 use recore::image::Machine;
 use recore::report::{Analysis, CallTarget};
 
+use crate::prototypes::{self, Platform};
 use crate::types::{Base, Function, Prototype, Type, TypeId, Types, UNKNOWN};
 
 /// The registers integer and pointer arguments arrive in.
@@ -57,6 +58,58 @@ pub enum Compiled {
     Unknown,
 }
 
+/// Has the parameters of a type of the kernel's that the BTF of the arm64 module `image` leaves
+/// open take four bytes, where the type may have eight and of all the functions that take one, some
+/// read it and none reads more than four or hands it on to an import that does. That is most often
+/// what the type has, since the upper half of the register is then anything, but code that tests
+/// one bit of a 64-bit number reads no more either. So the type itself stays as large as it may be,
+/// for the structs that hold one.
+pub fn size_parameters(types: &mut Types, image: &Image, analysis: &Analysis) {
+    if types.elsewhere.is_empty() || image.machine != Machine::Aarch64 {
+        return;
+    }
+    let platform = Platform::of(image);
+    // The registers a call passes an import 64 bits in.
+    let read_whole = |site: u64| {
+        let call = analysis.calls.binary_search_by_key(&site, |call| call.at).ok().map(|index| analysis.calls[index].target);
+        let Some(CallTarget::Import(slot)) = call else { return 0 };
+        image.import_slots.get(&slot).map_or(0, |name| {
+            let Some(whole) = prototypes::takes_whole(platform, name) else { return 0 };
+            whole.take(REGISTERS).enumerate().fold(0, |all, (register, is_whole)| all | Registers::from(is_whole) << register)
+        })
+    };
+    // Whether a function reads four bytes of it, and whether one reads eight.
+    let mut reads: HashMap<TypeId, (bool, bool)> = HashMap::new();
+    for described in &types.functions {
+        let Type::Function(prototype) = types.get(described.prototype) else { continue };
+        let is_open = |kind: TypeId| types.is_elsewhere(kind) && types.is_unknown(kind) && types.size(kind) > 4;
+        let Ok(index) = analysis.functions.binary_search_by_key(&described.addr, |function| function.addr) else { continue };
+        if !prototype.params.iter().any(|param| is_open(param.1)) {
+            continue;
+        }
+        let own = arguments(image, analysis, described.addr, &analysis.functions[index].ranges);
+        let whole = own.handed_on.iter().fold(own.wide, |whole, call| whole | call.registers & read_whole(call.site));
+        let mut register = 0;
+        for &(_, kind) in &prototype.params {
+            let Some(passed) = Passed::of(types, kind).filter(|_| register < REGISTERS) else { break };
+            if is_open(kind) {
+                let seen = reads.entry(types.untypedef(kind)).or_default();
+                seen.0 |= own.read >> register & 1 == 1;
+                seen.1 |= whole >> register & 1 == 1;
+            }
+            register += passed.registers;
+        }
+    }
+    reads.retain(|_, reads| *reads == (true, false));
+    let narrow: HashSet<TypeId> = (0..types.types.len() as TypeId).filter(|&kind| reads.contains_key(&types.untypedef(kind))).collect();
+    let four = types.add(Type::Base { base: Base::Unknown, size: 4 });
+    for kind in &mut types.types {
+        if let Type::Function(prototype) = kind {
+            prototype.params.iter_mut().filter(|param| narrow.contains(&param.1)).for_each(|param| param.1 = four);
+        }
+    }
+}
+
 /// Works out what the functions of an arm64 kernel were compiled to take, each when it is asked
 /// for.
 pub struct Compiler<'a> {
@@ -88,8 +141,8 @@ enum Kind {
     Whole,
     /// A smaller number. What the upper bits of its register hold is anything.
     Narrow,
-    /// A struct in registers, which may hold any of the others.
-    Struct,
+    /// A struct in registers, which may hold any of the others, or a type nothing is known of.
+    Any,
 }
 
 impl Passed {
@@ -98,9 +151,10 @@ impl Passed {
         let kind = types.untypedef(kind);
         let (registers, kind) = match (types.get(kind), types.size(kind)) {
             (Type::Base { base: Base::Float, .. }, _) | (_, 0) => return None,
+            _ if types.is_unknown(kind) => (1, Kind::Any),
             // The address of a struct that is too large is passed.
             (Type::Pointer(_), _) | (_, 17..) => (1, Kind::Pointer),
-            (Type::Composite { .. }, size) => (size.div_ceil(8) as usize, Kind::Struct),
+            (Type::Composite { .. }, size) => (size.div_ceil(8) as usize, Kind::Any),
             (_, size @ 8..) => (size.div_ceil(8) as usize, Kind::Whole),
             _ => (1, Kind::Narrow),
         };
@@ -114,7 +168,7 @@ impl Passed {
             Kind::Pointer => taken.wide & own == taken.read & own,
             Kind::Whole => taken.address & own == 0,
             Kind::Narrow => taken.wide & own == 0,
-            Kind::Struct => true,
+            Kind::Any => true,
         }
     }
 }
@@ -168,18 +222,22 @@ fn candidates(params: &[Passed], count: usize, taken: &Taken) -> Option<Vec<Vec<
 }
 
 impl<'a> Compiler<'a> {
-    /// `None` for an image that does not mark the functions pointers reach, as an arm64 kernel
-    /// built with either of Clang's CFIs does: with a hash before the function, or with a stub
-    /// that has the function's name and `.cfi_jt`.
+    /// `None` for an image that does not mark the functions pointers reach, as an arm64 kernel or
+    /// module built with either of Clang's CFIs does: with a hash before the function, or with a
+    /// stub that has the function's name and `.cfi_jt`.
     pub fn new(image: &'a Image, analysis: &'a Analysis, types: &Types) -> Option<Compiler<'a>> {
         /// One function in this many is reached by a pointer in any kernel.
         const REACHED: usize = 10;
         let marks = || {
+            // Of a module's functions it may be one, whose stub says all the same how it was built.
+            if image.kernel_module && image.symbol_names.values().any(|name| name.ends_with(".cfi_jt")) {
+                return true;
+            }
             let named = types.functions.iter().filter(|function| !function.name.is_empty());
             let (functions, marked) = named.fold((0, 0), |(functions, marked), function| (functions + 1, marked + usize::from(function.name.ends_with(".cfi_jt") || crate::kcfi::is_hashed(image, function.addr))));
             marked > 0 && marked * REACHED >= functions
         };
-        if !image.kernel_image || image.machine != Machine::Aarch64 || !marks() {
+        if !(image.kernel_image || image.kernel_module) || image.machine != Machine::Aarch64 || !marks() {
             return None;
         }
         let mut pieces: Vec<_> = analysis.functions.iter().flat_map(|function| function.ranges.iter().map(|&(start, end)| (start, end, function.fragment_of.unwrap_or(function.addr)))).collect();
@@ -320,7 +378,9 @@ impl<'a> Compiler<'a> {
         if self.is_reached(entry, &function.name) {
             return Compiled::AsDeclared;
         }
-        let Some(taken) = self.taken(types, entry, registers, types.size(declared.returns)) else { return Compiled::AsDeclared };
+        // Of a value of no known type, no more than that there is one.
+        let returned = if types.is_unknown(declared.returns) { 1 } else { types.size(declared.returns) };
+        let Some(taken) = self.taken(types, entry, registers, returned) else { return Compiled::AsDeclared };
         let read = count(taken.read);
         let mut left = read;
         if left == registers {
@@ -437,6 +497,34 @@ mod tests {
         assert!(matches!(compiled(&[POINTERS[0], POINTERS[1], 0xf940_002a], THREE, false), Compiled::Unknown));
         // `str w1, [x2]` may be of either number.
         assert_eq!(names(compiled(&[POINTERS[0], POINTERS[1], 0xb900_0041], THREE, false)), ["filp", "", "thread"]);
+    }
+
+    #[test]
+    fn a_module_with_few_functions_a_pointer_reaches_has_dropped_arguments_too() {
+        let (mut image, types) = kernel(&[POINTERS[0], POINTERS[1], 0xf900_0041], THREE, false);
+        (image.kernel_image, image.kernel_module) = (false, true);
+        image.marked_data.clear();
+        let analysis = recore::analyze(&image);
+        assert!(Compiler::new(&image, &analysis, &types).is_none());
+        image.symbol_names.insert(BASE + 16, "module_exit.cfi_jt".into());
+        assert_eq!(names(Compiler::new(&image, &analysis, &types).unwrap().prototype(&types, types.function_at(ENTRY).unwrap())), ["filp", "arg", "thread"]);
+    }
+
+    #[test]
+    fn a_function_that_reads_one_bit_shrinks_its_parameter_and_no_member() {
+        // `tbz w0, #3` past the next instruction.
+        let (image, mut types) = kernel(&[0x3618_0040, 0xd503_201f], &[], false);
+        let open = types.add(Type::Base { base: Base::Unknown, size: 8 });
+        types.elsewhere.insert(open);
+        let (zram, _) = types.named(Named::Struct, "zram", 8);
+        types.set_fields(zram, vec![crate::types::Field { name: "disksize".into(), offset: 0, kind: open, bits: None }]);
+        let prototype = types.add(Type::Function(Prototype { returns: crate::types::VOID, params: vec![("size".into(), open)], variadic: false, convention: None }));
+        types.functions.iter_mut().filter(|function| function.addr == ENTRY).for_each(|function| function.prototype = prototype);
+        size_parameters(&mut types, &image, &recore::analyze(&image));
+        let Type::Function(sized) = types.get(prototype) else { unreachable!() };
+        assert_eq!(types.size(sized.params[0].1), 4);
+        let Type::Composite { fields, .. } = types.get(zram) else { unreachable!() };
+        assert_eq!(types.size(fields[0].kind), 8);
     }
 
     #[test]

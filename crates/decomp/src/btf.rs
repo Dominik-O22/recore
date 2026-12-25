@@ -11,12 +11,16 @@
 //! of a kind this reader does not know stops it, and chains of pointers, arrays and qualifiers
 //! are followed a bounded number of steps, so that a loop of them in a crafted file ends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use recore::Image;
 
 use crate::types::{Base, Field, Function, Named, Prototype, Type, TypeId, Types, VOID};
+
+mod split;
+
+use split::Split;
 
 const MAGIC: u16 = 0xEB9F;
 const HEADER: usize = 24;
@@ -42,6 +46,9 @@ const DECL_TAG: u8 = 17;
 const TYPE_TAG: u8 = 18;
 const ENUM64: u8 = 19;
 
+/// The kernel's `KSYM_NAME_LEN`, which its BTF reader holds names to.
+const LONGEST_NAME: usize = 512;
+
 /// How far a chain of pointers, arrays and qualifiers is followed. C's own are a few steps long.
 const CHAIN: usize = 32;
 
@@ -56,12 +63,14 @@ struct Entry {
     trailer: Range<usize>,
 }
 
-/// A little-endian BTF blob, read into its entries. Id 0 is `void` and has no entry; id `n`
-/// is `entries[n - 1]`.
+/// A little-endian BTF blob, read into its entries. Id 0 is `void` and has no entry; the first
+/// entry has the id `split.types`, and the ids between are types of the kernel a module was built
+/// for, which its blob does not hold.
 struct Blob<'a> {
     strings: &'a [u8],
     data: &'a [u8],
     entries: Vec<Entry>,
+    split: Split,
 }
 
 /// Why a blob cannot be read.
@@ -73,6 +82,8 @@ pub enum Refused {
     Kind(u8),
     /// The types run past where the header says they end.
     Misaligned,
+    /// A module's, which does not say for certain where its own types and strings begin.
+    Base,
 }
 
 fn word(data: &[u8], at: usize) -> Option<u32> {
@@ -119,18 +130,30 @@ impl<'a> Blob<'a> {
             entries.push(Entry { kind, vlen, kind_flag: info >> 31 != 0, size_or_type, name, trailer: start..end });
             at = end;
         }
-        Ok(Blob { strings, data, entries })
+        Ok(Blob { strings, data, entries, split: Split::WHOLE })
     }
 
-    /// The string at `offset`, empty where the offset lies outside the strings.
+    /// The string at `offset`, empty where the offset lies outside the strings, and where it is
+    /// longer than a kernel's names can be: a damaged file can give every type one of megabytes.
     fn string(&self, offset: u32) -> &'a str {
-        let Some(rest) = self.strings.get(offset as usize..) else { return "" };
-        let end = rest.iter().position(|&byte| byte == 0).unwrap_or(rest.len());
-        std::str::from_utf8(&rest[..end]).unwrap_or("")
+        let Some(rest) = offset.checked_sub(self.split.strings).and_then(|at| self.strings.get(at as usize..)) else { return "" };
+        let end = rest.iter().take(LONGEST_NAME + 1).position(|&byte| byte == 0);
+        end.and_then(|end| std::str::from_utf8(&rest[..end]).ok()).unwrap_or("")
     }
 
     fn entry(&self, id: u32) -> Option<&Entry> {
-        self.entries.get((id as usize).checked_sub(1)?)
+        self.entries.get(id.checked_sub(self.split.types)? as usize)
+    }
+
+    /// Whether `id` is a type of the kernel that the blob, a module's, does not hold.
+    fn is_base(&self, id: u32) -> bool {
+        id != 0 && id < self.split.types
+    }
+
+    /// Whether the name at `offset` is one the kernel of the blob, a module's, has too, so that the
+    /// blob does not hold it.
+    fn is_base_name(&self, offset: u32) -> bool {
+        offset != 0 && offset < self.split.strings
     }
 
     /// The `index`th word after the header of `entry`.
@@ -166,11 +189,38 @@ impl<'a> Blob<'a> {
 /// Reads the BTF `blob` into a table of types. With `functions`, the address and name of each
 /// function, each takes the prototype of the function BTF lists by that name.
 pub fn read(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64, String)>) -> Result<Types, Refused> {
-    let blob = Blob::parse(blob)?;
+    Ok(describe(&Blob::parse(blob)?, pointer, functions))
+}
+
+/// Reads the BTF `blob` of a module, which holds the types its kernel lacks and refers to the
+/// kernel's by numbers that say nothing without the kernel. Of a type of the kernel the table has
+/// only what the module says: that something is there, and in a struct of the module's own the
+/// most bytes it can have. A name that lies in the kernel's strings is empty.
+pub fn read_module(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64, String)>) -> Result<Types, Refused> {
+    let mut blob = Blob::parse(blob)?;
+    blob.split = Split::of(&blob)?;
+    Ok(describe(&blob, pointer, functions))
+}
+
+/// Of a type nothing is known of but that it has at most `most` bytes: so many of no type.
+fn unknown(types: &mut Types, most: u64) -> TypeId {
+    match most {
+        0 => VOID,
+        1 | 2 | 4 | 8 => types.add(Type::Base { base: Base::Unknown, size: most }),
+        _ => {
+            let element = types.add(Type::Base { base: Base::Unknown, size: 1 });
+            types.add(Type::Array { element, count: most })
+        }
+    }
+}
+
+fn describe(blob: &Blob, pointer: u64, functions: impl IntoIterator<Item = (u64, String)>) -> Types {
     let mut types = Types::new(pointer);
+    let most = split::base_types(blob);
+    let base: HashMap<u32, TypeId> = most.iter().map(|(&id, most)| (id, unknown(&mut types, most.unwrap_or(pointer)))).collect();
+    types.elsewhere.extend(base.values());
     // Every id gets its entry in the table first, so that types can refer to ones that follow.
-    let mut ids: Vec<TypeId> = Vec::with_capacity(blob.entries.len() + 1);
-    ids.push(VOID);
+    let mut ids: Vec<TypeId> = Vec::with_capacity(blob.entries.len());
     for entry in &blob.entries {
         let name = blob.string(entry.name);
         let id = match entry.kind {
@@ -187,8 +237,15 @@ pub fn read(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64,
                 types.add(Type::Base { base, size })
             }
             FLOAT => types.add(Type::Base { base: Base::Float, size: u64::from(entry.size_or_type) }),
-            STRUCT | UNION => types.named(if entry.kind == UNION { Named::Union } else { Named::Struct }, name, u64::from(entry.size_or_type)).0,
-            FWD => types.named(if entry.kind_flag { Named::Union } else { Named::Struct }, name, 0).0,
+            STRUCT | UNION | FWD => {
+                let is_union = entry.kind == UNION || entry.kind == FWD && entry.kind_flag;
+                let size = if entry.kind == FWD { 0 } else { u64::from(entry.size_or_type) };
+                let id = types.named(if is_union { Named::Union } else { Named::Struct }, name, size).0;
+                if blob.is_base_name(entry.name) {
+                    types.nameless.insert(id);
+                }
+                id
+            }
             ENUM | ENUM64 => {
                 let (id, fresh) = types.named(Named::Enum, name, u64::from(entry.size_or_type));
                 if fresh {
@@ -202,12 +259,15 @@ pub fn read(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64,
                         let stride = if entry.kind == ENUM { 2 } else { 3 };
                         (blob.string(blob.trailer(entry, stride * index)).to_string(), value)
                     });
-                    types.set_values(id, values.collect());
+                    // The engine prints one name for a value, and a warning where it was given two.
+                    let mut seen = HashSet::new();
+                    types.set_values(id, values.filter(|value| !value.0.is_empty() && seen.insert(value.1)).collect());
                 }
                 id
             }
-            // The engine has a `bool` of its own, which a kernel's typedef of `_Bool` is.
-            TYPEDEF if types.is_taken(name) => types.add(Type::Alias(VOID)),
+            // The engine has a `bool` of its own, which a kernel's typedef of `_Bool` is. One whose
+            // name only the kernel has is what it stands for.
+            TYPEDEF if types.is_taken(name) || name.is_empty() => types.add(Type::Alias(VOID)),
             TYPEDEF => types.named(Named::Typedef, name, 0).0,
             PTR => types.add(Type::Pointer(VOID)),
             ARRAY => types.add(Type::Array { element: VOID, count: u64::from(blob.trailer(entry, 2)) }),
@@ -217,21 +277,45 @@ pub fn read(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64,
         };
         ids.push(id);
     }
-    let id = |btf: u32| ids.get(btf as usize).copied().unwrap_or(VOID);
+    let id = |btf: u32| match btf.checked_sub(blob.split.types) {
+        Some(index) => ids.get(index as usize).copied().unwrap_or(VOID),
+        None => base.get(&btf).copied().unwrap_or(VOID),
+    };
+    // A pointer to a type of the kernel's points to bytes, since how far a step over it goes is
+    // not known.
+    let byte = unknown(&mut types, 1);
+    let pointee = |btf: u32| if blob.is_base(blob.stripped(btf)) { byte } else { id(btf) };
     // Then what each refers to. A chain that never ends is `void`.
     let mut functions_by_name: HashMap<&str, TypeId> = HashMap::new();
     for (index, entry) in blob.entries.iter().enumerate() {
-        let own = ids[index + 1];
+        let own = ids[index];
+        let is_endless = |id: usize| !blob.ends(id as u32 + blob.split.types);
         match entry.kind {
-            TYPEDEF if !blob.ends(index as u32 + 1) && matches!(types.types[own as usize], Type::Typedef { .. }) => types.set_target(own, VOID),
-            PTR | TYPEDEF | VOLATILE | CONST | RESTRICT | TYPE_TAG | ARRAY if !blob.ends(index as u32 + 1) => types.types[own as usize] = Type::Alias(VOID),
-            PTR => types.types[own as usize] = Type::Pointer(id(entry.size_or_type)),
+            TYPEDEF if is_endless(index) && matches!(types.types[own as usize], Type::Typedef { .. }) => types.set_target(own, VOID),
+            PTR | TYPEDEF | VOLATILE | CONST | RESTRICT | TYPE_TAG | ARRAY if is_endless(index) => types.types[own as usize] = Type::Alias(VOID),
+            PTR => {
+                types.types[own as usize] = Type::Pointer(pointee(entry.size_or_type));
+                if blob.is_base(blob.stripped(entry.size_or_type)) {
+                    types.elsewhere.insert(own);
+                }
+            }
             VOLATILE | CONST | RESTRICT | TYPE_TAG => types.types[own as usize] = Type::Alias(id(entry.size_or_type)),
-            TYPEDEF if matches!(types.types[own as usize], Type::Alias(_)) => types.types[own as usize] = Type::Alias(id(entry.size_or_type)),
+            TYPEDEF if matches!(types.types[own as usize], Type::Alias(_)) => {
+                let target = id(entry.size_or_type);
+                types.types[own as usize] = Type::Alias(target);
+                // A struct without a name of its own goes by its typedef's.
+                if blob.is_base_name(entry.name) && blob.entry(entry.size_or_type).is_some_and(|held| matches!(held.kind, STRUCT | UNION) && held.name == 0) {
+                    types.nameless.insert(target);
+                }
+            }
             TYPEDEF => types.set_target(own, id(entry.size_or_type)),
             ARRAY => {
-                if let Type::Array { element, .. } = &mut types.types[own as usize] {
-                    *element = id(blob.trailer(entry, 0));
+                let holds = blob.trailer(entry, 0);
+                if let Type::Array { element, count } = &mut types.types[own as usize] {
+                    *element = pointee(holds);
+                    if let Some(most) = most.get(&blob.stripped(holds)) {
+                        *count = count.saturating_mul(most.unwrap_or(0));
+                    }
                 }
             }
             STRUCT | UNION => {
@@ -239,7 +323,7 @@ pub fn read(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64,
                 if !matches!(&types.types[own as usize], Type::Composite { fields, .. } if fields.is_empty()) {
                     continue;
                 }
-                let fields = (0..entry.vlen).map(|index| member(&blob, entry, index, &id)).collect();
+                let fields = (0..entry.vlen).map(|index| member(blob, entry, index, &id)).collect();
                 types.set_fields(own, fields);
             }
             FUNC_PROTO => {
@@ -255,7 +339,7 @@ pub fn read(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64,
                 }
                 types.types[own as usize] = Type::Function(prototype);
             }
-            FUNC if blob.entry(entry.size_or_type).is_some_and(|proto| proto.kind == FUNC_PROTO) => {
+            FUNC if blob.is_base(entry.size_or_type) || blob.entry(entry.size_or_type).is_some_and(|proto| proto.kind == FUNC_PROTO) => {
                 functions_by_name.insert(blob.string(entry.name), id(entry.size_or_type));
             }
             _ => {}
@@ -273,7 +357,7 @@ pub fn read(blob: &[u8], pointer: u64, functions: impl IntoIterator<Item = (u64,
     }
     types.functions_by_name = true;
     types.finish();
-    Ok(types)
+    types
 }
 
 /// What a struct or union without a name inside another is called, by its offset there.
@@ -298,6 +382,8 @@ fn member(blob: &Blob, entry: &Entry, index: usize, id: &impl Fn(u32) -> TypeId)
         }
     }
     let name = match blob.string(name) {
+        // Its name is one the kernel has too.
+        "" if blob.is_base_name(name) => format!("field_0x{:x}", first / 8),
         "" => unnamed_member(first / 8),
         name => name.to_string(),
     };
@@ -319,6 +405,22 @@ pub fn types(image: &Image) -> Option<Types> {
     let section = image.sections.iter().find(|section| section.name == ".BTF")?;
     let functions = image.symbol_names.iter().filter(|(addr, _)| image.is_code(**addr)).map(|(addr, name)| (*addr, name.clone()));
     read(&section.data, image.machine.pointer_size(), functions).map_err(|refused| eprintln!("BTF at {:#x}: {refused:?}", section.addr)).ok()
+}
+
+/// The types the BTF in the module `file` describes, whose image is `image`, with the prototype of
+/// each function its symbols name. The section is not loaded with a module, so the image does not
+/// have it. `None` for a module without BTF, or whose BTF does not say where its own part of the
+/// kernel's types begins. Why any other could not be read goes to stderr.
+pub fn module_types(file: &std::path::Path, image: &Image) -> Option<Types> {
+    use object::{Object, ObjectSection};
+    let data = std::fs::read(file).ok()?;
+    let file = object::File::parse(&*data).ok()?;
+    let section = file.section_by_name(".BTF")?.uncompressed_data().ok()?;
+    let functions = image.symbol_names.iter().filter(|(addr, _)| image.is_code(**addr)).map(|(addr, name)| (*addr, name.clone()));
+    match read_module(&section, image.machine.pointer_size(), functions) {
+        Err(Refused::Base) => None,
+        read => read.map_err(|refused| eprintln!("BTF of {}: {refused:?}", image.name)).ok(),
+    }
 }
 
 /// A struct whose members point to functions, as [`objects`] gives it.
@@ -622,9 +724,56 @@ mod tests {
         assert!(objects(&image(), &read(&ops(true), 8, functions()).unwrap()).objects.is_empty());
     }
 
+    /// The module of a kernel of 99 types and 1000 bytes of names. It has `struct own { T a; T b;
+    /// U c; }` of the kernel's types 7 and 8, and `own_set(struct own *o, T t)`, whose second name is
+    /// one of the kernel's. `prototype` is the id `own_set` has as that of its prototype.
+    fn module(prototype: u32) -> Vec<u8> {
+        // Names: 1000 own, 1004 a, 1006 b, 1008 c, 1010 own_set, 1018 o.
+        let mut module = blob(
+            &[
+                &[1000, info(STRUCT, 3), 16, 1004, 7, 0, 1006, 7, 32, 1008, 8, 64],
+                &[0, info(PTR, 0), 100],
+                &[0, info(FUNC_PROTO, 2), 7, 1018, 101, 40, 7],
+                &[1010, info(FUNC, 1), prototype],
+            ],
+            "own\0a\0b\0c\0own_set\0o\0",
+        );
+        // A module's strings do not start with the empty one, which its kernel has.
+        let start = HEADER + word(&module, 12).unwrap() as usize;
+        module.remove(start);
+        let strings = word(&module, 20).unwrap() - 1;
+        module[20..24].copy_from_slice(&strings.to_le_bytes());
+        module
+    }
+
     #[test]
-    fn a_name_past_the_strings_is_empty() {
-        let types = read(&blob(&[&[1 << 30, info(STRUCT, 0), 4]], ""), 8, []).unwrap();
-        assert!(matches!(types.types.last(), Some(Type::Composite { name, .. }) if name.starts_with("anon_struct")));
+    fn a_module_says_what_it_can_of_its_kernels_types() {
+        let types = read_module(&module(102), 8, [(0x1000, "own_set".to_string())]).unwrap();
+        let Type::Function(prototype) = types.get(types.functions[0].prototype) else { panic!("no prototype") };
+        assert_eq!(prototype.params.iter().map(|param| param.0.as_str()).collect::<Vec<_>>(), ["o", ""]);
+        let Type::Pointer(own) = types.get(prototype.params[0].1) else { panic!("not a pointer") };
+        let Type::Composite { name, size, fields, .. } = types.get(*own) else { panic!("not a struct") };
+        assert_eq!((name.as_str(), *size), ("own", 16));
+        // `a` ends where `b` starts, so no value of its type is larger, `own_set`'s neither.
+        let members: Vec<_> = fields.iter().map(|field| (field.name.as_str(), field.offset, types.get(field.kind).clone())).collect();
+        let unknown = |size| Type::Base { base: Base::Unknown, size };
+        assert_eq!(members, [("a", 0, unknown(4)), ("b", 4, unknown(4)), ("c", 8, unknown(8))]);
+        assert_eq!(*types.get(prototype.params[1].1), unknown(4));
+    }
+
+    #[test]
+    fn a_module_that_does_not_say_where_its_types_begin_is_refused() {
+        // The function's prototype is the kernel's, so nothing refers to the module's own.
+        assert_eq!(read_module(&module(50), 8, []).err(), Some(Refused::Base));
+        // It has no prototype at all.
+        assert_eq!(read_module(&blob(&[&[1, info(FUNC, 1), 40]], "f\0"), 8, []).err(), Some(Refused::Base));
+    }
+
+    #[test]
+    fn a_name_past_the_strings_or_of_megabytes_is_empty() {
+        for (offset, strings) in [(1 << 30, String::new()), (1, "a".repeat(1 << 20) + "\0")] {
+            let types = read(&blob(&[&[offset, info(STRUCT, 0), 4]], &strings), 8, []).unwrap();
+            assert!(types.types.iter().any(|kind| matches!(kind, Type::Composite { name, .. } if name.starts_with("anon_struct"))));
+        }
     }
 }
