@@ -68,6 +68,8 @@ fn a_value_the_btf_says_is_returned_is() {
     // The module says no more of its `bool` than that it takes six bytes at most.
     let c_text = decompiled("gauge_ready");
     assert!(c_text.contains("undefined1 gauge_ready("), "{c_text}");
+    let c_text = decompiled("gauge_poll");
+    assert!(c_text.contains("(*gauge->poll)(gauge)") && !c_text.contains("[6]"), "{c_text}");
 }
 
 /// A file is not trusted: whatever one word of the section is, it is read or refused.

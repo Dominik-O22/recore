@@ -46,6 +46,9 @@ const DECL_TAG: u8 = 17;
 const TYPE_TAG: u8 = 18;
 const ENUM64: u8 = 19;
 
+/// The kernel's `KSYM_NAME_LEN`, which its BTF reader holds names to.
+const LONGEST_NAME: usize = 512;
+
 /// How far a chain of pointers, arrays and qualifiers is followed. C's own are a few steps long.
 const CHAIN: usize = 32;
 
@@ -130,11 +133,12 @@ impl<'a> Blob<'a> {
         Ok(Blob { strings, data, entries, split: Split::WHOLE })
     }
 
-    /// The string at `offset`, empty where the offset lies outside the strings.
+    /// The string at `offset`, empty where the offset lies outside the strings, and where it is
+    /// longer than a kernel's names can be: a damaged file can give every type one of megabytes.
     fn string(&self, offset: u32) -> &'a str {
         let Some(rest) = offset.checked_sub(self.split.strings).and_then(|at| self.strings.get(at as usize..)) else { return "" };
-        let end = rest.iter().position(|&byte| byte == 0).unwrap_or(rest.len());
-        std::str::from_utf8(&rest[..end]).unwrap_or("")
+        let end = rest.iter().take(LONGEST_NAME + 1).position(|&byte| byte == 0);
+        end.and_then(|end| std::str::from_utf8(&rest[..end]).ok()).unwrap_or("")
     }
 
     fn entry(&self, id: u32) -> Option<&Entry> {
@@ -766,8 +770,10 @@ mod tests {
     }
 
     #[test]
-    fn a_name_past_the_strings_is_empty() {
-        let types = read(&blob(&[&[1 << 30, info(STRUCT, 0), 4]], ""), 8, []).unwrap();
-        assert!(types.types.iter().any(|kind| matches!(kind, Type::Composite { name, .. } if name.starts_with("anon_struct"))));
+    fn a_name_past_the_strings_or_of_megabytes_is_empty() {
+        for (offset, strings) in [(1 << 30, String::new()), (1, "a".repeat(1 << 20) + "\0")] {
+            let types = read(&blob(&[&[offset, info(STRUCT, 0), 4]], &strings), 8, []).unwrap();
+            assert!(types.types.iter().any(|kind| matches!(kind, Type::Composite { name, .. } if name.starts_with("anon_struct"))));
+        }
     }
 }

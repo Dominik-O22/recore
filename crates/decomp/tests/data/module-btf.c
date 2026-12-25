@@ -93,8 +93,10 @@ struct gauge {
     unsigned char low, high;
     _Bool ready;
     struct widget *widget;
+    _Bool (*poll)(struct gauge *gauge);
 };
 _Bool gauge_ready(struct gauge *gauge) { return gauge->ready; }
+int gauge_poll(struct gauge *gauge) { return gauge->poll(gauge) ? 3 : 4; }
 
 int (*const probes[])(struct platform_device *) __attribute__((used)) = {widget_probe};
 int (*const modes[])(struct device *) __attribute__((used)) = {widget_mode};
