@@ -5,9 +5,11 @@ use anyhow::{Context, Result, bail};
 use recore_machine::ops::Code;
 use recore_machine::{sse, vex, x87};
 
+use crate::corrections::correct;
+
 /// A place in one of the processor's spaces: the registers, the memory, the temporaries an
 /// instruction's operations pass between them, or the constants operations take.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Varnode {
     pub space: Space,
     pub offset: u64,
@@ -106,11 +108,18 @@ pub enum Semantics {
 }
 
 impl Semantics {
-    /// What `instruction` does: on x86 an x87 instruction runs whole, anything else as its p-code.
+    /// What `instruction` does: on x86 an x87 instruction runs whole, anything else as its
+    /// p-code, put right where that is wrong.
     pub fn of(spaces: &mut Spaces, instruction: &recore_decomp::Instruction, x86: bool) -> Semantics {
-        match instruction.text.split(' ').next().and_then(x87::Instruction::parse) {
+        let mnemonic = instruction.text.split(' ').next().unwrap_or_default();
+        match x87::Instruction::parse(mnemonic) {
             Some(whole) if x86 => Semantics::X87(whole),
-            _ => Semantics::Pcode(instruction.pcode.iter().map(|line| parse_op(spaces, line)).collect::<Result<Vec<_>>>().map_err(|error| format!("{error:#}"))),
+            _ => Semantics::Pcode(instruction.pcode.iter().map(|line| parse_op(spaces, line)).collect::<Result<Vec<_>>>().map_err(|error| format!("{error:#}")).and_then(|mut ops| {
+                if x86 && correct(mnemonic, &mut ops).is_none() {
+                    return Err(format!("the processor specification has {mnemonic} wrong"));
+                }
+                Ok(ops)
+            })),
         }
     }
 }

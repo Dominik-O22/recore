@@ -8,11 +8,10 @@ use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind};
 use recore::FxHashMap;
 use recore::image::Machine;
 use recore::report::CallTarget;
-use recore_lift::pcode::{Op, Spaces, Userop, parse_op};
+use recore_lift::pcode::{Op, Semantics, Spaces, Userop};
 use recore_machine::ops::Code;
-use recore_machine::x87;
 
-use super::{UNIMPLEMENTED, abi, ends_run, import_stop, runs_wide, too_wide, userop_stop};
+use super::{UNIMPLEMENTED, abi, ends_run, import_stop, runs_wide, semantics, too_wide, userop_stop};
 use crate::binary::Binary;
 use crate::tools::{cut, resolve_place};
 
@@ -89,13 +88,11 @@ impl Encodings {
         let mnemonic = instruction.text.split(' ').next().unwrap_or_default();
         let why = if instruction.text == "(bad)" {
             Some("no instruction decodes here".to_string())
-        } else if x87::Instruction::parse(mnemonic).is_some() {
-            None
         } else {
-            instruction.pcode.iter().find_map(|line| match parse_op(&mut self.spaces, line) {
-                Ok(op) => stops_on(&op),
-                Err(error) => Some(format!("{error:#}")),
-            })
+            match semantics(&binary.program.image, &mut self.spaces, instruction) {
+                Semantics::X87(_) => None,
+                Semantics::Pcode(ops) => ops.map_or_else(Some, |ops| ops.iter().find_map(stops_on)),
+            }
         };
         Ok(Encoding { len: instruction.len, mnemonic: mnemonic.to_string(), why, count: 0, first: addr })
     }

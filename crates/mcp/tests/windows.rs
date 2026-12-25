@@ -144,6 +144,10 @@ fn functions() -> Vec<(&'static str, Vec<u8>)> {
         // VPCMPEQD YMM0, YMM0, YMM0; VPSRLD XMM0, XMM0, 31, which clears the upper half of YMM0;
         // VEXTRACTI128 XMM1, YMM0, 1; VPADDD XMM0, XMM1, XMM0; VMOVD EAX, XMM0.
         ("upper", vec![0xc5, 0xfd, 0x76, 0xc0, 0xc5, 0xf9, 0x72, 0xd0, 0x1f, 0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x01, 0xc5, 0xf1, 0xfe, 0xc0, 0xc5, 0xf9, 0x7e, 0xc0, RET]),
+        // VMOVDQU YMM0, [0x70000000], which holds nothing; VMOVD EAX, XMM0.
+        ("reads_wide", vec![0xc5, 0xfe, 0x6f, 0x05, 0, 0, 0, 0x70, 0xc5, 0xf9, 0x7e, 0xc0, RET]),
+        // VPXORD XMM0, XMM0, XMM0 in the EVEX encoding.
+        ("evex", vec![0x62, 0xf1, 0x7d, 0x08, 0xef, 0xc0, RET]),
         // WAIT; NOP; FSTCW [GLOBAL], which begins with the byte of a WAIT; RET.
         ("waits", [&[0x9b, 0x90, 0x9b, 0xd9, 0x3d][..], &le(GLOBAL), &[RET]].concat()),
         // RDTSC, which the run has no answer for, and a function that calls it.
@@ -451,6 +455,9 @@ fn an_sse_instruction_the_specification_leaves_named_runs() {
     // The low word of the first register, above two bytes of the second.
     assert_eq!(returned(&program.run("align", json!({ "args": [0x1122_3344, 0, -1, -1] }))), "0x33440000");
     assert_eq!(returned(&program.run("upper", json!({}))), "0x1");
+    let read = program.run("reads_wide", json!({}));
+    assert!(read.contains("0x70000000"), "{read}");
+    assert!(program.run("evex", json!({})).contains("the EVEX encoding of AVX-512 is not run"));
     let root = program.run("amd_sqrt", json!({ "args": ["f32:2.25"] }));
     assert_eq!(returned(&root), format!("{:#x}", 1.5f32.to_bits()));
     assert!(root.contains("the run took an approximate reciprocal or reciprocal square root as the exact one"), "{root}");
@@ -461,6 +468,7 @@ fn coverage_lists_what_a_run_would_stop_on_without_running() {
     let mut program = Program::new();
     let whole = program.client.tool("run", json!({ "path": program.path, "coverage": true })).unwrap();
     assert!(whole.contains(&format!("  RDTSC: the processor operation rdtsc is not run, 1 at {}\n", program.addr("rdtsc"))), "{whole}");
+    assert!(whole.contains(&format!("the EVEX encoding of AVX-512 is not run, 1 at {}\n", program.addr("evex"))), "{whole}");
     let spread = program.run("spread", json!({ "coverage": true }));
     assert_eq!(spread, format!("run executes all 4 instructions of {}, and every import they call has a stand-in\n", program.addr("spread")));
     let waits = program.run("waits", json!({ "coverage": true }));

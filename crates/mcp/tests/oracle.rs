@@ -199,6 +199,9 @@ const FUNCTIONS: &[Function] = &[
     Function { name: "aligning", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "avx2", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "floating", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "scalar_avx", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "fused", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
+    Function { name: "stored", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
     Function { name: "floating41", params: &[any(U32), any(U32), any(U32)], ret: U32, needs: Vectors },
 ];
 
@@ -390,6 +393,31 @@ VECTOR uint32_t floating41(uint32_t a, uint32_t b, uint32_t c) {
         ^ fold_ps(_mm_insert_ps(x, y, 0x92)) * 7 ^ fold_ps(_mm_floor_ps(x)) * 11 ^ fold_ps(_mm_ceil_ss(x, y)) * 13 ^ fold_ps(_mm_round_ps(y, 8)) * 17
         ^ (uint32_t)_mm_extract_ps(x, 2) * 19 ^ fold_pd(_mm_blendv_pd(z, w, doubles(spread(b, c, a)))) * 23 ^ fold_pd(_mm_dp_pd(z, w, 0x31)) * 29
         ^ fold_pd(_mm_round_sd(z, w, 11)) * 31;
+}
+
+// Each leaves the lanes above the lowest as the first operand has them.
+__attribute__((target("avx"))) uint32_t scalar_avx(uint32_t a, uint32_t b, uint32_t c) {
+    __m128 x = floats(spread(a, b, c)), y = floats(spread(c, a, b));
+    __m128d z = doubles(spread(a, b, c)), w = doubles(spread(c, a, b));
+    __m128i i = spread(b, c, a);
+    return fold_ps(_mm_add_ss(x, y)) ^ fold_ps(_mm_sub_ss(x, y)) * 3 ^ fold_ps(_mm_mul_ss(x, y)) * 5 ^ fold_ps(_mm_sqrt_ss(_mm_mul_ss(y, y))) * 7
+        ^ fold_pd(_mm_add_sd(z, w)) * 11 ^ fold_pd(_mm_sub_sd(z, w)) * 13 ^ fold_pd(_mm_mul_sd(z, w)) * 17 ^ fold_pd(_mm_sqrt_sd(z, _mm_mul_sd(w, w))) * 19
+        ^ fold(_mm_insert_epi32(i, (int)a, 1)) * 23 ^ fold(_mm_insert_epi32(i, (int)b, 3)) * 29;
+}
+
+// Each rounds once, which shows in the lowest bits.
+__attribute__((target("avx,fma"))) uint32_t fused(uint32_t a, uint32_t b, uint32_t c) {
+    __m128 x = floats(spread(a, b, c)), y = floats(spread(c, a, b)), v = floats(spread(b, c, a));
+    __m128d z = doubles(spread(a, b, c)), w = doubles(spread(c, a, b)), u = doubles(spread(b, c, a));
+    return fold_ps(_mm_fmadd_ps(x, y, v)) ^ fold_ps(_mm_fnmadd_ss(x, y, v)) * 3 ^ fold_ps(_mm_fmsubadd_ps(x, y, v)) * 5
+        ^ fold_pd(_mm_fmsub_sd(z, w, u)) * 7 ^ fold_pd(_mm_fnmsub_pd(z, w, u)) * 11 ^ fold_pd(_mm_fmaddsub_pd(z, w, u)) * 13;
+}
+
+// EXTRACTPS stores four bytes, and leaves those after them.
+VECTOR uint32_t stored(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t words[2] = {a, b};
+    __asm__("extractps $2, %1, %0" : "=m"(words[0]) : "x"(_mm_castsi128_ps(spread(a, b, c))));
+    return words[0] ^ words[1] * 3;
 }
 
 VECTOR uint32_t mmx(uint32_t a, uint32_t b, uint32_t c) {

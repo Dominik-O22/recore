@@ -81,6 +81,17 @@ struct Lifted {
     semantics: Semantics,
 }
 
+/// What a run does at `instruction`, or why it stops there.
+fn semantics(image: &Image, spaces: &mut Spaces, instruction: &recore_decomp::Instruction) -> Semantics {
+    let x86 = matches!(image.machine, Machine::X86 | Machine::X86_64);
+    // The first byte of the EVEX encoding is also that of BOUND.
+    let evex = || image.bytes_from(instruction.addr).is_some_and(|bytes| bytes.iter().find(|byte| !matches!(byte, 0x64 | 0x65 | 0x67)) == Some(&0x62)) && !instruction.text.starts_with("BOUND");
+    if x86 && evex() {
+        return Semantics::Pcode(Err("the EVEX encoding of AVX-512 is not run".into()));
+    }
+    Semantics::of(spaces, instruction, x86)
+}
+
 /// Why a run stops at an operation that is neither harmless nor in [`recore_machine::sse`].
 fn userop_stop(name: &str) -> String {
     if name.is_empty() { "an unnamed processor operation is not run".into() } else { format!("the processor operation {name} is not run") }
@@ -652,8 +663,7 @@ impl<'a> Emulator<'a> {
             if instruction.text == "(bad)" {
                 break;
             }
-            let x86 = matches!(self.binary.program.image.machine, Machine::X86 | Machine::X86_64);
-            let semantics = Semantics::of(&mut self.spaces, &instruction, x86);
+            let semantics = semantics(&self.binary.program.image, &mut self.spaces, &instruction);
             self.lifted.entry(instruction.addr).or_insert_with(|| Rc::new(Lifted { len: instruction.len, semantics }));
         }
         self.lifted.get(&pc).cloned().ok_or_else(|| format!("no instruction decodes at {pc:#x}"))
@@ -752,8 +762,10 @@ impl<'a> Emulator<'a> {
         if place.space == CONST {
             value[..8].copy_from_slice(&place.offset.to_le_bytes());
         } else {
-            let bytes = self.memory.peek(&self.binary.program.image, place.space, place.offset, place.size);
-            value[..place.size].copy_from_slice(&bytes);
+            for (index, part) in value[..place.size].chunks_mut(16).enumerate() {
+                let bytes = self.memory.read(&self.binary.program.image, place.space, place.offset + 16 * index as u64, part.len()).to_le_bytes();
+                part.copy_from_slice(&bytes[..part.len()]);
+            }
         }
         value
     }

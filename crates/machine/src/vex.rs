@@ -44,6 +44,9 @@ pub enum Op {
     PermuteQuads,
     PermuteDwords,
     PermuteHalves,
+    /// The first operand with the second in one of its lanes, of this many bytes, which the third
+    /// picks.
+    Insert(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +165,11 @@ impl Op {
             Op::PermuteQuads => join(8, (0..2).map(|lane| part(a, 8 * (imm(b) >> (2 * (2 * half + lane)) & 3)) & mask(8))),
             // The indices are the first operand.
             Op::PermuteDwords => join(4, (0..4).map(|lane| part(b, 4 * (lane_of(x, 4, lane) & 7) as usize) & mask(4))),
+            Op::Insert(width) if half == 0 => {
+                let at = 8 * width * (imm(c) % (16 / width));
+                x & !(mask(width) << at) | (y & mask(width)) << at
+            }
+            Op::Insert(_) => x,
             Op::PermuteHalves => {
                 let pick = imm(c) >> (4 * half);
                 if pick & 8 != 0 { 0 } else { part(if pick & 2 == 0 { a } else { b }, 16 * (pick & 1)) }
@@ -198,7 +206,8 @@ mod tests {
     use super::*;
     use std::arch::x86_64::*;
 
-    /// Every operation against the processor this runs on, on 32 bytes.
+    /// The operations against the processor this runs on, on 32 bytes: all but `Insert`, which
+    /// the oracle runs, and of those that differ only in the width of a lane some.
     #[test]
     fn operations_match_the_processor() {
         if !is_x86_feature_detected!("avx2") {
@@ -269,7 +278,12 @@ mod tests {
             ("vpackssdw_avx2", _mm256_packs_epi32(x, y)),
             ("vpackusdw_avx2", _mm256_packus_epi32(x, y)),
             ("vpsadbw_avx2", _mm256_sad_epu8(x, y)),
+            ("vphaddw_avx2", _mm256_hadd_epi16(x, y)),
+            ("vphaddd_avx2", _mm256_hadd_epi32(x, y)),
             ("vphaddsw_avx2", _mm256_hadds_epi16(x, y)),
+            ("vphsubw_avx2", _mm256_hsub_epi16(x, y)),
+            ("vphsubd_avx2", _mm256_hsub_epi32(x, y)),
+            ("vphsubsw_avx2", _mm256_hsubs_epi16(x, y)),
             ("vpblendvb_avx2", _mm256_blendv_epi8(x, y, z)),
         ] {
             check(name, 32, &[a, b, c], expected);

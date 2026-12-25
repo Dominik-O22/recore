@@ -25,6 +25,8 @@ pub enum Op {
     Insert { memory: bool },
     /// `extractps`: the lane of the first operand that the second picks.
     Extract,
+    /// The product of the first two operands and the third, rounded once, lane by lane.
+    Fused { negate_product: bool, subtract: bool },
     Amd(Amd),
 }
 
@@ -146,9 +148,10 @@ impl Op {
                 lane_of(if picked == 1 { src } else { dest }, width, lane)
             })),
             Op::Dot { width } => {
-                let product = |lane: usize| if third >> (4 + lane) & 1 == 1 { round(float(lane_of(dest, width, lane), width) * float(lane_of(src, width, lane), width), width) } else { 0.0 };
-                let pair = |lane: usize| round(product(lane) + product(lane + 1), width);
-                let sum = bits(if width == 4 { pair(0) + pair(2) } else { pair(0) }, width);
+                let product = |lane: usize| if third >> (4 + lane) & 1 == 1 { arithmetic(lane_of(dest, width, lane), lane_of(src, width, lane), width, |x, y| x * y) } else { 0 };
+                let sum = |a: u128, b: u128| arithmetic(a, b, width, |x, y| x + y);
+                let pair = |lane: usize| sum(product(lane), product(lane + 1));
+                let sum = if width == 4 { sum(pair(0), pair(2)) } else { pair(0) };
                 join(width, (0..size / width).map(|lane| if third >> lane & 1 == 1 { sum } else { 0 }))
             }
             Op::Insert { memory } => {
@@ -160,6 +163,7 @@ impl Op {
                 }))
             }
             Op::Extract => lane_of(dest, 4, (src & 3) as usize),
+            Op::Fused { negate_product, subtract } => fused(size, [dest, src, third], negate_product, subtract),
             Op::Amd(amd) => {
                 let (a, b) = ([lane_of(dest, 4, 0) as u32, lane_of(dest, 4, 1) as u32], [lane_of(src, 4, 0) as u32, lane_of(src, 4, 1) as u32]);
                 let [low, high] = amd.run(a, b);
@@ -177,9 +181,42 @@ fn bits(value: f64, width: usize) -> u128 {
     if width == 4 { (value as f32).to_bits().into() } else { value.to_bits().into() }
 }
 
-/// `value` as a float of `width` bytes holds it.
-fn round(value: f64, width: usize) -> f64 {
-    if width == 4 { (value as f32).into() } else { value }
+/// `value` if it is a NaN, as the instruction that reads it gives it on: no longer signalling.
+fn nan(value: u128, width: usize) -> Option<u128> {
+    float(value, width).is_nan().then_some(value | 1 << if width == 4 { 22 } else { 51 })
+}
+
+/// What the processor gives where there is no answer, as for infinity times zero.
+fn invalid(width: usize) -> u128 {
+    if width == 4 { 0xffc0_0000 } else { 0xfff8_0000_0000_0000 }
+}
+
+/// `f` of two floats of `width` bytes, or the first NaN among them: which of two NaNs Rust's own
+/// arithmetic gives is the compiler's choice.
+fn arithmetic(a: u128, b: u128, width: usize, f: fn(f64, f64) -> f64) -> u128 {
+    nan(a, width).or(nan(b, width)).unwrap_or_else(|| {
+        let value = f(float(a, width), float(b, width));
+        if value.is_nan() { invalid(width) } else { bits(value, width) }
+    })
+}
+
+/// `a * b + c` of floats of `width` bytes.
+fn fused(width: usize, operands: [u128; 3], negate_product: bool, subtract: bool) -> u128 {
+    if let Some(given) = operands.iter().find_map(|&value| nan(value, width)) {
+        return given;
+    }
+    // One factor or the addend with its sign turned, which loses nothing.
+    let sign = |turn: bool| if turn { 1 << (8 * width - 1) } else { 0 };
+    let [a, b, c] = [operands[0] ^ sign(negate_product), operands[1], operands[2] ^ sign(subtract)];
+    if width == 4 {
+        let [a, b, c] = [a, b, c].map(|value| f32::from_bits(value as u32));
+        let sum = a.mul_add(b, c);
+        if sum.is_nan() { invalid(width) } else { sum.to_bits().into() }
+    } else {
+        let [a, b, c] = [a, b, c].map(|value| f64::from_bits(value as u64));
+        let sum = a.mul_add(b, c);
+        if sum.is_nan() { invalid(width) } else { sum.to_bits().into() }
+    }
 }
 
 fn sse(lane: Lane, width: usize, a: u128, b: u128, imm: u128) -> u128 {
@@ -187,13 +224,14 @@ fn sse(lane: Lane, width: usize, a: u128, b: u128, imm: u128) -> u128 {
     let value = match lane {
         Lane::Min => return if x < y { a } else { b },
         Lane::Max => return if x > y { a } else { b },
-        Lane::Divide => x / y,
+        Lane::Divide => return arithmetic(a, b, width, |x, y| x / y),
         Lane::Sqrt => y.sqrt(),
         // The approximations take a float too small to be normal as zero, and give none.
         Lane::Reciprocal => return flushed((1.0 / f64::from(flushed(y as f32))) as f32).to_bits().into(),
         Lane::ReciprocalSqrt => return ((1.0 / f64::from(flushed(y as f32)).sqrt()) as f32).to_bits().into(),
         // Bit 2 asks for the direction MXCSR sets, which is to the nearest unless a program
         // changed it, as the scalar arithmetic has it too.
+        Lane::Round if y.is_nan() => return nan(b, width).unwrap_or(b),
         Lane::Round => match imm & 7 {
             1 => y.floor(),
             2 => y.ceil(),
@@ -305,13 +343,28 @@ mod tests {
         a == b || float(a, width).is_nan() && float(b, width).is_nan()
     }
 
+    /// The numbers of the first line are worked out by hand: the product is 1 - 2^-60.
+    #[test]
+    fn a_fused_product_rounds_once() {
+        let run = |negate_product, subtract, [a, b, c]: [f64; 3]| Op::Fused { negate_product, subtract }.run(8, a.to_bits().into(), b.to_bits().into(), c.to_bits().into()) as u64;
+        let (small, tiny) = (2f64.powi(-30), 2f64.powi(-60));
+        assert_eq!(f64::from_bits(run(false, true, [1.0 + small, 1.0 - small, 1.0])), -tiny);
+        assert_eq!(f64::from_bits(run(true, false, [1.0 + small, 1.0 - small, 1.0])), tiny);
+        // A NaN comes out as the first operand has it, with its sign, but quiet.
+        let (first, signalling) = (f64::from_bits(0x7ff8_0000_0000_0005), f64::from_bits(0xfff0_0000_0000_0007));
+        assert_eq!(run(true, true, [1.0, first, signalling]), 0x7ff8_0000_0000_0005);
+        assert_eq!(run(true, true, [1.0, 1.0, signalling]), 0xfff8_0000_0000_0007);
+        assert_eq!(run(false, false, [f64::INFINITY, 0.0, 1.0]), 0xfff8_0000_0000_0000);
+        assert_eq!(Op::parse("roundsd").unwrap().run(16, 0, signalling.to_bits().into(), 0), 0xfff8_0000_0000_0007);
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn sse_floats_match_the_processor() {
         if !is_x86_feature_detected!("sse4.1") {
             return;
         }
-        let edges = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, -2.5, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 3e38, 1e-40, 1e-300, 7.1, -123456.789];
+        let edges = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, -2.5, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, f64::from_bits(0xfff8_0000_2000_0000), 3e38, 1e-40, 1e-300, 7.1, -123456.789];
         for &x in &edges {
             for &y in &edges {
                 let singles = |a: f64, b: f64| [a as f32, b as f32, b as f32, a as f32].iter().rev().fold(0, |bits, value| bits << 32 | u128::from(value.to_bits()));
@@ -355,11 +408,8 @@ mod tests {
                 double("blendpd", $imm, _mm_blend_pd::<{ $imm & 3 }>(pd(c), pd(d)));
                 single("insertps", $imm, _mm_insert_ps::<$imm>(ps(a), ps(b)));
                 assert_eq!(run("extractps", a, $imm, 0), _mm_extract_ps::<{ $imm & 3 }>(ps(a)) as u32 as u128);
-                // Which NaN a sum of two gives is the compiler's choice here.
-                let (ours, theirs) = (run("dpps", a, b, $imm), unsafe { std::mem::transmute::<__m128, u128>(_mm_dp_ps::<$imm>(ps(a), ps(b))) });
-                assert!((0..4).all(|lane| same(lane_of(ours, 4, lane), lane_of(theirs, 4, lane), 4)), "dpps {} of {a:#x} and {b:#x}: {ours:#x} for {theirs:#x}", $imm);
-                let (ours, theirs) = (run("dppd", c, d, $imm), unsafe { std::mem::transmute::<__m128d, u128>(_mm_dp_pd::<$imm>(pd(c), pd(d))) });
-                assert!((0..2).all(|lane| same(lane_of(ours, 8, lane), lane_of(theirs, 8, lane), 8)), "dppd {} of {c:#x} and {d:#x}: {ours:#x} for {theirs:#x}", $imm);
+                single("dpps", $imm, _mm_dp_ps::<$imm>(ps(a), ps(b)));
+                double("dppd", $imm, _mm_dp_pd::<$imm>(pd(c), pd(d)));
             )*};
         }
         by_immediate!(0x00, 0x1b, 0x4e, 0x71, 0x7f, 0x93, 0xa5, 0xd8, 0xe4, 0xff);
