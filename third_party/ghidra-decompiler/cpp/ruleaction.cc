@@ -7554,6 +7554,10 @@ int4 RulePieceStructure::applyOp(PcodeOp *op,Funcdata &data)
   int4 baseOffset;
   Datatype *ct = determineDatatype(outvn, baseOffset);
   if (ct == (Datatype *)0) return 0;
+  // recore: a constant string is printed whole, not member by member
+  Address at;
+  int4 length;
+  if (data.getArch()->counts_strings && data.getArch()->countedString(outvn,(const PcodeOp *)0,at,length)) return 0;
 
   if (op->code() == CPUI_INT_ZEXT) {
     if (convertZextToPiece(op,outvn->getType(),0,data))

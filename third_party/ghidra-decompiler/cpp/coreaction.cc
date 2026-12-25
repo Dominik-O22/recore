@@ -2671,8 +2671,12 @@ int4 ActionSetCasts::castOutput(PcodeOp *op,Funcdata &data,CastStrategy *castStr
   PcodeOp *newop;
   bool force=false;
 
-  tokenct = op->getOpcode()->getOutputToken(op,castStrategy);
   outvn = op->getOut();
+  // recore: a constant string is printed as one, whatever operation puts it together
+  Address at;
+  int4 length;
+  if (data.getArch()->counts_strings && data.getArch()->countedString(outvn,(const PcodeOp *)0,at,length)) return 0;
+  tokenct = op->getOpcode()->getOutputToken(op,castStrategy);
   Datatype *outHighType = outvn->getHigh()->getType();
   if (tokenct == outHighType) {
     if (tokenct->needsResolution()) {

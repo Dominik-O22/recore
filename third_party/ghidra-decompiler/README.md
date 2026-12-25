@@ -47,6 +47,13 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   of its type's name, where upstream takes the first character. Types of Go are called `[]string`
   and `(int, error)`. Marked with a `recore:` comment.
 
+- `cpp/architecture.hh`, `counts_strings` and `countedString`: strings that are a pointer and a length
+  with no zero at their end, as Go's are. Where a program has them, the session says which bytes a
+  value is a string of, and `cpp/printlanguage.cc`, `cpp/printlanguage.hh`, `cpp/printc.cc` and
+  `cpp/printc.hh` print those bytes and no more. `RulePieceStructure` in `cpp/ruleaction.cc` leaves
+  a struct that is a constant string in one piece, and `ActionSetCasts` in `cpp/coreaction.cc` casts
+  none. Marked with `recore:` comments.
+
 - `cpp/funcdata.hh`, `Funcdata::setName`: renames a function after it was made. Upstream sets
   the name only on construction. `crates/decomp` renames the function's symbol and the function
   together, so a rename keeps the prototype the session found for it. Marked with a `recore:`

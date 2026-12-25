@@ -561,6 +561,120 @@ static bool names_once(const Datatype *type, set<string> &names, UnnamedWalk &le
   return true;
 }
 
+// The address of bytes that `vn` always holds, or none.
+static Address constant_bytes(const Architecture *arch, const Varnode *vn) {
+  while (vn->isWritten() && (vn->getDef()->code() == CPUI_COPY || vn->getDef()->code() == CPUI_CAST)) vn = vn->getDef()->getIn(0);
+  if (vn->getType()->getMetatype() != TYPE_PTR) return Address();
+  const Datatype *bytes = ((const TypePointer *)vn->getType())->getPtrTo();
+  if (bytes->getMetatype() == TYPE_ARRAY) bytes = ((const TypeArray *)bytes)->getBase();
+  if (bytes->getSize() != 1) return Address();
+  // The address of a symbol is a place past the start of its space.
+  if (vn->isWritten() && vn->getDef()->code() == CPUI_PTRSUB && vn->getDef()->getIn(0)->isConstant()) vn = vn->getDef()->getIn(1);
+  return vn->isConstant() ? Address(arch->getDefaultDataSpace(), vn->getOffset()) : Address();
+}
+
+// Whether two values are computed the same way, as the same element of an array is found again for each
+// of its members. The engine's `functionalEquality` looks at one operation only.
+static bool same_value(const Varnode *one, const Varnode *other, int depth) {
+  if (one == other) return true;
+  if (one->isConstant() && other->isConstant()) return one->getOffset() == other->getOffset();
+  if (depth == 0 || !one->isWritten() || !other->isWritten()) return false;
+  const PcodeOp *made = one->getDef(), *again = other->getDef();
+  if (made->code() != again->code() || made->isMarker() || made->isCall() || made->code() == CPUI_LOAD || made->numInput() != again->numInput()) return false;
+  for (int4 i = 0; i < made->numInput(); ++i)
+    if (!same_value(made->getIn(i), again->getIn(i), depth - 1)) return false;
+  return true;
+}
+
+// The constant that goes to the word after the one `op` puts `vn` in: in memory, in a struct or among
+// the arguments of a call. Or 0.
+static uintb set_beside(const PcodeOp *op, const Varnode *vn) {
+  if (op->isCall()) {
+    // `memequal` takes two pointers before the length.
+    for (int4 next = op->getSlot(vn) + 1; next < op->numInput(); ++next)
+      if (op->getIn(next)->isConstant()) return op->getIn(next)->getOffset();
+    return 0;
+  }
+  const int4 value = op->code() == CPUI_STORE ? 2 : 0;
+  if ((op->code() != CPUI_STORE && op->code() != CPUI_COPY) || op->getIn(value) != vn) return 0;
+  // A pointer without the constants added to it, and their sum.
+  auto place = [](const Varnode *at) {
+    uintb offset = 0;
+    while (const PcodeOp *def = at->getDef()) {
+      if ((def->code() == CPUI_INT_ADD || def->code() == CPUI_PTRSUB) && def->getIn(1)->isConstant()) offset += def->getIn(1)->getOffset();
+      else if (def->code() == CPUI_PTRADD && def->getIn(1)->isConstant()) offset += def->getIn(1)->getOffset() * def->getIn(2)->getOffset();
+      else if (def->code() != CPUI_COPY && def->code() != CPUI_CAST) break;
+      at = def->getIn(0);
+    }
+    return make_pair(at, offset);
+  };
+  const uintb word = vn->getSize();
+  auto after = [&](const PcodeOp *other) {
+    if (other->code() != op->code() || !other->getIn(value)->isConstant()) return false;
+    if (value == 2) {
+      auto here = place(op->getIn(1)), there = place(other->getIn(1));
+      return there.second == here.second + word && same_value(here.first, there.first, 4);
+    }
+    // Registers lie side by side too, whatever they hold.
+    const Varnode *out = op->getOut();
+    return (out->isAddrTied() || out->isProtoPartial()) && other->getOut()->getAddr() == out->getAddr() + word;
+  };
+  // The last one before `op`, or else the first one after it. A write barrier may lie between. The
+  // two are near each other, and a function that fills a table has blocks of thousands of operations.
+  const int near = 200;
+  const auto last_before = [&](const BlockBasic *block, list<PcodeOp *>::const_iterator at) -> uintb {
+    for (int left = near; left > 0 && at != block->beginOp(); --left)
+      if (after(*--at)) return (*at)->getIn(value)->getOffset();
+    return 0;
+  };
+  const BlockBasic *block = op->getParent();
+  if (uintb length = last_before(block, op->getBasicIter())) return length;
+  list<PcodeOp *>::const_iterator at = op->getBasicIter();
+  for (int left = near; left > 0 && at != block->endOp(); --left, ++at)
+    if (after(*at)) return (*at)->getIn(value)->getOffset();
+  const FlowBlock *before = block->getImmedDom();
+  if (before == nullptr || before->getType() != FlowBlock::t_basic) return 0;
+  return last_before((const BlockBasic *)before, ((const BlockBasic *)before)->endOp());
+}
+
+// Finds the bytes of a string constant that has no end but its length: `vn` is a struct of both, or
+// the pointer, with the length beside it where `reader` puts it.
+static bool counted_string(const Architecture *arch, const Varnode *vn, const PcodeOp *reader, Address &at, int4 &size) {
+  const PcodeOp *def = vn->getDef();
+  const bool joined = def != nullptr && (def->code() == CPUI_PIECE || def->code() == CPUI_INT_ZEXT);
+  uintb length = 0;
+  if (joined) {
+    const Datatype *type = vn->getType();
+    if (type->getMetatype() != TYPE_STRUCT || type->numDepend() != 2 || !def->getIn(0)->isConstant()) return false;
+    const Datatype *pointer = type->getDepend(0);
+    if (pointer->getMetatype() != TYPE_PTR || ((const TypePointer *)pointer)->getPtrTo()->getSize() != 1 || type->getSize() != 2 * pointer->getSize()) return false;
+    length = def->getIn(0)->getOffset();
+    // Both halves of the empty string are zero.
+    vn = def->getIn(def->numInput() - 1);
+    if (length == 0 && vn->isConstant() && vn->getOffset() == 0) {
+      size = 0;
+      return true;
+    }
+  } else if (reader == nullptr || (!vn->isConstant() && !vn->isImplied()) || vn->getSize() != (int4)arch->getDefaultDataSpace()->getAddrSize()) {
+    return false;
+  }
+  at = constant_bytes(arch, vn);
+  if (at.isInvalid() || !arch->symboltab->getGlobalScope()->isReadOnly(at, 1, Address())) return false;
+  if (!joined) length = set_beside(reader, vn);
+  // As long as the engine prints a string that ends in zero.
+  if (length == 0 || length > 2048) return false;
+  size = length;
+  vector<uint1> bytes(size);
+  try {
+    arch->loader->loadFill(bytes.data(), size, at);
+  } catch (const DataUnavailError &) {
+    return false;
+  }
+  for (int4 i = 0, skip = 1; i < size; i += skip)
+    if (StringManager::getCodepoint(bytes.data() + i, size - i, 1, false, skip) < 0) return false;
+  return true;
+}
+
 class SectionArchitecture : public SleighArchitecture {
   SectionImage *image;  // owned by Architecture::loader once buildLoader has run
 
@@ -625,6 +739,7 @@ class SectionArchitecture : public SleighArchitecture {
 
   // The names to print in front of a call's arguments: see `argument_names`.
   std::function<vector<string>(const FuncCallSpecs &)> argument_names;
+  bool countedString(const Varnode *vn, const PcodeOp *reader, Address &at, int4 &size) override { return counted_string(this, vn, reader, at, size); }
   vector<string> argumentNames(const FuncCallSpecs &call) override {
     return argument_names ? argument_names(call) : vector<string>();
   }
@@ -2618,6 +2733,10 @@ void rd_pushes_scratch_register(RdSession *session, int on) { session->pushes_sc
 // whatever was last put there, so the integers a format asks for stay a word wide: read as an
 // `int` at one call, a stale register is split from its other uses.
 void rd_variadic_on_stack(RdSession *session, int on) { session->variadic_on_stack = on != 0; }
+
+// Whether the program's strings are a pointer and a length, with no zero at their end, as Go's are:
+// see `counted_string`.
+void rd_counts_strings(RdSession *session, int on) { session->arch->counts_strings = on != 0; }
 
 // Puts a note on an instruction of `function`. The C of the function prints it as a comment
 // where that instruction's code is, if the instruction has any left after simplification.

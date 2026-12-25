@@ -420,6 +420,12 @@ impl Image {
         self.bug_traps.binary_search(&addr).is_ok()
     }
 
+    /// Whether Go's compiler built the program: its linker writes a table of the functions, which
+    /// stripping leaves.
+    pub fn is_go(&self) -> bool {
+        self.sections.iter().any(|section| section.name.ends_with("gopclntab"))
+    }
+
     pub fn is_code(&self, addr: u64) -> bool {
         self.section_at(addr).is_some_and(|s| s.executable)
     }

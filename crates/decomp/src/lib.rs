@@ -501,6 +501,7 @@ impl Session {
         // not look for them.
         let variadic_on_stack = image.format == Format::MachO && image.machine == Machine::Aarch64;
         unsafe { ffi::rd_variadic_on_stack(session.raw.as_ptr(), variadic_on_stack.into()) };
+        unsafe { ffi::rd_counts_strings(session.raw.as_ptr(), image.is_go().into()) };
         // Banked code: every bank shows the code all banks share, which the image holds once,
         // as bank 0, and a trampoline entry stands for the function it reaches.
         let banking = &image.banking;

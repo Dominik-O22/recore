@@ -116,8 +116,7 @@ const GO_NAMES: &[&str] = &["runtime.fatalpanic", "runtime.fatalthrow"];
 
 /// The functions of `image` that its symbols say never return.
 pub fn noreturn_symbols(image: &Image) -> impl Iterator<Item = u64> {
-    let go = image.sections.iter().any(|section| section.name.ends_with("gopclntab"));
-    let names = go.then_some(&image.symbol_names);
+    let names = image.is_go().then_some(&image.symbol_names);
     names.into_iter().flatten().filter(|(_, name)| GO_NAMES.contains(&name.as_str())).map(|(&addr, _)| addr)
 }
 

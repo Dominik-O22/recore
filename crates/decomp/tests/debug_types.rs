@@ -258,6 +258,10 @@ fn a_go_function_takes_and_returns_what_its_source_says() {
     assert!(pick.contains(".r0.len = xs.array[i].len;"), "{pick}");
     let first = c_of("main.first");
     assert!(first.starts_with("\nstring ") && first.contains("([]string xs)"), "{first}");
+    // A string constant ends where its length says, and the next one follows it.
+    assert!(first.contains("return \"none\";"), "{first}");
+    let name = c_of("main.name");
+    assert!(name.contains("p->str = \"some\";"), "{name}");
     let apply = c_of("main.apply");
     assert!(apply.starts_with("\nint8 ") && apply.contains("(**f)(x)"), "{apply}");
     // An array of two is returned on the stack, which no prototype can say.

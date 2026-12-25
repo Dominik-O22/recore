@@ -227,6 +227,7 @@ protected:
   virtual void push_float(uintb val,int4 sz,tagtype tag,const Varnode *vn,
 			  const PcodeOp *op);
   virtual void printUnicode(ostream &s,int4 onechar) const;
+  virtual bool pushCountedString(const Varnode *vn,const PcodeOp *op);
   virtual void pushType(const Datatype *ct);
   virtual string genericFunctionName(const Address &addr);
   virtual string genericTypeName(const Datatype *ct);

@@ -4,6 +4,7 @@
 #   func apply(f func(int) int, x int) int { return f(x) + 1 }
 #   func table(i int) [2]int { return [2]int{i, i} }
 #   func keep(p **uint8, v *uint8) { *p = v }
+#   func name(p *string) { *p = "some" }
 #   func same(n int, a, b *uint8) bool { return memequal(a, b, n) }
 # with the debug information it writes for them.
 #   as -o regabi.o regabi.s && ld --build-id=none -e first -o regabi.elf regabi.o
@@ -32,6 +33,8 @@ first:
     jne 1f
     lea rax, none[rip]
     mov ebx, 4
+    pop rbp
+    ret
 1:  pop rbp
     ret
 first_end:
@@ -72,6 +75,12 @@ same:
     pop rbp
     ret
 same_end:
+name:
+    mov qword ptr [rax + 8], 4
+    lea rcx, some[rip]
+    mov [rax], rcx
+    ret
+name_end:
     .file 1 "asm_amd64.s"
 wrote:
     .loc 1 1
@@ -90,8 +99,12 @@ buffer: .zero 16
     .section .rodata
 none:
     .ascii "none"
+some:
+    .ascii "some of the strings that follow"
     .balign 8
-    .quad apply, table, keep, same
+    .quad apply, table, keep, same, name
+    .section .gopclntab, "a"
+    .quad 0
 
     .section .debug_abbrev, "", @progbits
     .macro abbrev code, tag, children, rest:vararg
@@ -233,6 +246,9 @@ first_xs:
     parameter "a", 0, bytes
     parameter "b", 0, bytes
     parameter "~r0", 1, bool
+    .byte 0
+    function "main.name", name
+    parameter "p", 0, strings
     .byte 0
     assembly "runtime.gcWriteBarrier2", wrote
     assembly "runtime.memequal", equal

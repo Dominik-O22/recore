@@ -313,6 +313,9 @@ protected:
   /// \param onechar is the unicode code point of the character to print
   virtual void printUnicode(ostream &s,int4 onechar) const=0;
 
+  /// \brief recore: Push \b vn as a string constant, if Architecture::countedString knows its bytes
+  virtual bool pushCountedString(const Varnode *vn,const PcodeOp *op) { return false; }
+
   /// \brief Push a data-type name onto the RPN expression stack.
   ///
   /// The data-type is generally emitted as if for a cast.
