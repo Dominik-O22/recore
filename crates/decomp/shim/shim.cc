@@ -346,25 +346,16 @@ class SectionImage : public LoadImage {
       if (sec.readonly && !sec.data.empty()) list.insertRange(space, sec.addr, sec.end() - 1);
   }
 
-  // The registers from `x0` on that the code before the `hvc` or `smc` at `at` sets for it, which are
-  // its arguments, as their number. The search goes back to where control comes from elsewhere for
-  // sure, such as a call, and not past the function's start.
-  int4 monitor_arguments(uint64_t at) const {
-    const int4 FARTHEST = 32, LAST = 7;
-    int4 count = 0;
-    for (int4 back = 1; back <= FARTHEST && current != ~(uint64_t)0 && at - 4 * back >= current && at >= 4 * (uint64_t)back; ++back) {
-      const Section *section = find(at - 4 * back);
-      if (section == nullptr) break;
-      const uint1 *bytes = section->data.data() + (at - 4 * back - section->addr);
-      uint32_t word = bytes[0] | bytes[1] << 8 | bytes[2] << 16 | (uint32_t)bytes[3] << 24;
-      auto sets = [&](uint32_t reg) { if ((reg & 31) <= LAST) count = max(count, (int4)(reg & 31) + 1); };
-      if ((word & 0x7c000000) == 0x14000000 || (word & 0xfe000000) == 0xd6000000 || (word & 0xff000000) == 0xd4000000) break;  // b, bl, br, ret, traps
-      bool moves = (word & 0x1c000000) == 0x10000000 || ((word & 0x0e000000) == 0x0a000000 && (word & 0x1fe00000) != 0x1a400000);
-      bool loads = (word & 0x3e000000) == 0x38000000 && (word >> 22 & 3) != 0 && (word >> 22) != 0x3e2 && (word & 0xffc00000) != 0xf9800000;
-      if (moves || loads || (word & 0xfff00000) == 0xd5300000) sets(word);
-      if ((word & 0x3e400000) == 0x28400000) sets(word), sets(word >> 10);  // ldp
-    }
-    return count;
+  bool is_monitor_call(uintb operation) const {
+    return std::find(monitor_calls.begin(), monitor_calls.end(), operation) != monitor_calls.end();
+  }
+
+  // The instruction at `at`, or 0 where the file has none.
+  uint32_t word(uint64_t at) const {
+    const Section *section = find(at);
+    if (section == nullptr) return 0;
+    const uint1 *bytes = section->data.data() + (at - section->addr);
+    return bytes[0] | bytes[1] << 8 | bytes[2] << 16 | (uint32_t)bytes[3] << 24;
   }
 
   string getArchType() const override { return language; }
@@ -434,16 +425,17 @@ enum : uint4 { OPENS_USER_ACCESS, CLOSES_USER_ACCESS, STACK_CANARY, STACK_CANARY
 class Returning : public PcodeEmit {
   PcodeEmit &out;
   const SectionImage &image;
+  const int4 arguments;
 
  public:
-  Returning(PcodeEmit &o, const SectionImage &i) : out(o), image(i) {}
+  Returning(PcodeEmit &o, const SectionImage &i, int4 count) : out(o), image(i), arguments(count) {}
   void dump(const Address &addr, OpCode opc, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
-    if (opc != CPUI_CALLOTHER || find(image.monitor_calls.begin(), image.monitor_calls.end(), vars[0].offset) == image.monitor_calls.end()) {
+    if (opc != CPUI_CALLOTHER || !image.is_monitor_call(vars[0].offset)) {
       out.dump(addr, opc, outvar, vars, isize);
       return;
     }
     vector<VarnodeData> in(vars, vars + isize);
-    in.insert(in.end(), image.monitor_registers, image.monitor_registers + image.monitor_arguments(addr.getOffset()));
+    in.insert(in.end(), image.monitor_registers, image.monitor_registers + arguments);
     VarnodeData result = image.monitor_registers[0];
     out.dump(addr, opc, &result, in.data(), in.size());
     for (uintb i = 1; i < 4; ++i) {
@@ -451,6 +443,23 @@ class Returning : public PcodeEmit {
       VarnodeData in[] = {{image.constant, image.first_operation + SMCCC_RESULT, 4}, {image.constant, i, 4}};
       out.dump(addr, CPUI_CALLOTHER, &result, in, 2);
     }
+  }
+};
+
+// Which of the registers `x0` to `x7` an instruction reads and which it sets, a bit for each.
+class Touched : public PcodeEmit {
+  const VarnodeData &first;
+
+  uint4 bit(const VarnodeData &place) const {
+    return place.space == first.space && place.offset >= first.offset && place.offset < first.offset + 64 ? 1 << (place.offset - first.offset) / 8 : 0;
+  }
+
+ public:
+  uint4 reads = 0, sets = 0;
+  Touched(const VarnodeData &x0) : first(x0) {}
+  void dump(const Address &, OpCode, VarnodeData *outvar, VarnodeData *vars, int4 isize) override {
+    for (int4 i = 0; i < isize; ++i) reads |= bit(vars[i]) & ~sets;
+    if (outvar != nullptr) sets |= bit(*outvar);
   }
 };
 
@@ -468,11 +477,39 @@ class SectionSleigh : public Sleigh {
 
   int4 oneInstruction(PcodeEmit &emit, const Address &addr) const override {
     if (image.monitor_calls.empty()) return instruction(emit, addr);
-    Returning returning(emit, image);
+    bool calls = (image.word(addr.getOffset()) & 0xffe0001e) == 0xd4000002;  // hvc, smc
+    Returning returning(emit, image, calls ? monitor_arguments(addr) : 0);
     return instruction(returning, addr);
   }
 
  private:
+  // How many registers from `x0` on the code before the `hvc` or `smc` at `call` sets for it, which
+  // are its arguments. The search goes back to where control comes from elsewhere for sure, such as
+  // a call, and not past the function's start. The arguments end before the first register that the
+  // code reads itself after it sets it, other than to branch on it: it only computes with that one.
+  int4 monitor_arguments(const Address &call) const {
+    const int4 FARTHEST = 32;
+    uint4 sets = 0, reads = 0;
+    for (int4 back = 1; back <= FARTHEST && image.current != ~(uint64_t)0 && call.getOffset() >= image.current + 4 * back; ++back) {
+      Address at = call - 4 * back;
+      uint32_t word = image.word(at.getOffset());
+      if ((word & 0x7c000000) == 0x14000000 || (word & 0xfe000000) == 0xd6000000 || (word & 0xff000000) == 0xd4000000) break;  // b, bl, br, ret, traps
+      if ((word & 0x7c000000) == 0x34000000) continue;  // cbz, cbnz, tbz, tbnz
+      Touched touched(image.monitor_registers[0]);
+      try {
+        Sleigh::oneInstruction(touched, at);
+      } catch (const LowlevelError &) {
+        break;
+      }
+      sets |= touched.sets;
+      reads |= touched.reads & ~sets;
+    }
+    uint4 scratch = sets & reads, arguments = sets & ((scratch & -scratch) - 1);
+    int4 count = 0;
+    while (arguments >> count != 0) ++count;
+    return count;
+  }
+
   int4 instruction(PcodeEmit &emit, const Address &addr) const {
     uintb at = addr.getOffset();
     if (image.hidden(at)) throw BadDataError("The instruction is the entry of another function");
@@ -780,6 +817,7 @@ class SectionArchitecture : public SleighArchitecture {
     return image->folds && image->atomic_loads.count(op->getAddr().getOffset()) != 0;
   }
   bool runsOtherCode(const PcodeOp *op) const override {
+    if (image->is_monitor_call(op->getIn(0)->getOffset())) return true;
     uintb operation = op->getIn(0)->getOffset() - image->first_operation;
     return image->folds && operation >= STACK_CANARY_CHECK && operation <= UBSAN_TRAP;
   }

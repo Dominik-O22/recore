@@ -408,6 +408,30 @@
 	ret
 	.size hypercall, . - hypercall
 
+	// `x4` only helps to compute `x1`, and `x5` holds something for later.
+	function hypercall_after_scratch
+	ldr	x4, [x0, #8]
+	mov	w5, #99
+	add	x1, x4, #16
+	mov	w0, #27
+	hvc	#0
+	str	w5, [x4]
+	ret
+	.size hypercall_after_scratch, . - hypercall_after_scratch
+
+	// The hypervisor writes its answer to a buffer.
+	function hypercall_with_buffer
+	sub	sp, sp, #16
+	mov	w9, #5
+	str	w9, [sp, #8]
+	add	x1, sp, #8
+	mov	w0, #27
+	hvc	#0
+	ldr	w0, [sp, #8]
+	add	sp, sp, #16
+	ret
+	.size hypercall_with_buffer, . - hypercall_with_buffer
+
 	// Like `queued_spin_lock` of a global.
 	function lock_global
 	adrp	x8, users

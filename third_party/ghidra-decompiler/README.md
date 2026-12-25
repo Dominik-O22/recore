@@ -101,7 +101,8 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `crates/decomp` folds the check of a stack canary, with its call to `__stack_chk_fail`, into one
   `CALLOTHER`, and a trap, such as that of a kernel's `BUG()` or `WARN()`, into another. As a call
   does, each may read the globals and the variables on the stack whose address is taken, by an
-  `INDIRECT` there. Without it the engine removes the stores that only that code can read. After
+  `INDIRECT` there. Without it the engine removes the stores that only that code can read. An
+  `hvc` and an `smc` count as such code too, since the other side may read and write memory. After
   an operation that never returns, `FlowInfo::xrefControlFlow` ends the path, as it does after
   such a call. The two virtual methods say no in the engine. `UserOpManage::registerOp` in
   `cpp/userop.hh` is public, so that `crates/decomp` can give the canary a type. Marked with

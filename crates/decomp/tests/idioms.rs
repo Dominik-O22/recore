@@ -191,6 +191,14 @@ fn a_hypercall_takes_its_arguments_and_gives_its_results() {
     let c = decompiled("hypercall");
     let body = ["iVar1 = CallHyperVisor(0,0x1b,0);", "uVar2 = smccc_result(1);", "if (iVar1 == 0) {", "return uVar2;", "}", "return 0xffffffffffffffea;", "}"];
     assert_eq!(c[4..], body);
+    let c = decompiled("hypercall_after_scratch");
+    assert!(says(&c, "CallHyperVisor(0,0x1b,&param_1->field_0x8->field_0x10);"), "{c:#?}");
+}
+
+#[test]
+fn a_hypercall_may_read_and_write_a_buffer() {
+    let c = decompiled("hypercall_with_buffer");
+    assert!(says(&c, "auStack_8[0] = 5;") && says(&c, "return auStack_8[0];"), "{c:#?}");
 }
 
 #[test]
