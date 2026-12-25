@@ -480,7 +480,7 @@ pub fn score(out_dir: &Path, debug_dir: &Path, base: Option<&Path>, list: &List)
 
 /// Prints how many accesses moved from each class in the run in `base_dir` to each other in the
 /// one in `head_dir`, whose binaries are `head`. Leaves out functions that in either run reached the
-/// time limit or came after a lost worker, which depends on the load. Fails when more functions
+/// time limit or went without a callee, which depends on the load. Fails when more functions
 /// failed, and otherwise with exit status [`LOSSES_ONLY`] when fewer accesses are right or more are
 /// wrong, each a `Worse:` line as [`crate::params::against`] prints them.
 fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) -> Result<()> {
@@ -507,7 +507,7 @@ fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, head: &[Scored]) 
         }
     }
     let total = |class: Class| -> (usize, usize) { (moved[class as usize].iter().sum(), moved.iter().map(|to| to[class as usize]).sum()) };
-    println!("{} accesses with a candidate compared, {left_out} left out in functions that timed out or came after a lost worker", moved.iter().flatten().sum::<usize>());
+    println!("{} accesses with a candidate compared, {left_out} left out in functions that timed out or went without a callee", moved.iter().flatten().sum::<usize>());
     for (class, name) in CLASSES {
         let (from, to) = total(class);
         println!("  {name:<27} {from:>7} -> {to:>7} ({:+})", to as i64 - from as i64);

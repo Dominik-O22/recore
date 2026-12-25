@@ -520,10 +520,10 @@ fn hung(base: &BinaryReport, head: &BinaryReport) -> Vec<u64> {
 /// The [`MEASURES`] of `base` and of `head`, two runs of the same functions of one binary, and
 /// how many functions have their parameters' types scored in both, how many uses of a global,
 /// and how many functions each run left out of every count for the load: those that reached
-/// the time limit, and those whose worker had lost a child the other run's had not.
+/// the time limit, and those decompiled without a callee that the other run had learned.
 fn counted(base: &BinaryReport, head: &BinaryReport, debug: &DebugInfo, typed: &Typed) -> (Units, [usize; 4]) {
-    // Neither a function that timed out nor one decompiled after a timeout lost its worker what
-    // the other run's still knew: either depends on the load, not on the change.
+    // Neither a function that timed out nor one decompiled without a callee that timed out as the other
+    // run learned it: either depends on the load, not on the change.
     let by_address = |report: &'_ BinaryReport| -> BTreeMap<u64, usize> { report.functions.iter().enumerate().map(|(index, r)| (r.addr, index)).collect() };
     let (base_index, head_index) = (by_address(base), by_address(head));
     let unlike: BTreeSet<u64> = base.functions.iter().filter(|r| head_index.get(&r.addr).is_some_and(|&index| !alike(r, &head.functions[index]))).map(|r| r.addr).collect();
@@ -577,7 +577,7 @@ fn counted(base: &BinaryReport, head: &BinaryReport, debug: &DebugInfo, typed: &
         units[0].push(Unit { function, base: params(base_params), head: params(head_params) });
         units[1].push(Unit { function, base: returns(base_returns), head: returns(head_returns) });
     }
-    // One whose workers lost different children counts for the run that lost one the other did not.
+    // One decompiled without different callees counts for the run that lacked one the other did not.
     let left_out = |report: &BinaryReport, other: &BinaryReport, index: &BTreeMap<u64, usize>| {
         let lost_more = |r: &FunctionRecord| index.get(&r.addr).is_some_and(|&index| r.without.iter().any(|addr| !other.functions[index].without.contains(addr)));
         report.functions.iter().filter(|r| r.status == Status::Timeout || (r.status == Status::Ok && lost_more(r))).count()
@@ -657,12 +657,11 @@ pub fn against(base_dir: &Path, head_dir: &Path, debug_dir: &Path, jobs: usize) 
     // A base from before shapes were recorded has none, and then no type count can move.
     let both = |index: usize| binaries.iter().map(|binary| binary.2[index]).sum::<usize>();
     println!("  parameter types compared in {} functions, global types in {} uses", both(0), both(1));
-    // A head that hangs on a callee leaves the rest of the shard out of the comparison, and a slower
-    // one more functions at the time limit, so many more left out here than in the base can hide
-    // what changed. One timeout leaves out up to a shard of 25, which has come to 1% of a corpus by
-    // the load alone. So a sample can pass with a callee outside it that hangs. A whole run has few
-    // outside it, those the debug file does not list.
-    let left_out = format!("for a timeout or after a lost worker, {} in the base and {} here", both(2), both(3));
+    // A head that hangs on a callee leaves its callers out of the comparison, and a slower one more
+    // functions at the time limit, so many more left out here than in the base can hide what changed.
+    // So a sample can pass with a callee outside it that hangs. A whole run has few outside it, those
+    // the debug file does not list.
+    let left_out = format!("for a timeout or for want of a callee, {} in the base and {} here", both(2), both(3));
     if both(2) + both(3) > 0 {
         println!("  left out {left_out}");
     }

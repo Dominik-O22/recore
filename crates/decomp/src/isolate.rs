@@ -1195,9 +1195,10 @@ pub struct Worker {
     command: Box<dyn Fn() -> Command + Send>,
     options: Options,
     process: Option<Process>,
-    /// The functions that took a child down as it learned them, with the time each had. They are not
-    /// learned again ahead of their callers in no more time than that. One that crashed never is.
-    avoid: HashMap<u64, Duration>,
+    /// What took a child down as it was learned, with the time it had, or all time there is if it
+    /// crashed. It is not learned again until there is more, or the function decompiles after all:
+    /// see [`Worker::give_another_chance`].
+    avoid: HashMap<Learned, Duration>,
     /// See [`FunctionRecord::without`], for the function asked for last.
     without: BTreeSet<u64>,
     /// The functions that crashed a child since the last record: see [`FunctionRecord::crashed`].
@@ -1286,6 +1287,8 @@ impl Worker {
             if knows && failure.status != Status::Timeout && !self.out_of_time() {
                 result = self.ask(request(addr), timeout);
             }
+        } else {
+            self.give_another_chance(|learned, _| learned.function == addr);
         }
         let (record, c_text) = match result {
             Ok(Event::Done { record, c_text }) => (*record, c_text),
@@ -1300,19 +1303,30 @@ impl Worker {
         (FunctionRecord { without, crashed: std::mem::take(&mut self.crashed), ..record }, c_text)
     }
 
+    /// Stops avoiding what `fits`, given with the time it had. The child may have learned others
+    /// without it, which the next one learns again.
+    fn give_another_chance(&mut self, fits: impl Fn(Learned, Duration) -> bool) {
+        let avoided = self.avoid.len();
+        self.avoid.retain(|&learned, &mut had| !fits(learned, had));
+        if self.avoid.len() < avoided {
+            self.process = None;
+        }
+    }
+
     /// With [`Options::callees_first`], has the child learn each function that the one at `addr` is
     /// decompiled knowing, within `timeout` each. Returns whether there are any. One that takes the
-    /// child down is left out from then on, and the next child learns the others again.
+    /// child down is left out, and the next child learns the others again.
     fn callees_first(&mut self, addr: u64, timeout: Duration) -> bool {
         self.callees_left = 0;
         self.without.clear();
         if !self.options.callees_first {
             return false;
         }
+        self.give_another_chance(|_, had| had < timeout);
         'child: loop {
             let Ok(Event::Callees { wanted: mut callees, knows }) = self.ask(Request::Callees(addr), timeout) else { return false };
             callees.retain(|callee| {
-                let avoided = self.avoid.get(&callee.function).is_some_and(|&had| timeout <= had);
+                let avoided = self.avoid.contains_key(callee);
                 if avoided {
                     self.without.insert(callee.function);
                 }
@@ -1325,7 +1339,7 @@ impl Worker {
                 }
                 if let Err(failure) = self.ask(Request::Parameters(callee), timeout) {
                     let had = if failure.status == Status::Timeout { timeout } else { Duration::MAX };
-                    self.avoid.entry(callee.function).and_modify(|longest| *longest = had.max(*longest)).or_insert(had);
+                    self.avoid.insert(callee, had);
                     continue 'child;
                 }
             }

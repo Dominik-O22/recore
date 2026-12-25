@@ -240,9 +240,8 @@ analyze() {
 # the base's, scores it, and compares the two over the functions both decompiled in time. Shards
 # of 25 split the largest binaries over several processes. A raw kernel is decompiled whole. Its
 # functions come from the debug file too, so that a function the analysis finds or loses moves no
-# other to another shard, where its C can differ. Loading a kernel takes seconds, so its shards are
-# large, and one function at the limit leaves thousands out of the comparison. The slowest takes 8 s,
-# and other load was measured to make one take 5 times as long.
+# other to another shard. Loading a kernel takes seconds, so its shards are large. The slowest function
+# takes 8 s, and other load was measured to make one take 5 times as long.
 signatures() {
   local in="$1" sample=(--debug-dir "$1/debug" --jobs "$CORES") scores=("params --jobs 4") which=--sample score
   if [[ "$corpus" == corpus-kernel-*-raw ]]; then

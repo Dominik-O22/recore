@@ -5021,7 +5021,10 @@ int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *stora
   bool inlined = false;
   session->learning = learn >= 0;
   session->as = {addr, learn};
-  if (session->learning) session->asked.erase(session->as);
+  if (session->learning) {
+    session->asked.erase(session->as);
+    session->learned.erase(session->as);
+  }
   session->settled = false;
   session->result_from_callers = false;
   session->arch->result_at = Address();

@@ -57,7 +57,8 @@ fn a_dying_child_is_reported_as_a_crash() {
 }
 
 /// A function is decompiled knowing what its callees take, so the child that takes over from a lost one
-/// learns them again, but not the one that hung.
+/// learns them again, but not the one that hung. With more time that one gets another chance, in a new
+/// child, since what the last one learned may have gone without it.
 #[test]
 fn a_new_child_learns_the_callees_the_lost_one_knew() {
     let asked = std::env::temp_dir().join(format!("recore-learn-again-{}", std::process::id()));
@@ -69,7 +70,10 @@ fn a_new_child_learns_the_callees_the_lost_one_knew() {
         echo "$line" >> "$0"
         case "$line" in
             *Callees*) echo '{"Callees":{"wanted":[{"function":2,"depth":0},{"function":3,"depth":0},{"function":4,"depth":0}],"knows":true}}' ;;
-            *:3,*) exec sleep 600 ;;
+            *:3,*) [ -e "$0.works" ] || exec sleep 600 ;;
+        esac
+        case "$line" in
+            *Callees*) ;;
             *) printf '{"Done":{"record":%s,"c_text":null}}\n' "$1" ;;
         esac; done"#;
     let log = asked.clone();
@@ -82,11 +86,19 @@ fn a_new_child_learns_the_callees_the_lost_one_knew() {
     let (record, _) = worker.decompile(1, Duration::from_secs(2));
     assert_eq!((record.status, record.without), (Status::Ok, vec![3]));
 
+    let works = asked.with_extension("works");
+    std::fs::write(&works, "").unwrap();
+    assert_eq!(worker.decompile(1, Duration::from_secs(2)).0.without, [3]);
+    assert_eq!(worker.decompile(1, Duration::from_secs(4)).0.without, [0u64; 0]);
+
     let requests = std::fs::read_to_string(&asked).unwrap();
     std::fs::remove_file(&asked).unwrap();
+    std::fs::remove_file(&works).unwrap();
     let learns = |function: u64| format!(r#"{{"Parameters":{{"function":{function},"depth":0}}}}"#);
     let callees = r#"{"Callees":1}"#.to_string();
-    let expected = ["start".into(), callees.clone(), learns(2), learns(3), "start".into(), callees, learns(2), learns(4), r#"{"Decompile":1}"#.into()];
+    let decompile = r#"{"Decompile":1}"#.to_string();
+    let (start, short) = ("start".to_string(), [callees.clone(), learns(2), learns(4), decompile.clone()]);
+    let expected = [&[start.clone(), callees.clone(), learns(2), learns(3), start.clone()], &short[..], &short, &[start, callees, learns(2), learns(3), learns(4), decompile]].concat();
     assert_eq!(requests.lines().collect::<Vec<_>>(), expected);
 }
 
