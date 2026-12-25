@@ -354,6 +354,11 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
+    fn same(a: u128, b: u128, width: usize) -> bool {
+        a == b || float(a, width).is_nan() && float(b, width).is_nan()
+    }
+
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn sse_floats_match_the_processor() {
         if !is_x86_feature_detected!("sse4.1") {
@@ -403,8 +408,11 @@ mod tests {
                 double("blendpd", $imm, _mm_blend_pd::<{ $imm & 3 }>(pd(c), pd(d)));
                 single("insertps", $imm, _mm_insert_ps::<$imm>(ps(a), ps(b)));
                 assert_eq!(run("extractps", a, $imm, 0), _mm_extract_ps::<{ $imm & 3 }>(ps(a)) as u32 as u128);
-                single("dpps", $imm, _mm_dp_ps::<$imm>(ps(a), ps(b)));
-                double("dppd", $imm, _mm_dp_pd::<$imm>(pd(c), pd(d)));
+                // Processors differ in which of several NaNs a sum of products gives.
+                let (ours, theirs) = (run("dpps", a, b, $imm), unsafe { std::mem::transmute::<__m128, u128>(_mm_dp_ps::<$imm>(ps(a), ps(b))) });
+                assert!((0..4).all(|lane| same(lane_of(ours, 4, lane), lane_of(theirs, 4, lane), 4)), "dpps {} of {a:#x} and {b:#x}: {ours:#x} for {theirs:#x}", $imm);
+                let (ours, theirs) = (run("dppd", c, d, $imm), unsafe { std::mem::transmute::<__m128d, u128>(_mm_dp_pd::<$imm>(pd(c), pd(d))) });
+                assert!((0..2).all(|lane| same(lane_of(ours, 8, lane), lane_of(theirs, 8, lane), 8)), "dppd {} of {c:#x} and {d:#x}: {ours:#x} for {theirs:#x}", $imm);
             )*};
         }
         by_immediate!(0x00, 0x1b, 0x4e, 0x71, 0x7f, 0x93, 0xa5, 0xd8, 0xe4, 0xff);
