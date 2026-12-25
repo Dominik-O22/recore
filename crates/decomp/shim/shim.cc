@@ -45,6 +45,14 @@ const uint32_t RD_KIND_FLOAT = 2;
 const uint32_t RD_KIND_POINTER = 3;
 const uint32_t RD_KIND_AGGREGATE = 4;  // a struct, union or array by value
 
+// What was learned of the function at `function` by decompiling it for its callers. `depth` tells apart
+// what was learned of it knowing different things of others.
+struct RdLearned {
+  uint64_t function;
+  int depth;
+  bool operator<(const RdLearned &other) const { return tie(function, depth) < tie(other.function, other.depth); }
+};
+
 struct RdParam {
   const char *type_name;
   const char *storage;  // register name, or "<space>:<offset>"
@@ -164,6 +172,9 @@ struct RdEvidence {
 // or some it can.
 enum { RD_NO_OTHERS = 0, RD_OTHERS_UNSEEN = 1, RD_OTHERS_SEEN = 2 };
 struct RdPlan {
+  // Types to rename before the new ones are defined, each with its new name.
+  const char *const *retired;
+  size_t retired_count;
   const char *xml;
   const char *const *names;
   const char *const *recovered;
@@ -581,6 +592,16 @@ class LazyScope : public ScopeInternal {
   set<pair<string, Address>> pending_names;
   // What was said of pending functions, done to each as it is declared.
   multimap<Address, std::function<void(Funcdata &)>> facts;
+  // The symbols one decompilation put here with a type it only inferred, while it runs.
+  set<Symbol *> guesses;
+  bool guessing = false;
+  // The functions the last decompilation found by address.
+  mutable vector<uint64_t> looked_up;
+
+  void addSymbolInternal(Symbol *sym) override {
+    ScopeInternal::addSymbolInternal(sym);
+    if (guessing && !sym->isTypeLocked()) guesses.insert(sym);
+  }
 
   // Declares the pending function at `at`, which must be one.
   void declare_one(map<Address, Pending>::iterator at) {
@@ -644,6 +665,24 @@ class LazyScope : public ScopeInternal {
  public:
   explicit LazyScope(Architecture *g) : ScopeInternal(0, "", g) {}
 
+  void removeSymbol(Symbol *symbol) override {
+    guesses.erase(symbol);
+    ScopeInternal::removeSymbol(symbol);
+  }
+
+  // The engine names each global a function uses and gives it the type and size it has there, and
+  // the next function that uses the global then takes both as declared. So what a decompilation
+  // adds between `guess` and `forget_guesses` goes with it, and each function finds its own.
+  void guess() {
+    guessing = true;
+    looked_up.clear();
+  }
+  void forget_guesses() {
+    guessing = false;
+    for (Symbol *symbol : set<Symbol *>(std::move(guesses))) ScopeInternal::removeSymbol(symbol);
+    guesses.clear();
+  }
+
   // Does `fact` to the function at `addr` as it is declared, and says so, if it is pending.
   bool when_declared(const Address &addr, std::function<void(Funcdata &)> &fact) {
     if (pending.count(addr) == 0) return false;
@@ -686,8 +725,11 @@ class LazyScope : public ScopeInternal {
   }
   Funcdata *findFunction(const Address &addr) const override {
     declare_range(addr, 1);
-    return ScopeInternal::findFunction(addr);
+    Funcdata *fd = ScopeInternal::findFunction(addr);
+    if (guessing && fd != nullptr) looked_up.push_back(fd->getAddress().getOffset());
+    return fd;
   }
+  const vector<uint64_t> &found() const { return looked_up; }
   // The nearest symbol wholly before `addr`, or starting after it, may be a pending function:
   // the nearest of those is declared, which the search then finds unless a symbol lies nearer.
   MapEntry *findSymbolBefore(const Address &addr, const Address &usepoint) const override {
@@ -947,6 +989,9 @@ class SectionArchitecture : public SleighArchitecture {
   // ~SleighArchitecture forgets the translator instead of freeing it, so the session does.
   const Translate *translator() const { return translate; }
 
+  // Takes back what the instructions decoded so far said of how the ones after them decode.
+  void forget_context() const { static_cast<const SectionSleigh *>(translate)->forgetContext(); }
+
   // The addresses of the text of Go's strings, from the first to the one after the last.
   pair<uintb, uintb> go_strings;
 
@@ -1047,6 +1092,18 @@ bool guarded(char *err, size_t errlen, F body) {
 
 }  // namespace
 
+// What the code after the calls to a function may show of the result it leaves in a register.
+enum class Shows {
+  READ,               // some call's result is read
+  UNREAD,             // none is, and recore sees every call
+  UNREAD_WHERE_SEEN,  // none is that recore sees
+};
+struct Question {
+  VarnodeData result;
+  int4 enough;
+  Shows shows;
+};
+
 struct RdSession {
   ostringstream messages;  // warnings the engine prints while loading specs
   DocumentStorage store;   // parsed .pspec/.cspec; the architecture keeps pointers into it
@@ -1065,7 +1122,8 @@ struct RdSession {
   // Whether the C names the arguments of a call: see `argument_names`.
   bool name_arguments = true;
   bool want_members = false;
-  set<uint64_t> kept;  // functions whose prototype this session locked
+  // Functions whose learned prototypes hold parameters that were recovered, not declared.
+  set<uint64_t> kept;
   // Functions rd_takes_variable_arguments named: those of the program that take a format and
   // the arguments it asks for.
   set<uint64_t> saves_arguments;
@@ -1078,32 +1136,36 @@ struct RdSession {
   set<pair<uint64_t, uint64_t>> format_calls;
   // Names given to variables, per function: the variable's place and its name.
   map<uint64_t, vector<pair<string, string>>> local_names;
-  // Where and as what each function decompiled so far returns its value, if it returns one.
-  map<uint64_t, ParameterPieces> outputs;
+  // Where and as what each function learned so far returns its value, if it returns one.
+  map<RdLearned, ParameterPieces> outputs;
   // Functions the debug information says return a value and not of what size.
   set<uint64_t> returns_value;
   // The parameters debug information gives no more than room for, by function and index, each with
   // a number for its type: see `narrow_parameters`.
   map<uint64_t, map<int4, uint64_t>> open_parameters;
-  // Functions whose result rd_returns_like settled, until they are next decompiled.
-  set<uint64_t> returns_like;
-  // Functions whose result rd_returns_like has locked.
-  set<uint64_t> settled;
-  // Functions decompiled without their callers that return nothing where those ignore the result,
-  // each with the `hardly` that `callers_ignore` was asked with.
-  map<uint64_t, bool> left_to_callers;
+  // The function rd_returns_like named last, and what it returns.
+  pair<uint64_t, ParameterPieces> returns_like = {0, {Address(), nullptr, 0}};
+  // Whether the function being decompiled returns that, as far as is known.
+  bool settled = false;
+  // Whether the decompilation under way is for the function's callers: see rd_decompile.
+  bool learning = false;
+  // As what: its address and a depth.
+  RdLearned as = {0, 0};
+  // The prototypes learned of functions, for the callers that rd_see lets see them.
+  map<RdLearned, FuncProto> learned;
+  // Those of them that a decompilation sees.
+  vector<RdLearned> seen;
+  // What learning a function would have asked its callers.
+  map<RdLearned, vector<Question>> asked;
   // The function rd_callers named and the calls to it it gave, for its next decompilation, and
   // what other calls there may be: RD_NO_OTHERS, RD_OTHERS_UNSEEN or RD_OTHERS_SEEN.
   pair<uint64_t, vector<uint64_t>> callers;
   int other_callers = RD_OTHERS_SEEN;
-  // How many bytes of a result register, by its offset, the callers of each function read, of those
-  // whose callers were read: see `bytes_callers_read`.
-  map<pair<uint64_t, uintb>, int4> read_by_callers;
+  // How many bytes of a result register the callers of a function read, of those whose callers were
+  // read, by the function, the register's offset and how many were enough: see `bytes_callers_read`.
+  map<tuple<uint64_t, uintb, int4>, int4> read_by_callers;
   // Whether the function being decompiled returns what its callers read, not what its code shows.
   bool result_from_callers = false;
-  // The result the function being decompiled passes on, by its code, where its callers show that it
-  // returns nothing. Its type is null where they do not.
-  ParameterPieces ignored_result = {Address(), nullptr, 0};
   // The registers rd_keep_registers named for each function.
   map<uint64_t, vector<VarnodeData>> kept_registers;
   // recore's side of struct recovery, which plans the structs: see rd_set_struct_hooks.
@@ -2254,6 +2316,7 @@ int rd_set_context(RdSession *session, const char *name, uint64_t start, uint64_
                    size_t errlen) {
   return guarded(err, errlen, [&] {
     Address to = end == 0 ? Address() : session->address(end);
+    session->arch->forget_context();
     session->arch->context->setVariableRegion(name, session->address(start), to, value);
   });
 }
@@ -2582,27 +2645,30 @@ static ParameterPieces stored_in(Architecture *arch, const string &place) {
   return piece;
 }
 
+// Says that the function of the prototype `proto` takes its arguments and leaves its result at
+// `storage`: see rd_set_storage.
+static void set_storage(RdSession *session, FuncProto &proto, const char *storage) {
+  Architecture *arch = session->arch;
+  string text(storage);
+  size_t open = text.find('('), close = text.rfind(')');
+  if (open == string::npos || close == string::npos) throw LowlevelError("storage is `result(arguments)`: " + text);
+  string result = text.substr(0, open);
+  if (result != "void" && result != "?") proto.setOutput(stored_in(arch, result));
+  istringstream arguments(text.substr(open + 1, close - open - 1));
+  proto.clearInput();
+  int4 count = 0;
+  for (string place; getline(arguments, place, ',');) proto.setParam(count++, "", stored_in(arch, place));
+  proto.setInputLock(true);
+  // With `?` what is known of the result stays as it is.
+  if (result != "?") proto.setOutputLock(true);
+  proto.setModelLock(true);
+}
+
 // Says where the function at `addr` takes its arguments and leaves its result, for one that
 // keeps to no calling convention: `storage` is `ACC(R3:R2:R1,DPTR)` for a result in ACC and
 // two arguments, `void(...)` for no result, and `?(...)` to leave the result to be found.
 int rd_set_storage(RdSession *session, uint64_t addr, const char *storage, char *err, size_t errlen) {
-  return guarded(err, errlen, [&] {
-    Architecture *arch = session->arch;
-    string text(storage);
-    size_t open = text.find('('), close = text.rfind(')');
-    if (open == string::npos || close == string::npos) throw LowlevelError("storage is `result(arguments)`: " + text);
-    FuncProto &proto = session->function(addr)->getFuncProto();
-    string result = text.substr(0, open);
-    if (result != "void" && result != "?") proto.setOutput(stored_in(arch, result));
-    istringstream arguments(text.substr(open + 1, close - open - 1));
-    proto.clearInput();
-    int4 count = 0;
-    for (string place; getline(arguments, place, ',');) proto.setParam(count++, "", stored_in(arch, place));
-    proto.setInputLock(true);
-    // With `?` what is known of the result stays as it is.
-    if (result != "?") proto.setOutputLock(true);
-    proto.setModelLock(true);
-  });
+  return guarded(err, errlen, [&] { set_storage(session, session->function(addr)->getFuncProto(), storage); });
 }
 
 // Says that the function at `addr` leaves the registers named in `kept`, separated by commas,
@@ -2764,16 +2830,12 @@ static void lock_output(FuncProto &proto, const ParameterPieces &piece) {
   proto.setModelLock(model_locked);
 }
 
-// Whether rd_returns_like gave the function its result, and no declaration has since.
-static bool settled_here(const RdSession *session, uint64_t function, const FuncProto &proto) {
-  return session->settled.count(function) != 0 && (!proto.isInputLocked() || session->kept.count(function) != 0);
-}
-
 // Declares that the function at `function` returns what the function at `callee` returns, as it
 // does when it ends by jumping there: the engine sees a call followed by a return and does not
-// connect the two. `callee` must have been decompiled by this session, or be an import with a
-// declared prototype if `import_slot` is set, in which case `callee` is the slot. Answers 1 if
-// the callee returns a value, which `function` then returns too, and 0 if it does not.
+// connect the two. That holds until this or rd_see is called again. `callee` must be a function
+// that rd_see let be seen, or an import with a declared prototype if `import_slot` is set, in which case
+// `callee` is the slot. Answers 1 if the callee returns a value, which `function` then returns too,
+// and 0 if it does not.
 int rd_returns_like(RdSession *session, uint64_t function, uint64_t callee, int import_slot, char *err,
                     size_t errlen) {
   bool returns = false;
@@ -2788,19 +2850,17 @@ int rd_returns_like(RdSession *session, uint64_t function, uint64_t callee, int 
       piece.type = proto.getOutputType();
       piece.flags = 0;
     } else {
-      auto found = session->outputs.find(callee);
+      auto seen = find_if(session->seen.begin(), session->seen.end(), [&](const RdLearned &learned) { return learned.function == callee; });
+      if (seen == session->seen.end()) return;
+      auto found = session->outputs.find(*seen);
       if (found == session->outputs.end()) return;
       // A call fixup stands in for the callee, and what the function returns shows in that.
       if (session->function(callee)->getFuncProto().getInjectId() >= 0) return;
       piece = found->second;
     }
-    Funcdata *fd = session->function(function);
-    // The caller or an edit has said what it returns. What `drop_leftover` said depends on what was
-    // known of the callers then.
-    if (fd->getFuncProto().isOutputLocked() && !settled_here(session, function, fd->getFuncProto())) return;
-    lock_output(fd->getFuncProto(), piece);
-    session->returns_like.insert(function);
-    session->settled.insert(function);
+    // The caller or an edit has said what it returns.
+    if (session->function(function)->getFuncProto().isOutputLocked()) return;
+    session->returns_like = {function, piece};
     returns = true;
   });
   return ok && returns;
@@ -3091,7 +3151,7 @@ static int4 bytes_read_after(RdSession *session, uint64_t call, const VarnodeDat
 // none for the function. Reading stops once a caller reads `enough`. Each function's callers are read
 // once a session.
 static int4 bytes_callers_read(RdSession *session, uint64_t function, const VarnodeData &result, int4 enough) {
-  auto known = session->read_by_callers.find({function, result.offset});
+  auto known = session->read_by_callers.find({function, result.offset, enough});
   if (known != session->read_by_callers.end()) return known->second;
   if (session->callers.first != function) return UNDECIDED;
   // The callers' code is read whole, as it is outside a decompilation: see SectionImage::hidden.
@@ -3107,8 +3167,25 @@ static int4 bytes_callers_read(RdSession *session, uint64_t function, const Varn
   }
   if (bytes == 0) bytes = none;
   session->image->current = current;
-  session->read_by_callers[{function, result.offset}] = bytes;
+  session->read_by_callers[{function, result.offset, enough}] = bytes;
   return bytes;
+}
+
+// Whether the callers of `function` show that of what it leaves in the register `result`, reading on
+// until one reads `enough` bytes. A function learned for its callers does not depend on them, so that
+// asks nothing and notes the question: see rd_callers_decide. Without callers none is answered yes.
+static bool callers_show(RdSession *session, uint64_t function, const VarnodeData &result, int4 enough, Shows shows) {
+  if (session->learning) {
+    session->asked[session->as].push_back({result, enough, shows});
+    return false;
+  }
+  int4 read = bytes_callers_read(session, function, result, enough);
+  switch (shows) {
+    case Shows::READ: return read > 0;
+    case Shows::UNREAD: return read == 0;
+    case Shows::UNREAD_WHERE_SEEN: return read == 0 || read == OTHERS_UNSEEN;
+  }
+  return false;
 }
 
 // The register the default convention returns a pointer-sized integer in, or a double, and in `whole`
@@ -3362,7 +3439,7 @@ static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) 
     if (trial.getAddress() == Address(upper.space, upper.offset)) high = &trial;
   }
   if (high == nullptr || bytes_returned(fd, *high, true) != 0) return;
-  if (bytes_callers_read(session, session->offset(fd.getAddress()), upper, 1) > 0) return;
+  if (callers_show(session, session->offset(fd.getAddress()), upper, 1, Shows::READ)) return;
   bool both = low != nullptr && bytes_returned(fd, *low, false) == 0;
   for (auto op = fd.beginOp(CPUI_RETURN); both && op != fd.endOp(CPUI_RETURN); ++op) {
     set<const Varnode *> seen;
@@ -3379,7 +3456,7 @@ static void drop_cleared(RdSession *session, Funcdata &fd, ParamActive &active) 
     ParamTrial &trial(active.getTrial(i));
     if (trial.getAddress() != Address(number.space, number.offset)) continue;
     bool cleared = bytes_returned(fd, trial, false) == 0;
-    if (cleared && !both && bytes_callers_read(session, session->offset(fd.getAddress()), number, 1) > 0) return;
+    if (cleared && !both && callers_show(session, session->offset(fd.getAddress()), number, 1, Shows::READ)) return;
     if (cleared || bytes_returned(fd, trial, true) == 0 || may_be_as_entered(fd, trial)) trial.markInactive();
     // Code that clears it and not the integer register nearly always returns what that holds, be it
     // a callee's result: 389 of 408 such functions of OpenSSH do. The others only call one that sets
@@ -3468,16 +3545,6 @@ static int4 returned(const RdSession *session, const Funcdata &fd, const Address
   return found;
 }
 
-// Whether the callers of `function` show that it returns nothing. It ends in a call whose result is
-// left in the register at `result`, whether it returns that or not. `hardly` says that hardly any
-// function returns such a result. Then it is enough that no call recore sees may read it. Any other
-// is one that nothing reads only where recore sees every call.
-static bool callers_ignore(RdSession *session, uint64_t function, const VarnodeData &result, bool hardly) {
-  int4 read = bytes_callers_read(session, function, result, 1);
-  if (session->read_by_callers.count({function, result.offset}) == 0) session->left_to_callers[function] = hardly;
-  return read == 0 || (hardly && read == OTHERS_UNSEEN);
-}
-
 // A function that ends by jumping to another leaves that one's result in the register, whether it
 // returns it or nothing: see rd_returns_like. It returns nothing where its callers ignore what it
 // could return, and that is
@@ -3494,15 +3561,14 @@ static void drop_leftover(RdSession *session, Funcdata &fd) {
   FuncProto &proto = fd.getFuncProto();
   VarnodeData result;
   bool whole;
-  if (!settled_here(session, function, proto) || !proto.isOutputLocked() || proto.getOutputType()->getMetatype() == TYPE_VOID) return;
+  if (!session->settled || !proto.isOutputLocked() || proto.getOutputType()->getMetatype() == TYPE_VOID) return;
   if (!result_register(session->arch, TYPE_INT, result, whole) || proto.getOutput()->getAddress() != Address(result.space, result.offset)) return;
   int4 found = returned(session, fd, proto.getOutput()->getAddress());
   bool entered = (found & AS_ENTERED) != 0;
   bool hardly = (entered && !whole) || ((found & PRINTED) != 0 && (found & ~(PRINTED | AS_ENTERED)) == 0);
   bool pointer = proto.getOutputType()->getMetatype() == TYPE_PTR;
   bool unread = entered ? !pointer : (found & (PRINTED | DECLARED_INT)) != 0 && (found & (OTHER_RESULT | CONSTANT)) == 0;
-  if ((!hardly && !unread) || !callers_ignore(session, function, result, hardly)) return;
-  session->ignored_result = {proto.getOutput()->getAddress(), proto.getOutputType(), 0};
+  if ((!hardly && !unread) || !callers_show(session, function, result, 1, hardly ? Shows::UNREAD_WHERE_SEEN : Shows::UNREAD)) return;
   for (auto op = fd.beginOp(CPUI_RETURN); op != fd.endOp(CPUI_RETURN); ++op)
     while (!(*op)->isDead() && (*op)->numInput() > 1) fd.opRemoveInput(*op, (*op)->numInput() - 1);
   lock_output(proto, {Address(), session->arch->types->getTypeVoid(), 0});
@@ -3619,9 +3685,10 @@ static bool returns_in_register(RdSession *session, Funcdata &fd, ParamActive &a
   uint64_t entry = session->offset(fd.getAddress());
   bool declared = session->returns_value.count(entry) != 0;
   if (returns && !declared && leaves_as_found(fd, active, index)) return false;
-  int4 bytes = bytes_callers_read(session, entry, result, whole ? 1 : (int4)result.size);
-  if (bytes <= 0 && declared) bytes = result.size;
-  if (bytes <= 0) return false;
+  int4 enough = whole ? 1 : (int4)result.size;
+  bool read = callers_show(session, entry, result, enough, Shows::READ);
+  if (!read && !declared) return false;
+  int4 bytes = read ? bytes_callers_read(session, entry, result, enough) : result.size;
   if (whole || (kind == TYPE_FLOAT && bytes != 4)) bytes = result.size;
   Address low(result.space, big ? result.offset + result.size - bytes : result.offset);
   session->result_from_callers = true;
@@ -3670,38 +3737,34 @@ void rd_callers(RdSession *session, uint64_t function, const uint64_t *calls, si
   session->other_callers = others;
 }
 
-// Whether the code after one of the calls rd_callers gave for the function at `function` reads
-// the result register, without decompiling it. Its next decompilation reads none of them again.
-int rd_callers_read(RdSession *session, uint64_t function) {
-  bool read = false;
+// Whether the callers that rd_callers gave for the function at `function` have it decompile otherwise
+// than it did when it was learned, without them.
+int rd_callers_decide(RdSession *session, RdLearned learned) {
+  bool decide = false;
   guarded(nullptr, 0, [&] {
-    for (type_metatype kind : {TYPE_INT, TYPE_FLOAT}) {
-      VarnodeData result;
-      bool whole;
-      read = read || (result_register(session->arch, kind, result, whole) && bytes_callers_read(session, function, result, whole ? 1 : (int4)result.size) > 0);
-    }
+    for (const Question &question : session->asked[learned])
+      decide = decide || callers_show(session, learned.function, question.result, question.enough, question.shows);
   });
-  return read;
+  return decide;
 }
 
-// Whether the function at `function`, last decompiled without its callers as returning a value,
-// returns nothing now that rd_callers gave them: see `callers_ignore`.
-int rd_callers_ignore(RdSession *session, uint64_t function) {
-  bool ignore = false;
-  guarded(nullptr, 0, [&] {
-    VarnodeData result;
-    bool whole;
-    auto left = session->left_to_callers.find(function);
-    if (left == session->left_to_callers.end() || !result_register(session->arch, TYPE_INT, result, whole)) return;
-    bool hardly = left->second;
-    session->left_to_callers.erase(left);
-    ignore = callers_ignore(session, function, result, hardly);
-  });
-  return ignore;
+// Points `functions` to the entries of the functions that the last decompilation looked up, some of them
+// more than once, and returns how many. They stay until the next one.
+size_t rd_looked_up(const RdSession *session, const uint64_t **functions) {
+  const vector<uint64_t> &found = static_cast<const LazyScope *>(session->arch->symboltab->getGlobalScope())->found();
+  *functions = found.data();
+  return found.size();
 }
 
-// With `keep` set, the parameters recovered by each successful rd_decompile are locked into the
-// function's symbol, so that later decompilations of its callers pass at least those parameters.
+// Has the decompilations from here on see the `count` things learned of functions at `learned`, and
+// nothing of any other. What rd_returns_like said ends with it.
+void rd_see(RdSession *session, const RdLearned *learned, size_t count) {
+  session->seen.assign(learned, learned + count);
+  session->returns_like.second.type = nullptr;
+}
+
+// With `keep` set, what rd_decompile learns of a function holds the parameters it recovered, so that
+// decompilations of its callers that see it pass at least those.
 void rd_keep_prototypes(RdSession *session, int keep) { session->keep_prototypes = keep != 0; }
 
 // Says that the convention puts a large structure on the stack whatever registers are free, as
@@ -4683,6 +4746,12 @@ static void gather(RdSession *session, Funcdata &fd, Gathered &out) {
                   out.strides.data(), out.strides.size(), out.passed.data(), out.passed.size()};
 }
 
+static void rename_type(Architecture *arch, const char *old, const char *name) {
+  Datatype *type = arch->types->findByName(old);
+  if (type == nullptr) throw LowlevelError(string("no type ") + old);
+  arch->types->setName(type, name);
+}
+
 // Gives the parameters of `fd` the structs recore plans for what they point to. Runs when the
 // engine starts typing the function: its SSA is settled and nothing unlocked has a type yet.
 static void recover_structs(RdSession *session, Funcdata &fd) {
@@ -4693,6 +4762,7 @@ static void recover_structs(RdSession *session, Funcdata &fd) {
   RdPlan plan;
   if (session->plan(session->structs, &gathered.evidence, &plan) == 0) return;
   Architecture *arch = session->arch;
+  for (size_t i = 0; i < plan.retired_count; ++i) rename_type(arch, plan.retired[2 * i], plan.retired[2 * i + 1]);
   if (plan.xml != nullptr) add_types(session, plan.xml);
   auto complete = [&](const char *name) -> Datatype * {
     Datatype *type = arch->types->findByName(name);
@@ -4701,7 +4771,7 @@ static void recover_structs(RdSession *session, Funcdata &fd) {
   for (size_t i = 0; i < plan.recovered_count; ++i) {
     Datatype *type = complete(plan.recovered[i]);
     // A named struct may be an array's element in one function and not in another.
-    if (type != nullptr) session->recovered[type] |= plan.arrays[i] != 0;
+    if (type != nullptr) session->recovered[type] = plan.arrays[i] != 0;
   }
   for (size_t i = 0; i < plan.warning_count; ++i) fd.warningHeader(plan.warnings[i]);
   AddrSpace *data = arch->getDefaultDataSpace();
@@ -4826,11 +4896,7 @@ void rd_set_struct_hooks(RdSession *session, void *ctx, RdPlanHook plan, RdWrapp
 
 // Calls the type `old` `name` from now on, wherever it prints.
 int rd_rename_type(RdSession *session, const char *old, const char *name, char *err, size_t errlen) {
-  return guarded(err, errlen, [&] {
-    Datatype *type = session->arch->types->findByName(old);
-    if (type == nullptr) throw LowlevelError(string("no type ") + old);
-    session->arch->types->setName(type, name);
-  });
+  return guarded(err, errlen, [&] { rename_type(session->arch, old, name); });
 }
 
 // Names the field at `offset` of the struct `type_name` `name` from now on, wherever it prints.
@@ -4899,28 +4965,83 @@ static bool narrow_parameters(RdSession *session, Funcdata *fd) {
   return changed;
 }
 
-int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err, size_t errlen) {
+// Holds a function's prototype as it was declared and the overrides it was given, and puts both back
+// once it is decompiled, so that no decompilation of it depends on an earlier one.
+class AsDeclared {
+  Funcdata *fd;
+  FuncProto declared;
+  Override given;
+
+ public:
+  explicit AsDeclared(Funcdata *f) : fd(f) {
+    declared.copyApart(fd->getFuncProto());
+    given.copyFound(fd->getOverride());
+  }
+  ~AsDeclared() {
+    fd->getFuncProto().restore(declared);
+    fd->getOverride().copyFound(given);
+    // The part of the stack that may hold its variables goes by the convention, which was the
+    // recovered one when the analysis was cleared.
+    fd->getScopeLocal()->resetLocalWindow();
+  }
+};
+
+// Has the functions rd_see named wear their learned prototypes for as long as it lives.
+class Worn {
+  vector<pair<Funcdata *, FuncProto *>> worn;
+
+ public:
+  Worn(RdSession *session, uint64_t decompiled) {
+    for (const RdLearned &seen : session->seen) {
+      auto found = session->learned.find(seen);
+      if (seen.function == decompiled || found == session->learned.end()) continue;
+      worn.push_back({session->function(seen.function), &found->second});
+    }
+    // Only once all are found, since the destructor does not run for a constructor that throws.
+    for (const auto &each : worn) each.first->getFuncProto().swap(*each.second);
+  }
+  ~Worn() {
+    for (const auto &each : worn) each.first->getFuncProto().swap(*each.second);
+  }
+};
+
+// Decompiles the function at `addr`, knowing of other functions what was declared and what was learned
+// of those that rd_see named. With `learn` not negative that is for its callers' sake: they are asked
+// nothing, and the session keeps what a call to the function passes and returns, as learned at the depth
+// `learn`. `storage`, if not null, is where it takes its arguments, as for rd_set_storage, for this once.
+int rd_decompile(RdSession *session, uint64_t addr, int learn, const char *storage, RdDecompiled *out, char *err, size_t errlen) {
   Funcdata *fd = nullptr;
   SectionArchitecture *arch = session->arch;
+  LazyScope *global = static_cast<LazyScope *>(arch->symboltab->getGlobalScope());
+  unique_ptr<AsDeclared> as_declared;
+  unique_ptr<Worn> worn;
   // A prototype that was declared, not recovered, is the whole truth and stays as it is.
   bool declared = false;
   bool spills = false;
   bool inlined = false;
+  session->learning = learn >= 0;
+  session->as = {addr, learn};
+  if (session->learning) {
+    session->asked.erase(session->as);
+    session->learned.erase(session->as);
+    session->outputs.erase(session->as);
+  }
+  session->settled = false;
   session->result_from_callers = false;
-  session->ignored_result.type = nullptr;
   session->arch->result_at = Address();
+  global->guess();
+  arch->forget_context();
+  // It keeps what it read at an address, whichever type of character it read it as.
+  arch->stringManager->clear();
   bool ok = guarded(err, errlen, [&] {
     fd = session->function(addr);
-    declared = fd->getFuncProto().isInputLocked() && session->kept.count(addr) == 0;
-    if (fd->getFuncProto().isInputLocked() && session->kept.erase(addr) != 0) {
-      // Recover the prototype afresh instead of replaying the one kept from an earlier run, its
-      // convention too: keeping the parameters locked it, and a function decompiled for a
-      // caller's sake before its own callees were known may have taken the wrong one.
-      // Go's was declared, and is never a guess.
-      fd->getFuncProto().setModelLock(has_go_convention(fd));
-      fd->getFuncProto().setInputLock(false);
-      fd->getFuncProto().setDotdotdot(false);
-      arch->clearAnalysis(fd);
+    as_declared.reset(new AsDeclared(fd));
+    worn.reset(new Worn(session, addr));
+    if (storage != nullptr) set_storage(session, fd->getFuncProto(), storage);
+    declared = fd->getFuncProto().isInputLocked();
+    if (session->returns_like.first == addr && session->returns_like.second.type != nullptr && !fd->getFuncProto().isOutputLocked()) {
+      lock_output(fd->getFuncProto(), session->returns_like.second);
+      session->settled = true;
     }
     set_kept_registers(session, addr, true);
     // A function read as part of its callers is decompiled as any other when asked for.
@@ -5098,14 +5219,9 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
     out->jump_counts = session->jump_counts.data();
     out->jump_table_count = session->jump_addrs.size();
     out->jump_targets = session->jump_targets.data();
-    session->outputs.erase(addr);
-    // That only its callers show it to return nothing is this decompilation's too: one of a caller
-    // may come before, when they were not known, and is to say the same after.
-    if (session->ignored_result.type != nullptr) session->outputs[addr] = session->ignored_result;
-    // The size of a result only its callers show is a guess where a register also passes an
-    // argument, so it stays this decompilation's: other functions find what they make of the
-    // call themselves, and one that jumps here is told nothing of it.
-    if (proto.getOutputType()->getMetatype() != TYPE_VOID && !session->result_from_callers) {
+    // Debug information may say that there is a result and not of what size. What this makes of that is
+    // a guess where the register also passes an argument, so one that jumps here is told nothing of it.
+    if (session->learning && proto.getOutputType()->getMetatype() != TYPE_VOID && !session->result_from_callers) {
       ParameterPieces piece;
       const Address &at = session->arch->result_at;
       piece.addr = at.isInvalid() ? proto.getOutput()->getAddress() : at;
@@ -5113,7 +5229,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       // A recovered struct covers what this function reads of it, not what another one would.
       if (mentions_recovered(session, piece.type)) piece.type = arch->types->getBase(piece.type->getSize(), TYPE_UNKNOWN);
       piece.flags = 0;
-      session->outputs[addr] = piece;
+      session->outputs[session->as] = piece;
     }
     out->flow = session->flow.c_str();
     out->members = session->members.c_str();
@@ -5123,7 +5239,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
                  (fd->hasUnimplemented() ? RD_UNIMPLEMENTED : 0) |
                  (proto.getOutputType()->getMetatype() != TYPE_VOID ? RD_RETURNS_VALUE : 0);
   });
-  if (ok && session->keep_prototypes && !declared) {
+  if (ok && session->learning && session->keep_prototypes && !declared) {
     // A variadic function spills all eight vector argument registers, which the engine reads as
     // eight parameters. Kept, that prototype would make every caller pass them all.
     size_t vector_params = 0;
@@ -5145,25 +5261,29 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
       fd->getFuncProto().setInputLock(true);
       fd->getFuncProto().setDotdotdot(session->kept_are_lower_bounds || session->variadic.count(addr) != 0);
       session->kept.insert(addr);
+    } else {
+      // A step above may have locked the parameters to decompile with them, and a caller passes
+      // a callee whatever is locked.
+      fd->getFuncProto().setInputLock(false);
     }
   }
-  if (fd != nullptr && session->returns_like.erase(addr) != 0 && !session->keep_prototypes &&
-      session->result_in_first_argument) {
+  if (fd != nullptr && session->settled && !session->keep_prototypes && session->result_in_first_argument) {
     // A prototype is kept whole or not at all. The engine does not look for an argument of a
     // call in the place the call is known to return in, so where the convention returns in the
     // register of its first argument, a result kept without the parameters costs every call
     // that argument.
     fd->getFuncProto().setOutputLock(false);
   }
-  if (fd != nullptr && session->ignored_result.type != nullptr && fd->getFuncProto().isOutputLocked()) lock_output(fd->getFuncProto(), session->ignored_result);
-  // A result only the callers show is this decompilation's.
   if (fd != nullptr && session->result_from_callers) fd->getFuncProto().setOutputLock(false);
   guarded(nullptr, 0, [&] { set_kept_registers(session, addr, false); });
-  if (inlined) fd->getFuncProto().setInline(true);
   session->image->current = ~(uint64_t)0;
   // Drop the p-code, varnodes and inferred (unlocked) prototype: they are large, and a failed
   // run leaves them half built. Overrides and the function symbol itself are kept.
   if (fd != nullptr) guarded(nullptr, 0, [&] { arch->clearAnalysis(fd); });
+  global->forget_guesses();
+  if (inlined) fd->getFuncProto().setInline(true);
+  if (ok && session->learning) guarded(nullptr, 0, [&] { session->learned[session->as].copyApart(fd->getFuncProto()); });
+  session->learning = false;
   return ok;
 }
 

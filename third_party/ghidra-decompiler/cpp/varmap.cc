@@ -510,6 +510,7 @@ void ScopeLocal::resetLocalWindow(void)
   stackGrowsNegative = fd->getFuncProto().isStackGrowsNegative();
   minParamOffset = ~(uintb)0;
   maxParamOffset = 0;
+  typeRecommend.clear();	// recore: Funcdata::prepareThisPointer recommends again
 
   if (rangeLocked) return;
 

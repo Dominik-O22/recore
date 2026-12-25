@@ -139,6 +139,33 @@ pub fn text_arguments(image: &Image, body: &[(u64, u64)], calls: &[u64], is_text
     }
 }
 
+/// Where the direct jumps and branches in `body`, as `[start, end)` ranges, lead outside it, sorted.
+pub fn jumps_out(image: &Image, body: &[(u64, u64)]) -> Vec<u64> {
+    fn with<A: Arch>(image: &Image, body: &[(u64, u64)]) -> Vec<u64> {
+        let state = A::State::default();
+        let mut found: Vec<u64> = body
+            .iter()
+            .flat_map(|&(start, end)| A::decode(image, image.bytes_from(start).unwrap_or(&[]), start).take_while(move |decoded| decoded.addr < end))
+            .filter_map(|decoded| match A::flow(&decoded.insn?, &state, image)? {
+                Flow::Jump(target) | Flow::Branch(target) => Some(target),
+                _ => None,
+            })
+            .filter(|target| !body.iter().any(|(start, end)| (start..end).contains(&target)))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+    match image.machine {
+        Machine::X86_64 => with::<X86<64, false>>(image, body),
+        Machine::X86 => with::<X86<32, false>>(image, body),
+        Machine::Aarch64 => with::<crate::arm64::Arm64>(image, body),
+        Machine::I8051 => with::<crate::i8051::I8051>(image, body),
+        Machine::Thumb => with::<crate::thumb::Thumb>(image, body),
+        Machine::Arm => with::<crate::arm::Arm>(image, body),
+    }
+}
+
 /// Whether the function in `[start, end)` begins as one that takes a variable number of
 /// arguments does, by saving the registers they arrive in.
 pub fn takes_variable_arguments(image: &Image, start: u64, end: u64) -> bool {

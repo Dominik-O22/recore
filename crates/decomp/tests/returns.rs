@@ -9,7 +9,7 @@ use recore::image::Format;
 use recore::program::Program;
 use recore::report::CallTarget;
 use recore_decomp::isolate::{Options, Status, Worker, returning_callers};
-use recore_decomp::{Callers, Decompiled, Kind, Others, Section, Session, Shape, Target, vendored_spec_dir};
+use recore_decomp::{Callers, Decompiled, Kind, Learned, Others, Section, Session, Shape, Target, vendored_spec_dir};
 
 /// Whether the worker takes the function at 0x1010 of `code`, raw x86-64 code at 0x1000, for one
 /// that returns a value. Execution starts at 0x1000.
@@ -392,7 +392,8 @@ fn ending_in(target: Target, declaration: &str, code: &[u8], jump: u64, caller: 
     session.add_function(0x1020, false).unwrap();
     session.declare(declaration).unwrap();
     session.override_tail_call(0x1010, jump).unwrap();
-    session.decompile(0x1020).unwrap();
+    session.learn(Learned::first(0x1020), false).unwrap();
+    session.see(&[Learned::first(0x1020)]);
     assert!(session.returns_like(0x1010, CallTarget::Function(0x1020)));
     let alone = session.decompile(0x1010).unwrap();
     println!("{}", alone.c_text);

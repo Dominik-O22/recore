@@ -193,10 +193,10 @@ impl Binary {
     }
 
     /// What to say of the last function decompiled if the request had no time for all the
-    /// functions it calls, which then come first when it is asked for again.
+    /// functions its calls lead to, which then come first when it is asked for again.
     pub fn callees_left(&self) -> Option<String> {
         let left = self.kept_left.unwrap_or(self.worker.callees_left());
-        (left > 0).then(|| format!("the request ran out of time before {left} of the functions this one calls were decompiled, so a call to one of them may show other arguments than it takes; asked for again from its start, it gets further"))
+        (left > 0).then(|| format!("the request ran out of time before {left} of the functions its calls lead to were decompiled, so a call to one of them may show other arguments than it takes; asked for again from its start, it gets further"))
     }
 
     /// Gives the decompiler process the calls to the function at `addr`, from this binary's

@@ -175,7 +175,7 @@ while IFS= read -r line; do
   elif [ -z "$lost" ]; then
     judged+="not lost   $line"$'\n'
   elif [ "${BASH_REMATCH[1]}" -ge "$size" ] && [ "$accepted" -eq 0 ]; then
-    judged+="accepted   $lost ${BASH_REMATCH[2]}"$'\n'"           left out for a timeout or after a lost worker, 0 in the base and 2 here"$'\n' accepted=1
+    judged+="accepted   $lost ${BASH_REMATCH[2]}"$'\n'"           left out for a timeout or for want of a callee, 0 in the base and 2 here"$'\n' accepted=1
   fi
 done < <(comm -13 <(echo "$before") <(echo "$after") | grep . || true)
 while IFS= read -r line; do
@@ -303,7 +303,7 @@ EOF
 cat >"$work/reports/b" <<'EOF'
 target/corpus/raw/signatures against base/corpus/raw/signatures
   parameter types compared in 10 functions, global types in 10 uses
-  left out for a timeout or after a lost worker, 1 in the base and 2 here
+  left out for a timeout or for want of a callee, 1 in the base and 2 here
   even    return types right             7 -> 7 (+0)
             by function: 1 better, 1 worse (a 0x10)
   better  global types right             7 -> 9 (+2)
@@ -311,7 +311,7 @@ target/corpus/raw/signatures against base/corpus/raw/signatures
             lost   3 in 1 binaries (b 3)
             by use of a global: 5 better, 2 worse (b 0x10, b 0x20)
 target/corpus/raw/signatures against base/corpus/raw/signatures
-30 accesses with a candidate compared, 0 left out in functions that timed out or came after a lost worker
+30 accesses with a candidate compared, 0 left out in functions that timed out or went without a callee
   right                            20 ->      21 (+1)
   wrong                             5 ->       5 (+0)
 moved:
@@ -542,7 +542,7 @@ is "the merge commit's message" "$(git --git-dir="$work/remote.git" log -1 --for
 
 Losses accepted by the run of check.sh on $(git --git-dir="$work/remote.git" rev-parse --short=12 "change-$a") against ${base:0:12}:
 Worse: corpus/recore starts found 10 -> 9 (-1) the truth is wrong there
-  left out for a timeout or after a lost worker, 0 in the base and 2 here"
+  left out for a timeout or for want of a callee, 0 in the base and 2 here"
 is "the comments it got" "$(cat "$HUB/comment/$a" 2>/dev/null | wc -l)" 0
 tried
 

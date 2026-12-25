@@ -16,16 +16,15 @@ pub struct BinaryReport {
 }
 
 impl BinaryReport {
-    /// The functions the decompiler failed on, or crashed on at any try. Whether a second try works
-    /// can depend on what the worker decompiled before, so a crash counts though one did.
+    /// The functions the decompiler failed on, or crashed on at any try, though a second one worked.
     pub fn failed(&self) -> BTreeSet<u64> {
         let failed = self.functions.iter().filter(|record| matches!(record.status, Status::Error | Status::Crash)).map(|record| record.addr);
         failed.chain(self.functions.iter().flat_map(|record| record.crashed.iter().copied())).collect()
     }
 }
 
-/// Whether the workers of two runs went without the same functions before this one. If one run lost
-/// a child to a function near the time limit, the C after it can differ for the load alone.
+/// Whether two runs decompiled this function without the same ones of those it calls. If one run
+/// lost a child to such a one near the time limit, the C can differ for the load alone.
 pub fn alike(base: &FunctionRecord, head: &FunctionRecord) -> bool {
     base.without == head.without
 }

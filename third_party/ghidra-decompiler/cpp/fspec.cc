@@ -3800,6 +3800,71 @@ void FuncProto::copy(const FuncProto &op2)
   injectid = op2.injectid;
 }
 
+void FuncProto::copyAllButStore(const FuncProto &op2)
+
+{
+  model = op2.model;
+  extrapop = op2.extrapop;
+  flags = op2.flags;
+  effectlist = op2.effectlist;
+  likelytrash = op2.likelytrash;
+  injectid = op2.injectid;
+}
+
+/// The parameters of a function's own prototype are symbols of its scope, which a \b copy shares:
+/// what is then recovered at one call would change them for every other.
+/// \param op2 is the prototype to copy
+void FuncProto::copyApart(const FuncProto &op2)
+
+{
+  if (store != (ProtoStore *)0)
+    delete store;
+  store = new ProtoStoreInternal(op2.getArch()->types->getTypeVoid());
+  restore(op2);
+}
+
+/// \b this keeps the kind of storage it has for its parameters.
+/// \param op2 is the prototype to take everything else from
+void FuncProto::restore(const FuncProto &op2)
+
+{
+  store->clearAllInputs();
+  copyAllButStore(op2);
+  for(int4 i=0;i<=op2.numParams();++i) {
+    bool isoutput = (i == op2.numParams());
+    ProtoParameter *from = isoutput ? op2.getOutput() : op2.getParam(i);
+    ParameterPieces piece;
+    piece.addr = from->getAddress();
+    piece.type = from->getType();
+    piece.flags = 0;
+    if (from->isTypeLocked()) piece.flags |= ParameterPieces::typelock;
+    if (from->isSizeTypeLocked()) piece.flags |= ParameterPieces::sizelock;
+    if (from->isNameLocked()) piece.flags |= ParameterPieces::namelock;
+    if (from->isIndirectStorage()) piece.flags |= ParameterPieces::indirectstorage;
+    if (from->isHiddenReturn()) piece.flags |= ParameterPieces::hiddenretparm;
+    if (isoutput)
+      store->setOutput(piece);
+    else {
+      ProtoParameter *to = store->setInput(i,from->isNameUndefined() ? "" : from->getName(),piece);
+      if (from->isThisPointer())
+	to->setThisPointer(true);
+    }
+  }
+}
+
+void FuncProto::swap(FuncProto &op2)
+
+{
+  std::swap(model,op2.model);
+  std::swap(store,op2.store);
+  std::swap(extrapop,op2.extrapop);
+  std::swap(flags,op2.flags);
+  effectlist.swap(op2.effectlist);
+  likelytrash.swap(op2.likelytrash);
+  std::swap(injectid,op2.injectid);
+  std::swap(returnBytesConsumed,op2.returnBytesConsumed);
+}
+
 void FuncProto::copyFlowEffects(const FuncProto &op2)
 
 {

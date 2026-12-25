@@ -133,6 +133,27 @@ void Override::insertProtoOverride(const Address &callpoint,FuncProto *p)
   protoover[callpoint] = p;	// Take ownership of the object
 }
 
+/// The analysis of a function may add any override but one of p-code, and it stays for the next analysis.
+/// \param op2 is the set of overrides to copy from
+void Override::copyFound(const Override &op2)
+
+{
+  map<Address,FuncProto *>::const_iterator iter;
+
+  for(iter=protoover.begin();iter!=protoover.end();++iter)
+    delete (*iter).second;
+  protoover.clear();
+  for(iter=op2.protoover.begin();iter!=op2.protoover.end();++iter) {
+    FuncProto *p = new FuncProto();
+    p->copy(*(*iter).second);
+    protoover[(*iter).first] = p;
+  }
+  forcegoto = op2.forcegoto;
+  deadcodedelay = op2.deadcodedelay;
+  deindirect = op2.deindirect;
+  multistagejump = op2.multistagejump;
+}
+
 /// \brief Flag an indirect jump for multistage analysis
 ///
 /// \param addr is the address of the indirect jump

@@ -81,6 +81,9 @@ pub(crate) struct Plan {
     /// Whether the recovered structs are new to the engine. A plan either defines all of them
     /// or finds all of them defined as they are.
     pub new: bool,
+    /// Structs the engine holds under the names of new ones, each with the name it goes by from
+    /// now on. The engine cannot redefine a type.
+    pub retired: Vec<(String, String)>,
     /// The named structs the plan puts on objects, each with whether one of those is stepped
     /// through as an array.
     pub named: Vec<(String, bool)>,
@@ -129,10 +132,12 @@ pub(crate) struct Converge {
 }
 
 /// One function's last plan, kept for [`Registry::recovered`] and the `structs` tool.
-struct Last {
+pub(crate) struct Last {
     report: StructReport,
     /// Per object, the slot and path of pointer fields its recovered name says, if any.
     paths: Vec<Option<(Slot, Vec<u64>)>>,
+    /// The structs recovered, by name.
+    structs: HashMap<String, Layout>,
 }
 
 /// What the session's engine holds. Lives as long as the session and is used only on its
@@ -148,12 +153,14 @@ pub(crate) struct Registry {
     named: BTreeMap<String, Layout>,
     /// The structs the edits say functions are passed pointers to: function, slot, name.
     holders: BTreeMap<u64, BTreeMap<Slot, String>>,
-    /// Recovered names of objects whose struct wrapped in the output. Not given one again
-    /// this session.
+    /// Recovered names of objects whose struct wrapped in the output of the decompilation under
+    /// way, which are not given one again.
     wrapped: HashSet<String>,
     last: HashMap<u64, Last>,
     /// The number the engine knows the next struct by.
     next_id: u64,
+    /// How many structs were retired.
+    retired: u64,
     /// What the last plan handed the shim, which reads it until the next.
     out: Out,
 }
@@ -162,6 +169,8 @@ pub(crate) struct Registry {
 /// moves, so the pointers stay good as long as the strings are kept.
 #[derive(Default)]
 struct Out {
+    _retired: Vec<CString>,
+    retired_ptrs: Vec<*const c_char>,
     xml: Option<CString>,
     _names: Vec<Option<CString>>,
     name_ptrs: Vec<*const c_char>,
@@ -188,7 +197,25 @@ enum Choice {
 }
 
 impl Registry {
-    /// Pure policy: the struct for each object of one function.
+    /// Forgets what an earlier decompilation found of the function it was for, as one starts.
+    pub(crate) fn start(&mut self) {
+        self.wrapped.clear();
+    }
+
+    /// Takes out the last plan for the function at `function`, to go back with
+    /// [`Registry::put_last`].
+    pub(crate) fn take_last(&mut self, function: u64) -> Option<Last> {
+        self.last.remove(&function)
+    }
+
+    pub(crate) fn put_last(&mut self, function: u64, last: Option<Last>) {
+        match last {
+            Some(last) => self.last.insert(function, last),
+            None => self.last.remove(&function),
+        };
+    }
+
+    /// The struct for each object of one function.
     pub(crate) fn plan(&mut self, evidence: &Evidence) -> Plan {
         let function = evidence.function;
         let objects = &evidence.objects;
@@ -286,7 +313,7 @@ impl Registry {
             }
         }
 
-        let based: Vec<Planned> = choices
+        let structs: Vec<Planned> = choices
             .iter()
             .zip(&names)
             .zip(objects)
@@ -295,22 +322,25 @@ impl Registry {
                 _ => None,
             })
             .collect();
-        let recovered: HashSet<String> = based.iter().map(|planned| planned.name.clone()).collect();
-        let rename = |version: u32| {
-            let recovered = &recovered;
-            move |target: &str| if recovered.contains(target) { versioned(target, version) } else { target.to_string() }
-        };
-        // The engine cannot redefine a type. Struct names taken with other layouts, as by an
-        // earlier decompilation of the function with other callee prototypes, make every
-        // struct of the plan take the next free version.
-        let version = self.version(&based, &rename);
-        let new = !based.is_empty() && based.iter().all(|planned| !self.defined.contains_key(&versioned(&planned.name, version)));
-        let structs: Vec<Planned> = based.into_iter().map(|planned| Planned { name: versioned(&planned.name, version), layout: planned.layout.renamed(rename(version)), ..planned }).collect();
+        // Struct names taken with other layouts, as by a decompilation of the function for its
+        // callers, are taken from the structs that have them.
+        let held = |planned: &Planned| self.defined.get(&planned.name).is_some_and(|(layout, _)| layout.same_shape(&planned.layout)) && self.labels.get(&planned.name) == planned.label.as_ref();
+        let new = !structs.iter().all(held);
+        let mut retired = Vec::new();
+        if new {
+            for planned in &structs {
+                if self.defined.remove(&planned.name).is_some() {
+                    self.labels.remove(&planned.name);
+                    self.retired += 1;
+                    retired.push((planned.name.clone(), format!("{}_retired_{}", planned.name, self.retired)));
+                }
+            }
+        }
         let decisions: Vec<Result<String, Refusal>> = choices
             .iter()
             .zip(&names)
             .map(|(choice, name)| match choice {
-                Choice::Recover(..) => Ok(versioned(name.as_ref().expect("named when kept"), version)),
+                Choice::Recover(..) => Ok(name.clone().expect("named when kept")),
                 Choice::Named(name) | Choice::Typed(name) => Ok(name.clone()),
                 Choice::Refused(refusal) => Err(*refusal),
             })
@@ -322,8 +352,9 @@ impl Registry {
             }
         }
         let report = report(objects, &choices, &decisions, &warnings);
-        self.last.insert(function, Last { report, paths });
-        Plan { decisions, structs, new, named: named.into_iter().collect(), warnings }
+        let recovered = structs.iter().map(|planned| (planned.name.clone(), planned.layout.clone())).collect();
+        self.last.insert(function, Last { report, paths, structs: recovered });
+        Plan { decisions, structs, new, retired, named: named.into_iter().collect(), warnings }
     }
 
     /// The named structs that holders say `object` is: the function's own, for the slots that
@@ -381,29 +412,6 @@ impl Registry {
             }
         }
         Ok(())
-    }
-
-    /// The version of the names that `structs` can take: the first under which none of them
-    /// is defined, or all are, with these layouts and labels. Names are finitely many, so one
-    /// comes.
-    fn version<F: Fn(&str) -> String>(&self, structs: &[Planned], rename: &impl Fn(u32) -> F) -> u32 {
-        if structs.is_empty() {
-            return 1;
-        }
-        for version in 1.. {
-            let defined: Vec<Option<bool>> = structs
-                .iter()
-                .map(|planned| {
-                    let name = versioned(&planned.name, version);
-                    let (defined, _) = self.defined.get(&name)?;
-                    Some(defined.same_shape(&planned.layout.renamed(rename(version))) && self.labels.get(&name) == planned.label.as_ref())
-                })
-                .collect();
-            if defined.iter().all(Option::is_none) || defined.iter().all(|defined| *defined == Some(true)) {
-                return version;
-            }
-        }
-        unreachable!("the loop returns")
     }
 
     /// The struct `name` wrapped in the output of the function at `function`. The objects it
@@ -485,7 +493,7 @@ impl Registry {
             if structs.iter().any(|(known, _)| *known == name) {
                 continue;
             }
-            let (layout, _) = self.defined.get(&name)?;
+            let layout = last.structs.get(&name).or_else(|| self.defined.get(&name).map(|(layout, _)| layout))?;
             queue.extend(layout.fields().values().rev().filter_map(|field| match &field.ty {
                 FieldType::Struct(target) => Some(target.clone()),
                 _ => None,
@@ -606,10 +614,6 @@ fn report(objects: &[Object], choices: &[Choice], decisions: &[Result<String, Re
 /// An offset into an element of `stride` bytes, or as it is without one.
 fn reduced(offset: i64, stride: Option<i64>) -> u64 {
     stride.map_or(offset, |stride| offset.rem_euclid(stride)) as u64
-}
-
-fn versioned(name: &str, version: u32) -> String {
-    if version == 1 { name.to_string() } else { format!("{name}_v{version}") }
 }
 
 /// The engine type of a number field of `size` bytes. A size the engine has no number of is
@@ -775,7 +779,10 @@ pub(crate) extern "C" fn plan_hook(ctx: *mut c_void, raw: *const ffi::RdEvidence
         let used: Vec<(&str, bool)> = plan.structs.iter().map(|planned| (planned.name.as_str(), planned.array)).chain(plan.named.iter().map(|(name, array)| (name.as_str(), *array))).collect();
         let used_names: Vec<CString> = used.iter().map(|(name, _)| text(name)).collect();
         let warnings: Vec<CString> = plan.warnings.iter().map(|warning| text(warning)).collect();
+        let retired: Vec<CString> = plan.retired.iter().flat_map(|(old, new)| [text(old), text(new)]).collect();
         registry.out = Out {
+            retired_ptrs: retired.iter().map(|name| name.as_ptr()).collect(),
+            _retired: retired,
             xml: xml.map(|xml| text(&xml)),
             name_ptrs: names.iter().map(|name| name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr())).collect(),
             _names: names,
@@ -787,6 +794,8 @@ pub(crate) extern "C" fn plan_hook(ctx: *mut c_void, raw: *const ffi::RdEvidence
         };
         let kept = &registry.out;
         *out = ffi::RdPlan {
+            retired: kept.retired_ptrs.as_ptr(),
+            retired_count: kept.retired_ptrs.len() / 2,
             xml: kept.xml.as_ref().map_or(std::ptr::null(), |xml| xml.as_ptr()),
             names: kept.name_ptrs.as_ptr(),
             recovered: kept.used_ptrs.as_ptr(),
@@ -937,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_taken_with_another_layout_moves_every_struct_on() {
+    fn a_name_taken_with_another_layout_is_taken_from_every_struct_of_the_plan() {
         let mut registry = Registry::default();
         let mut decompile = |offsets: &[i64]| {
             let mut parent = object(offsets);
@@ -946,18 +955,17 @@ mod tests {
             let mut child = object(&[0, 4]);
             child.roots.clear();
             let plan = registry.plan(&Evidence { function: 0x401000, pointer: 8, objects: vec![parent, child] });
+            assert_eq!(plan.decisions, [Ok("S_401000_RDI".to_string()), Ok("S_401000_RDI_10".to_string())]);
             if plan.new {
                 registry.xml(8, &plan.structs);
             }
-            plan
+            (plan.new, plan.retired)
         };
-        assert!(decompile(&[0, 4]).new);
-        let again = decompile(&[0, 4]);
-        assert_eq!((again.decisions[0].clone(), again.new), (Ok("S_401000_RDI".to_string()), false));
-        let changed = decompile(&[0, 8]);
-        assert_eq!(changed.decisions, [Ok("S_401000_RDI_v2".to_string()), Ok("S_401000_RDI_10_v2".to_string())]);
-        assert_eq!(changed.structs[0].layout.fields()[&0x10].ty, FieldType::Struct("S_401000_RDI_10_v2".into()));
-        assert!(changed.new);
+        assert_eq!(decompile(&[0, 4]), (true, vec![]));
+        assert_eq!(decompile(&[0, 4]), (false, vec![]));
+        let retired = |name: &str, number: u32| (name.to_string(), format!("{name}_retired_{number}"));
+        assert_eq!(decompile(&[0, 8]), (true, vec![retired("S_401000_RDI", 1), retired("S_401000_RDI_10", 2)]));
+        assert_eq!(decompile(&[0, 8]), (false, vec![]));
     }
 
     #[test]
@@ -967,6 +975,8 @@ mod tests {
         let name = registry.plan(&evidence).decisions[0].clone().unwrap();
         registry.wrapped(0x401000, &name);
         assert_eq!(registry.plan(&evidence).decisions, [Err(Refusal::Wrapped)]);
+        registry.start();
+        assert_eq!(registry.plan(&evidence).decisions, [Ok(name)]);
     }
 
     #[test]

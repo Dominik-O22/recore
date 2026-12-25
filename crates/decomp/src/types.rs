@@ -1071,9 +1071,10 @@ impl<'a> Importer<'a> {
     }
 
     /// Gives `session` the prototypes of the functions at `addrs` that have one and were not
-    /// given before, and what [`crate::macros`] says of values in them. Call it with a function and
-    /// the functions it calls before decompiling it.
-    pub fn functions(&mut self, session: &mut crate::Session, addrs: impl IntoIterator<Item = u64>) {
+    /// given before, and what [`crate::macros`] says of values in them, and says whether there were any.
+    /// Call it with a function and the functions it calls before decompiling it.
+    pub fn functions(&mut self, session: &mut crate::Session, addrs: impl IntoIterator<Item = u64>) -> bool {
+        let before = self.given.len();
         let refused = |result: anyhow::Result<()>| result.unwrap_or_else(|error| eprintln!("debug information: {error}"));
         let mut records = Vec::new();
         for addr in addrs {
@@ -1111,6 +1112,7 @@ impl<'a> Importer<'a> {
         {
             refused(session.set_current(name));
         }
+        self.given.len() > before
     }
 
     /// Gives `session` the types that `text` names: a type name as a whole, or the words of a

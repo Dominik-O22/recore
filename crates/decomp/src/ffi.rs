@@ -152,6 +152,8 @@ pub struct RdEvidence {
 /// array; and lines for the function's warning header.
 #[repr(C)]
 pub struct RdPlan {
+    pub retired: *const *const c_char,
+    pub retired_count: usize,
     pub xml: *const c_char,
     pub names: *const *const c_char,
     pub recovered: *const *const c_char,
@@ -236,8 +238,9 @@ unsafe extern "C" {
     pub fn rd_set_param_count(session: *mut RdSession, addr: u64, count: usize, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_returns_like(session: *mut RdSession, function: u64, callee: u64, import_slot: i32, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_callers(session: *mut RdSession, function: u64, calls: *const u64, count: usize, others: i32);
-    pub fn rd_callers_read(session: *mut RdSession, function: u64) -> i32;
-    pub fn rd_callers_ignore(session: *mut RdSession, function: u64) -> i32;
+    pub fn rd_callers_decide(session: *mut RdSession, learned: crate::Learned) -> i32;
+    pub fn rd_looked_up(session: *const RdSession, functions: *mut *const u64) -> usize;
+    pub fn rd_see(session: *mut RdSession, learned: *const crate::Learned, count: usize);
     pub fn rd_set_flow(session: *mut RdSession, on: i32);
     pub fn rd_set_members(session: *mut RdSession, on: i32);
     pub fn rd_set_addresses(session: *mut RdSession, on: i32);
@@ -252,5 +255,5 @@ unsafe extern "C" {
     pub fn rd_set_record(session: *mut RdSession, function: u64, type_name: *const c_char, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_set_current(session: *mut RdSession, type_name: *const c_char, err: *mut c_char, errlen: usize) -> i32;
     pub fn rd_type_layout(session: *mut RdSession, name: *const c_char, out: *mut *const c_char, err: *mut c_char, errlen: usize) -> i32;
-    pub fn rd_decompile(session: *mut RdSession, addr: u64, out: *mut RdDecompiled, err: *mut c_char, errlen: usize) -> i32;
+    pub fn rd_decompile(session: *mut RdSession, addr: u64, learn: i32, storage: *const c_char, out: *mut RdDecompiled, err: *mut c_char, errlen: usize) -> i32;
 }

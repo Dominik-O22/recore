@@ -249,6 +249,31 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   pair again, which takes the cube of the number of inputs for a join of hundreds. The result is the
   same. Marked with a `recore:` comment.
 
+- `cpp/coreaction.cc`, `ActionUnjustifiedParams::apply`: where an input starts in the slot of a
+  parameter and ends past it, the inputs in that slot stay as they are. Upstream throws `Cannot
+  properly adjust input varnodes`, as for a split-off part of a function that uses its parent's
+  structs on the stack. Marked with a `recore:` comment.
+
+- What one decompilation leaves behind for the next, so that a function's C does not depend on what was
+  decompiled before it. Marked with `recore:` comments.
+  - `cpp/fspec.hh`, `cpp/fspec.cc` and `cpp/coreaction.cc`, `FuncProto::copyApart`, which
+    `ActionDefaultParams::apply` uses in place of `copy`: the parameters of a function's prototype are
+    symbols of its scope, and `copy` has every call to it share them. What upstream then recovers at
+    one call changes the function and its other calls. `restore` puts a prototype back as `copyApart`
+    copied it, and `swap` exchanges two, for `crates/decomp/shim`.
+  - `cpp/funcdata.cc`, `Funcdata::clear`: forgets that types did not settle, which upstream keeps, so
+    that a function analysed twice gets other types the second time.
+  - `cpp/varmap.cc`, `ScopeLocal::resetLocalWindow`: forgets the type recommended for `this`. Upstream
+    keeps it, so that it is known earlier when the function is analysed again.
+  - `cpp/override.hh` and `cpp/override.cc`, `Override::copyFound`: the analysis of a function may add
+    overrides, which stay for its next analysis. The shim keeps those it was given and puts them back.
+  - `cpp/heritage.cc`, `HeritageInfo::reset`: goes back to the space's own delay of dead code removal.
+    Upstream keeps the one an override set, which `Funcdata::startProcessing` applies again anyway.
+  - `cpp/globalcontext.hh`, `cpp/globalcontext.cc`, `cpp/partmap.hh`, `cpp/sleigh.hh` and
+    `cpp/sleigh.cc`, `Sleigh::forgetContext`: takes back what decoded instructions set for the ones
+    after them, such as the condition that Thumb's `it` gives the next four. Upstream keeps it, so code
+    reached past an `it` decodes one way the first time and another once the `it` has been read.
+
 - `languages/cip-51.sla`: built from `slaspec/`, upstream's `cip-51.slaspec` and
   `8051_main.sinc` with six changes, each marked with a `recore:` comment. To rebuild, run
   `support/sleigh cip-51.slaspec cip-51.sla` of the distribution in a copy of `slaspec/`.

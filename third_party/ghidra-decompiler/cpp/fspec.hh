@@ -1397,6 +1397,7 @@ class FuncProto {
   int4 injectid;		///< (If non-negative) id of p-code snippet that should replace this function
   int4 returnBytesConsumed;	///< Number of bytes of return value that are consumed by callers (0 = all bytes)
   void updateThisPointer(void);	///< Make sure any "this" parameter is properly marked
+  void copyAllButStore(const FuncProto &op2);		///< recore: Copy everything but the parameters and return value
   void encodeEffect(Encoder &encoder) const;		///< Encode any overriding EffectRecords to stream
   void encodeLikelyTrash(Encoder &encoder) const;	///< Encode any overriding likelytrash registers to stream
   void decodeEffect(void);	///< Merge in any EffectRecord overrides
@@ -1411,6 +1412,9 @@ public:
   ~FuncProto(void);		///< Destructor
   Architecture *getArch(void) const { return model->getArch(); }	///< Get the Architecture owning \b this
   void copy(const FuncProto &op2);					///< Copy another function prototype
+  void copyApart(const FuncProto &op2);					///< recore: Copy another prototype, sharing nothing with it
+  void restore(const FuncProto &op2);					///< recore: Go back to what \b copyApart copied
+  void swap(FuncProto &op2);						///< recore: Exchange \b this with another prototype
   void copyFlowEffects(const FuncProto &op2);	 			///< Copy properties that affect data-flow
   void getPieces(PrototypePieces &pieces) const;			///< Get the raw pieces of the prototype
   void setPieces(const PrototypePieces &pieces);			///< Set \b this prototype based on raw pieces

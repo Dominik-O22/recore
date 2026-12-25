@@ -117,6 +117,8 @@ typedef vector<TrackedContext> TrackedSet;		///< A set of tracked registers and 
 /// a list of TrackedContext objects.
 class ContextDatabase {
 protected:
+  bool noting = false;		///< recore: Set while a change is made that forgetChanges() takes back
+
   static void encodeTracked(Encoder &encoder,const Address &addr,const TrackedSet &vec);
   static void decodeTracked(Decoder &decoder,TrackedSet &vec);
 
@@ -249,6 +251,11 @@ public:
   uintm getDefaultValue(const string &nm) const;	///< Retrieve the default value for a context variable
   void setVariable(const string &nm,const Address &addr,uintm value);	///< Set a context value at the given address
   uintm getVariable(const string &nm,const Address &addr) const;	///< Retrieve a context value at the given address
+  /// \brief recore: Take back what disassembly set since the last call, with setContextChangePoint() and setContextRegion()
+  ///
+  /// \return \b true if there was anything
+  virtual bool forgetChanges(void)=0;
+
   void setContextChangePoint(const Address &addr,int4 num,uintm mask,uintm value);
   void setContextRegion(const Address &addr1,const Address &addr2,int4 num,uintm mask,uintm value);
   void setVariableRegion(const string &nm,const Address &begad,
@@ -262,6 +269,13 @@ public:
 /// indicates a \e split point, where the value of a context variable was explicitly changed.
 /// Sets of tracked registers are held in a separate partition map.
 class ContextInternal : public ContextDatabase {
+
+  /// \brief recore: One change that setContextChangePoint() or setContextRegion() made to \b database
+  struct Change {
+    uintm *word;		///< The word that changed, or null if a split point was added
+    uintm was;			///< Its value before
+    Address split;		///< The split point that was added
+  };
 
   /// \brief A context blob, holding context values across some range of code addresses
   ///
@@ -282,6 +296,9 @@ class ContextInternal : public ContextDatabase {
   map<string,ContextBitRange> variables;		///< Map from context variable name to description object
   partmap<Address,FreeArray> database;			///< Partition map of context blobs (FreeArray)
   partmap<Address,TrackedSet> trackbase;		///< Partition map of tracked register sets
+  vector<Change> changes;	///< recore: What to take back, in the order it was done
+  void split(const Address &addr);		///< recore: Add a split point to \b database
+  void change(uintm *word);			///< recore: Note the value of a word about to change
   void encodeContext(Encoder &encoder,const Address &addr,const uintm *vec) const;
   void decodeContext(Decoder &decoder,const Address &addr1,const Address &addr2);
   virtual ContextBitRange &getVariable(const string &nm);
@@ -304,6 +321,7 @@ public:
   virtual const TrackedSet &getTrackedSet(const Address &addr) const { return trackbase.getValue(addr); }
   virtual TrackedSet &createSet(const Address &addr1,const Address &addr2);
 
+  virtual bool forgetChanges(void);
   virtual void encode(Encoder &encoder) const;
   virtual void decode(Decoder &decoder);
   virtual void decodeFromSpec(Decoder &decoder);
@@ -325,6 +343,7 @@ public:
   ContextCache(ContextDatabase *db);	///< Construct given a context database
   ContextDatabase *getDatabase(void) const { return database; }		///< Retrieve the encapsulated database object
   void allowSet(bool val) { allowset = val; }		///< Toggle whether setContext() calls are ignored
+  void invalidate(void) { curspace = (AddrSpace *)0; }	///< recore: Drop the current context blob
   void getContext(const Address &addr,uintm *buf) const;	///< Retrieve the context blob for the given address
   void setContext(const Address &addr,int4 num,uintm mask,uintm value);
   void setContext(const Address &addr1,const Address &addr2,int4 num,uintm mask,uintm value);

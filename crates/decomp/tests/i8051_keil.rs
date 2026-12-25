@@ -1,7 +1,7 @@
 //! The 8051 as Keil's C51 compiles for it.
 
 use recore_decomp::facts::{Facts, SwitchCall};
-use recore_decomp::{Section, Session, Target, vendored_spec_dir};
+use recore_decomp::{Learned, Section, Session, Target, vendored_spec_dir};
 
 #[test]
 fn a_switch_through_a_list_of_cases_after_a_call_has_each_case_by_its_value() {
@@ -118,9 +118,11 @@ fn a_call_to_a_function_that_returns_what_it_jumps_to_keeps_its_argument() {
     let mut session = Session::new(&vendored_spec_dir().unwrap(), Target::I8051, &[Section { addr: 0, data: &code, readonly: true, code: true }]).unwrap();
     let facts = Facts { functions: vec![(0, false), (0x10, false), (0x20, false)], tail_calls: vec![(0x10, 0x10)], ..Facts::default() };
     session.add_functions(&facts).unwrap();
-    assert!(session.decompile(0x20).unwrap().returns_value);
+    assert!(session.learn(Learned::first(0x20), false).unwrap().returns_value);
+    session.see(&[Learned::first(0x20)]);
     assert!(session.returns_like(0x10, recore::report::CallTarget::Function(0x20)));
-    assert!(session.decompile(0x10).unwrap().returns_value);
+    assert!(session.learn(Learned::first(0x10), false).unwrap().returns_value);
+    session.see(&[Learned::first(0x10)]);
     let c = session.decompile(0).unwrap().c_text;
     assert!(c.contains("func_0x000010(5)"), "{c}");
 }

@@ -205,10 +205,12 @@ HeritageInfo::HeritageInfo(AddrSpace *spc)
 void HeritageInfo::reset(void)
 
 {
-  // Leave any override intact: deadcodedelay = delay;
   deadremoved = 0;
-  if (space != (AddrSpace *)0)
+  // recore: startProcessing applies the override again, and one that was taken back must not stay
+  if (space != (AddrSpace *)0) {
+    deadcodedelay = space->getDeadcodeDelay();
     hasCallPlaceholders = (space->getType() == IPTR_SPACEBASE);
+  }
   warningissued = false;
   loadGuardSearch = false;
 }

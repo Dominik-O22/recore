@@ -9,7 +9,7 @@ use std::path::Path;
 use recore::edits::Edits;
 use recore::structs::Slot;
 use recore_decomp::types::{self, Type};
-use recore_decomp::{Converged, Section, Session, Target, vendored_spec_dir};
+use recore_decomp::{Converged, Learned, Section, Session, Target, vendored_spec_dir};
 
 // The functions of the two builds, which are stripped.
 const ELF_TOUCH: u64 = 0x401000;
@@ -228,7 +228,8 @@ fn decompiling_again_shows_the_same_structs() {
 fn a_caller_never_shows_its_callees_struct() {
     let mut session = session("structs.elf");
     session.keep_prototypes(true);
-    assert!(session.decompile(ELF_TOUCH).unwrap().c_text.contains("S_401000_RDI *param_1"));
+    assert!(session.learn(Learned::first(ELF_TOUCH), true).unwrap().c_text.contains("S_401000_RDI *param_1"));
+    session.see(&[Learned::first(ELF_TOUCH)]);
     let c_text = session.decompile(ELF_RELAY).unwrap().c_text;
     assert!(c_text.contains("(undefined8 param_1)"), "{c_text}");
     assert!(!c_text.contains("S_"), "{c_text}");
@@ -258,7 +259,8 @@ fn a_named_struct_shows_in_its_function_and_in_a_caller_that_passes_it() {
     assert_eq!(session.set_structs(&edits.structs, &edits.holders).unwrap(), Converged::InPlace);
     // The caller finds where `touch` takes the pointer in the prototype kept for it.
     session.keep_prototypes(true);
-    let c_text = session.decompile(ELF_TOUCH).unwrap().c_text;
+    let c_text = session.learn(Learned::first(ELF_TOUCH), true).unwrap().c_text;
+    session.see(&[Learned::first(ELF_TOUCH)]);
     assert!(c_text.contains("(Connection *param_1,int4 param_2)"), "{c_text}");
     assert!(c_text.contains("param_1->session->field_0x4 = param_2;"), "{c_text}");
     let c_text = session.decompile(ELF_RELAY).unwrap().c_text;
@@ -275,7 +277,8 @@ fn a_named_struct_passed_on_the_stack_shows_in_the_caller() {
     edits.adopt(&session.recovered("S_401000_stack4").unwrap());
     edits.name_struct("S_401000_stack4", "Connection").unwrap();
     assert_eq!(session.set_structs(&edits.structs, &edits.holders).unwrap(), Converged::InPlace);
-    assert!(session.decompile(PE_TOUCH).unwrap().c_text.contains("(Connection *param_1,int4 param_2)"));
+    assert!(session.learn(Learned::first(PE_TOUCH), true).unwrap().c_text.contains("(Connection *param_1,int4 param_2)"));
+    session.see(&[Learned::first(PE_TOUCH)]);
     let c_text = session.decompile(PE_RELAY).unwrap().c_text;
     assert!(c_text.contains("(Connection *param_1)"), "{c_text}");
 }

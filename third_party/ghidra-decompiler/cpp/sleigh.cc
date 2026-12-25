@@ -509,6 +509,23 @@ ParserContext *DisassemblyCache::getParserContext(const Address &addr)
   return res;
 }
 
+void DisassemblyCache::forget(void)
+
+{
+  for(int4 i=0;i<minimumreuse;++i)
+    list[i]->setParserState(ParserContext::uninitialized);
+}
+
+/// What an instruction sets for the ones after it, as Thumb's \b it does, otherwise stays, and
+/// decides how the next function that shares them or the same one again is disassembled.
+void Sleigh::forgetContext(void) const
+
+{
+  if (!context_db->forgetChanges()) return;
+  cache->invalidate();
+  discache->forget();
+}
+
 /// \param ld is the LoadImage to draw program bytes from
 /// \param c_db is the context database
 Sleigh::Sleigh(LoadImage *ld,ContextDatabase *c_db)

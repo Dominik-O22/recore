@@ -267,8 +267,8 @@ mod tests {
 
     #[test]
     fn a_loss_carries_what_its_run_left_out() {
-        let found = format!("Left out: corpus/signatures for a timeout or after a lost worker, 3 in the base and 9 here\n{FOUND}\nWorse: corpus/signatures parameter counts right 50 -> 40 (-10)");
+        let found = format!("Left out: corpus/signatures for a timeout or for want of a callee, 3 in the base and 9 here\n{FOUND}\nWorse: corpus/signatures parameter counts right 50 -> 40 (-10)");
         let notes: Vec<Option<&str>> = judge(&found, "", "").iter().map(|j| j.note).collect();
-        assert_eq!(notes, [None, Some("for a timeout or after a lost worker, 3 in the base and 9 here")]);
+        assert_eq!(notes, [None, Some("for a timeout or for want of a callee, 3 in the base and 9 here")]);
     }
 }
