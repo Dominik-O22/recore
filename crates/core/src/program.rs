@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::Image;
 use crate::image::Machine;
-use crate::report::{Analysis, AnalyzedFunction, CallSite, CallTarget, DataRef, MessageSend, StringLiteral};
+use crate::report::{Analysis, AnalyzedFunction, CallSite, CallTarget, DataRef, JumpTable, MessageSend, StringLiteral};
 
 /// Part of a function's body.
 struct Extent {
@@ -188,6 +188,17 @@ impl Program {
         loads.sort_unstable();
         loads.dedup();
         loads
+    }
+
+    /// The jump tables among the code that hold `addr`, each with the entry it is in, counted from
+    /// 0. Several jumps may read one table. None when `addr` is in a function's code.
+    pub fn table_entries(&self, addr: u64) -> Vec<(&JumpTable, usize)> {
+        let mut tables: Vec<_> = self.analysis.jump_tables.iter().filter_map(|table| Some((table, table.entry_at(addr)?))).collect();
+        // Asked last: few addresses are in a table, and `owners` may go over many functions.
+        if !tables.is_empty() && (!self.image.is_code(addr) || !self.owners(addr).is_empty()) {
+            tables.clear();
+        }
+        tables
     }
 
     /// The body of the function at `entry` as `[start, end)` ranges, sorted: its own ranges and

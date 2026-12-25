@@ -909,7 +909,7 @@ fn describe_to(binary: &Binary, addr: u64, depth: usize) -> String {
         return format!("vtable of {}", class.name);
     }
     match binary.program.image.section_at(addr) {
-        Some(section) if section.executable => pool_word(binary, addr, depth).unwrap_or_else(|| format!("code in {}", binary.program.site_label(addr))),
+        Some(section) if section.executable => pool_word(binary, addr, depth).or_else(|| table_entry(binary, addr)).unwrap_or_else(|| format!("code in {}", binary.program.site_label(addr))),
         Some(section) => match holding(binary, addr, depth) {
             Some(record) => format!("{} holding {record}", section.name),
             None => section.name.clone(),
@@ -945,6 +945,19 @@ fn pool_word(binary: &Binary, addr: u64, depth: usize) -> Option<String> {
         sites.push(format!("and {more} more"));
     }
     Some(format!("a literal pool word, not code, holding {value:#x}{meaning}, loaded at {}", sites.join(", ")))
+}
+
+/// Which entry of a jump table among the code is at `addr`, where it leads, and the jump that reads it.
+fn table_entry(binary: &Binary, addr: u64) -> Option<String> {
+    let program = &binary.program;
+    let tables = program.table_entries(addr);
+    let &(table, index) = tables.first()?;
+    let target = match table.entries().nth(index)? {
+        Some(target) => format!("which leads to {target:#x}"),
+        None => "a case that never happens".into(),
+    };
+    let jumps: Vec<String> = tables.iter().map(|(table, _)| format!("{:#x} in {}", table.jump, program.site_label(table.jump))).collect();
+    Some(format!("entry {index}, from 0, of the jump table at {:#x}, not code, {target}, read by the jump at {}", table.table, few(&jumps, USERS_SHOWN, format_args!("`xrefs` of {:#x} lists all", table.table))))
 }
 
 /// What a pointer-sized slot of data holds.
@@ -1526,7 +1539,7 @@ options! {
         function: Option<String> = json!({ "type": "string", "description": "The same as `functions` with one." }),
         #[serde(default)]
         addresses: bool = json!({ "type": "boolean", "description": "Print before each line of C the address of the instruction it came from, to match a line with what `xrefs`, `disassemble` and `comment` say about an address." }),
-        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given. For a word of a 32-bit ARM literal pool, the lines are those that load it"),
+        around: Option<String> = schema::addr("Show only the lines of C that came from the instructions near this address, with their addresses. The function it is in need not be given. For a word of a literal pool or a jump table among the code, the lines are those that load it"),
         from: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": "The line of one function's C to start at, where an earlier answer stopped." }),
         limit: Option<usize> = json!({ "type": "integer", "minimum": 1, "description": format!("Most lines of C to show of each function (default as many as fit an answer of {ANSWER} characters, which says what it leaves out).") }),
         timeout: Option<f64> = json!({ "type": "number", "exclusiveMinimum": 0, "description": "Seconds each function may take (default 30)." }),
@@ -1622,8 +1635,12 @@ fn decompile(binary: &mut Binary, args: Decompile) -> Result<String> {
     }
     ensure!(!functions.is_empty(), "`decompile` needs at least one function, or `around`");
     let timeout = time_limits(binary, args.timeout, args.deadline)?;
-    // A word of a literal pool, which is in no function, stands for the code that loads it.
-    let loads = |addr: u64| -> Vec<u64> { binary.program.pool_loads(addr).into_iter().map(|(load, _)| load).collect() };
+    // A word of a literal pool or of a jump table, which is in no function, stands for the code
+    // that loads it.
+    let loads = |addr: u64| -> Vec<u64> {
+        let pool = binary.program.pool_loads(addr).into_iter().map(|(load, _)| load);
+        pool.chain(binary.program.table_entries(addr).into_iter().map(|(table, _)| table.jump)).collect()
+    };
     let entry_and_word = |function: &String| {
         let code = resolve_code(binary, function)?;
         Ok(loads(code).first().map_or((code, None), |&load| (binary.program.function_at(load).unwrap_or(load), Some(code))))

@@ -287,7 +287,7 @@ mod tests {
         };
         let mut reported = starts(&[]);
         let resolved = [(0x1010, &[0x1030, 0x1020][..]), (0x1050, &[0x1060, 0x1070, 0x10ff]), (0x1110, &[0x1120, 0x1140]), (0x1150, &[]), (0x1190, &[0x11a0])];
-        reported.jump_tables = resolved.iter().map(|&(jump, targets)| recore::report::JumpTable { jump, targets: targets.to_vec() }).collect();
+        reported.jump_tables = resolved.iter().map(|&(jump, targets)| recore::report::JumpTable { jump, targets: targets.to_vec(), table: 0, entry_size: 0, order: vec![] }).collect();
         let s = score(&truth(), Some(&tables), &reported);
         assert_eq!((s.truth_tables, s.exact_tables, s.tables_missing_targets, s.tables_extra_targets, s.unresolved_tables), (6, 2, 2, 1, 2));
     }

@@ -459,16 +459,44 @@ fn a_literal_pool_word_leads_to_the_code_that_loads_it() {
     // STR R1, [R0]; BX LR; then the pool at 0x10 and 0x14, and the text at 0x18.
     let code = b"\x00\x10\x00\x20\x09\x00\x00\x00\x01\x48\x02\x49\x01\x60\x70\x47\x00\x00\x00\x20\x18\x00\x00\x00Host\0\0\0\0";
     let dir = edits_dir();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("code.bin"), code).unwrap();
-    std::fs::write(dir.join("image.toml"), format!("machine = \"cortex-m\"\n[[region]]\nfile = \"code.bin\"\noffset = 0\nlength = {}\naddress = 0\nexecutable = true\n", code.len())).unwrap();
-    let path = dir.join("image.toml");
+    let path = cortex_m(&dir, code);
     let mut client = Client::start_in(&dir.join("edits"));
     let near = client.tool("decompile", json!({ "path": path, "around": "0x14" })).unwrap();
     assert!(near.starts_with("// 0x14: a literal pool word, not code, holding 0x18 (string \"Host\"), loaded at 0xa in 0x8\n// 0x8 ("), "{near}");
     assert!(near.contains("0x18;\n"), "{near}");
     let users = client.tool("xrefs", json!({ "path": path, "addr": "0x14" })).unwrap();
     assert!(users.ends_with("1 references\n0xa in 0x8 loads it\n"), "{users}");
+    drop(client);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A layout file in `dir` for `code`, a Cortex-M image loaded at 0.
+fn cortex_m(dir: &std::path::Path, code: &[u8]) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("code.bin"), code).unwrap();
+    let path = dir.join("image.toml");
+    std::fs::write(&path, format!("machine = \"cortex-m\"\n[[region]]\nfile = \"code.bin\"\noffset = 0\nlength = {}\naddress = 0\nexecutable = true\n", code.len())).unwrap();
+    path
+}
+
+/// The stack pointer and the reset handler, 8: CMP R0, #5; BHI 0x22; TBB [PC, R0]; its table at
+/// 0x10, for the cases 0 to 5; then at 0x16, 0x1a and 0x1e MOVS R0, #1, #2 and #3, each with
+/// BX LR, and at 0x22, the default and the cases 1 and 4, MOVS R0, #0; BX LR.
+#[rustfmt::skip]
+const SWITCH: [u8; 0x26] = [
+    0x00, 0x10, 0x00, 0x20, 0x09, 0x00, 0x00, 0x00, 0x05, 0x28, 0x0a, 0xd8, 0xdf, 0xe8, 0x00, 0xf0,
+    0x03, 0x09, 0x05, 0x05, 0x09, 0x07,
+    0x01, 0x20, 0x70, 0x47, 0x02, 0x20, 0x70, 0x47, 0x03, 0x20, 0x70, 0x47, 0x00, 0x20, 0x70, 0x47,
+];
+
+#[test]
+fn an_entry_of_a_switch_table_leads_to_its_switch() {
+    let dir = edits_dir();
+    let path = cortex_m(&dir, &SWITCH);
+    let mut client = Client::start_in(&dir.join("edits"));
+    let near = client.tool("decompile", json!({ "path": path, "around": "0x11" })).unwrap();
+    assert!(near.starts_with("// 0x11: entry 1, from 0, of the jump table at 0x10, not code, which leads to 0x22, read by the jump at 0xc in 0x8\n// 0x8 ("), "{near}");
+    assert!(near.contains("switch("), "{near}");
     drop(client);
     std::fs::remove_dir_all(&dir).unwrap();
 }
