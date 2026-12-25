@@ -553,6 +553,11 @@ fn is_unread(insns: &[Insn], at: usize, register: u32, ends: &dyn Fn(Insn) -> bo
         if calls(insn) && (8..18).contains(&register) || returns(insn) && (2..18).contains(&register) {
             continue;
         }
+        let leaves = jumps.is_some_and(|(_, target)| insns.binary_search_by_key(&target, |insn| insn.addr).is_err());
+        // No function takes the flags.
+        if register == 31 && (through_register || leaves) {
+            continue;
+        }
         // `svc`, `hvc` and `smc` read what the other side takes.
         if through_register || insn.word & 0xFFE0_001C == 0xD400_0000 {
             return false;
