@@ -1111,6 +1111,18 @@ static bool follow_formats(RdSession *session, Funcdata *fd) {
   return changed;
 }
 
+// Whether all the function does with the pointer in x18 is to save its return address there, as
+// arm64 code built with the shadow call stack does. The platform passes that pointer from function to
+// function, so it is no parameter.
+static bool saves_to_shadow_stack(const Funcdata *fd, const MapEntry *x18) {
+  const Varnode *pointer = fd->findVarnodeInput(x18->getSize(), x18->getAddr());
+  if (pointer == nullptr) return false;
+  const VarnodeData &link = fd->getArch()->translate->getRegister("x30");
+  return all_of(pointer->beginDescend(), pointer->endDescend(), [&](const PcodeOp *op) {
+    return op->code() == CPUI_STORE && op->getIn(1) == pointer && op->getIn(2)->isInput() && op->getIn(2)->getAddr() == link.getAddr();
+  });
+}
+
 // Whether the function reads a register that its recovered prototype does not account for. Such
 // a prototype is incomplete, and Ghidra's parameter analysis does not pass it on to callers either.
 static bool reads_unexplained_register(Funcdata *fd) {
@@ -1120,8 +1132,9 @@ static bool reads_unexplained_register(Funcdata *fd) {
     const string &name = entry->getSymbol()->getName();
     if (name.compare(0, 3, "in_") != 0 || name == "in_FS_OFFSET") continue;
     if (entry->isDynamic()) continue;
-    const Address &addr = static_cast<const MapEntry *>(entry)->getAddr();
-    if (addr.getSpace()->getType() != IPTR_SPACEBASE) return true;
+    const MapEntry *mapped = static_cast<const MapEntry *>(entry);
+    if (name == "in_x18" && saves_to_shadow_stack(fd, mapped)) continue;
+    if (mapped->getAddr().getSpace()->getType() != IPTR_SPACEBASE) return true;
   }
   return false;
 }
