@@ -79,8 +79,9 @@ enum Command {
         detail: bool,
     },
     /// Scores two analyzer output directories binary by binary and prints each count that moved,
-    /// with the binaries it moved in. Fails when a binary lost its analysis, and otherwise with
-    /// exit status 3 when a total got worse, each total printed as a `Worse:` line.
+    /// with the binaries it moved in. Fails when a binary lost its analysis, or has none in `base`
+    /// though `<base>.log` does not say that it could not be read, and otherwise with exit status 3
+    /// when a total got worse, each total printed as a `Worse:` line.
     Compare { base: PathBuf, head: PathBuf },
     /// Holds the `Worse:` lines of the comparisons of a run, in the file `found`, to the lines a
     /// change added to the record of accepted losses, which is the file `before` at the base and
@@ -236,7 +237,19 @@ fn score_dir(corpus: &Path, dir: &Path) -> Result<Vec<(String, score::Score)>> {
 const LOSSES_ONLY: i32 = 3;
 
 fn run_compare(corpus: &Path, base: &Path, head: &Path) -> Result<()> {
-    let (changes, missing) = compare::compare(&score_dir(corpus, base)?, &score_dir(corpus, head)?);
+    let (base_scores, head_scores) = (score_dir(corpus, base)?, score_dir(corpus, head)?);
+    anyhow::ensure!(!base_scores.is_empty() || !head_scores.is_empty(), "neither {} nor {} has an analysis to compare", base.display(), head.display());
+    let log = std::fs::read_to_string(format!("{}.log", base.display())).unwrap_or_default();
+    let unanalyzed = compare::unanalyzed(&base_scores, &head_scores, &log);
+    anyhow::ensure!(
+        unanalyzed.is_empty(),
+        "the base {} has no analysis for {} of {} binaries, such as {}. Remove {0}.done, and check.sh makes it again",
+        base.display(),
+        unanalyzed.len(),
+        head_scores.len(),
+        unanalyzed[0]
+    );
+    let (changes, missing) = compare::compare(&base_scores, &head_scores);
     println!("{} against {}", head.display(), base.display());
     compare::print(&changes, &missing);
     let name = |path: &Path| path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
