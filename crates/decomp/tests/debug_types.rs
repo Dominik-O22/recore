@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use recore::report::CallTarget;
 use recore_decomp::Session;
 use recore_decomp::types::{self, Base, Importer, Type};
 
@@ -21,7 +22,8 @@ fn decompiled(name: &str, function: &str, layout: &str) -> (String, String) {
     let mut importer = Importer::new(&debug, Default::default());
     importer.globals(&mut session);
     let addr = debug.functions.iter().find(|found| found.name == function).expect("the function is described").addr;
-    importer.functions(&mut session, [addr]);
+    let called = analysis.calls.iter().filter_map(|call| if let CallTarget::Function(to) = call.target { Some(to) } else { None });
+    importer.functions(&mut session, std::iter::once(addr).chain(called));
     (session.decompile(addr).unwrap().c_text, session.type_layout(layout).unwrap())
 }
 
@@ -236,13 +238,37 @@ fn altered(name: &str, offset: usize, bytes: &[u8]) -> types::Types {
     recore_decomp::dwarf::types(&path, recore::image::Machine::X86_64).unwrap()
 }
 
-/// Go has a calling convention of its own, which its debug information does not say.
+/// Before Go passed anything in registers its functions took all from the stack, which no prototype
+/// says. Its compiler did not name the register convention then.
 #[test]
-fn a_go_program_gives_types_and_variables_and_no_prototypes() {
+fn an_old_go_program_gives_types_and_variables_and_no_prototypes() {
     const LANGUAGE: usize = 0x11;
     let debug = altered("again-go", LANGUAGE, &[gimli::DW_LANG_Go.0 as u8]);
     assert!(debug.functions.is_empty());
     assert!(matches!(debug.get(debug.globals[0].kind), Type::Composite { name, .. } if name == "state"));
+}
+
+/// A string takes two registers of Go's convention and a slice three, several results are one
+/// struct, and a function value is called through the closure it points to.
+#[test]
+fn a_go_function_takes_and_returns_what_its_source_says() {
+    let c_of = |function: &str| decompiled("regabi.elf", function, "int8").0;
+    let pick = c_of("main.pick");
+    assert!(pick.starts_with("\n(string, bool) ") && pick.contains("([]string xs,int8 i)"), "{pick}");
+    assert!(pick.contains(".r0.len = xs.array[i].len;"), "{pick}");
+    let first = c_of("main.first");
+    assert!(first.starts_with("\nstring ") && first.contains("([]string xs)"), "{first}");
+    let apply = c_of("main.apply");
+    assert!(apply.starts_with("\nint8 ") && apply.contains("(**f)(x)"), "{apply}");
+    // An array of two is returned on the stack, which no prototype can say.
+    let table = c_of("main.table");
+    assert!(!table.contains("[2]"), "{table}");
+    // The routine that makes room for a pointer the collector is told of keeps `p` and `v`.
+    let keep = c_of("main.keep");
+    assert!(keep.contains("= v;") && keep.contains("[1] = *p;") && keep.contains("  *p = v;"), "{keep}");
+    // Of a function in assembly, the debug information says only where it is.
+    let same = c_of("main.same");
+    assert!(same.contains("(a,b,n)"), "{same}");
 }
 
 /// No compiler writes these, but a file can hold them: the type of `*table` is made `const` itself,

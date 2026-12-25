@@ -1711,6 +1711,8 @@ RdSession *rd_session_new(const char *spec_dir, const char *language, const RdSe
     session->image = new SectionImage(language, sections, count);
     session->arch = new SectionArchitecture(session->image, &session->messages);
     session->arch->init(session->store);
+    // Every function of a Go program has it.
+    if (ProtoModel *go = session->arch->getModel("golang")) go->setPrintInDecl(false);
     session->arch->start_types = [session](Funcdata &fd) { recover_structs(session, fd); };
     session->arch->returns_no_value = [session](Funcdata &fd, ParamActive &active) { return returns_what_callers_read(session, fd, active); };
     session->arch->argument_names = [session](const FuncCallSpecs &call) { return argument_names(session, call); };
@@ -2840,6 +2842,7 @@ static Datatype *decode_type(Architecture *arch, const Element *element) {
 static void decode_prototype(Architecture *arch, const Element *element, PrototypePieces &pieces) {
   string model = attribute(element, "model");
   pieces.model = model.empty() ? arch->defaultfp : arch->getModel(model);
+  if (pieces.model == nullptr) throw LowlevelError("no calling convention " + model);
   const List &children = element->getChildren();
   if (children.empty()) throw LowlevelError("prototype without a return type");
   for (size_t i = 0; i < children.size(); ++i) {
@@ -2880,12 +2883,19 @@ static string add_types(RdSession *session, const char *xml) {
         PrototypePieces pieces;
         decode_prototype(arch, element, pieces);
         arch->types->getTypedef(arch->types->getTypeCode(pieces), name, stoull(attribute(element, "id")), 0);
+      } else if (tag == "function" && element->getChildren().empty()) {
+        ProtoModel *model = arch->getModel(attribute(element, "model"));
+        if (model == nullptr) throw LowlevelError("no calling convention " + attribute(element, "model"));
+        FuncProto &prototype = session->function(stoull(attribute(element, "addr"), nullptr, 16))->getFuncProto();
+        prototype.setModel(model);
+        prototype.setModelLock(true);
       } else if (tag == "function") {
         PrototypePieces pieces;
         decode_prototype(arch, element, pieces);
-        // A parameter the convention has no place for would be stored at no address at all.
+        // A parameter the convention has no place for would be stored at no address at all. A result
+        // of Go's that finds none is on the stack, where no prototype can say it is.
         vector<ParameterPieces> storage;
-        pieces.model->assignParameterStorage(pieces, storage, true);
+        pieces.model->assignParameterStorage(pieces, storage, pieces.model != arch->getModel("golang"));
         for (size_t i = 1; i < storage.size(); ++i)
           if (storage[i].addr.isInvalid()) throw LowlevelError("the calling convention has no place for a parameter");
         Funcdata *fd = session->function(stoull(attribute(element, "addr"), nullptr, 16));

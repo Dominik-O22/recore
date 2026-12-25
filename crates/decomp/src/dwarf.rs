@@ -191,6 +191,7 @@ struct Reader<'a> {
     /// Classes with a virtual base, which their members leave out.
     virtual_bases: HashSet<TypeId>,
     units: Vec<gimli::Unit<Slice<'a>>>,
+    calls: Vec<Calls>,
     /// Per unit, where it starts in the `.debug_info` of its file, for references from one
     /// unit into another.
     starts: Vec<usize>,
@@ -207,7 +208,21 @@ struct Reader<'a> {
     /// value, because copying one runs code: the ones the compiler marks, and the ones with a
     /// destructor.
     by_reference: HashSet<TypeId>,
+    /// The structs made of the results of Go functions that have several, each with the types of
+    /// those, which are laid out once all types are read.
+    results: Vec<(TypeId, Vec<TypeId>)>,
     types: Types,
+}
+
+/// How the functions of a unit are called.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Calls {
+    /// The way the target's C compilers do.
+    AsC,
+    /// The way Go does where it passes arguments in registers: `golang` in the compiler specs.
+    AsGo,
+    /// The way Go did before that, all on the stack. No prototype says so.
+    AsOldGo,
 }
 
 /// Where a parameter is as its function is entered, as its DWARF location says.
@@ -293,9 +308,7 @@ fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Re
         let clones: HashSet<u64> = file.symbols().filter(|symbol| symbol.name().is_ok_and(|name| [".isra.", ".constprop.", ".part."].iter().any(|mark| name.contains(mark)))).map(|symbol| symbol.address()).collect();
         let (mut functions, mut globals) = (Vec::new(), Vec::new());
         for (index, (survey, ())) in surveys.into_iter().enumerate() {
-            // Go passes arguments and results in registers of its own, and describes a result as one
-            // more parameter: read as C's, its prototypes are wrong.
-            let prototypes = reader.language(index) != Some(gimli::DW_LANG_Go);
+            let prototypes = reader.calls[index] != Calls::AsOldGo;
             functions.extend(survey.functions.into_iter().map(|(offset, addr)| ((index, offset), addr, prototypes)));
             globals.extend(survey.globals.into_iter().map(|(offset, addr)| ((index, offset), addr)));
         }
@@ -313,6 +326,9 @@ fn read(path: &Path, machine: Machine, locations: bool, roots: &[PathBuf]) -> Re
             reader.global(die, addr);
         }
         reader.pending_members();
+        for (id, kinds) in std::mem::take(&mut reader.results) {
+            reader.types.set_members(id, &kinds);
+        }
         reader.as_passed(machine);
         reader.types.finish();
         Ok(Located { types: reader.types, functions: parameters, virtual_bases: reader.virtual_bases })
@@ -403,11 +419,12 @@ fn with_reader<S: Send, R>(
     surveyed.sort_by_key(|unit| (unit.0, unit.1));
 
     let sup_from = surveyed.iter().position(|unit| unit.0).unwrap_or(surveyed.len());
-    let mut reader = Reader { dwarf, sup, sup_from, variants: locations, virtual_bases: HashSet::new(), units: Vec::new(), starts: Vec::new(), scopes: Vec::new(), seen: HashMap::new(), pending: Vec::new(), filling: Vec::new(), by_reference: HashSet::new(), types: Types::new(pointer) };
+    let mut reader = Reader { dwarf, sup, sup_from, variants: locations, virtual_bases: HashSet::new(), units: Vec::new(), calls: Vec::new(), starts: Vec::new(), scopes: Vec::new(), seen: HashMap::new(), pending: Vec::new(), filling: Vec::new(), by_reference: HashSet::new(), results: Vec::new(), types: Types::new(pointer) };
     let mut found = Vec::new();
     for (from_sup, start, unit, (mut survey, more)) in surveyed {
         reader.starts.push(start);
         reader.units.push(unit);
+        reader.calls.push(reader.calls_of(reader.units.len() - 1));
         reader.scopes.push(std::mem::take(&mut survey.scopes));
         // The supplementary file holds what units share, which has no address of its own.
         if !from_sup {
@@ -503,13 +520,16 @@ impl<'a> Reader<'a> {
         self.units[die.0].entry(die.1).ok()
     }
 
-    /// The language the source of the unit at `unit` is written in.
-    fn language(&self, unit: usize) -> Option<gimli::DwLang> {
+    /// How the functions of the unit at `unit` are called. Go's compiler says in its name for
+    /// itself that it uses registers: `Go cmd/compile go1.27.4; regabi`.
+    fn calls_of(&self, unit: usize) -> Calls {
         let mut entries = self.units[unit].entries();
-        match entries.next_dfs().ok()??.attr_value(gimli::DW_AT_language)? {
-            gimli::AttributeValue::Language(language) => Some(language),
-            _ => None,
+        let Ok(Some(root)) = entries.next_dfs() else { return Calls::AsC };
+        if root.attr_value(gimli::DW_AT_language) != Some(gimli::AttributeValue::Language(gimli::DW_LANG_Go)) {
+            return Calls::AsC;
         }
+        let producer = root.attr_value(gimli::DW_AT_producer).and_then(|producer| self.dwarf_of(unit).attr_string(&self.units[unit], producer).ok());
+        if producer.is_some_and(|producer| producer.to_string_lossy().contains("regabi")) { Calls::AsGo } else { Calls::AsOldGo }
     }
 
     /// The debug information the unit at `unit` is part of: the file's, or the supplementary
@@ -646,6 +666,16 @@ impl<'a> Reader<'a> {
                     kind = self.types.add(Type::Array { element: kind, count });
                 }
                 kind
+            }
+            // A function value of Go points to a closure, whose first word points to the code.
+            gimli::DW_TAG_subroutine_type if self.calls[die.0] != Calls::AsC => {
+                let id = self.types.add(Type::Pointer(VOID));
+                self.seen.insert(die, id);
+                let prototype = self.prototype(die);
+                let function = self.types.add(Type::Function(prototype));
+                let code = self.types.add(Type::Pointer(function));
+                self.types.types[id as usize] = Type::Pointer(code);
+                id
             }
             gimli::DW_TAG_subroutine_type => {
                 let prototype = self.prototype(die);
@@ -819,6 +849,9 @@ impl<'a> Reader<'a> {
     /// The prototype the function or function type at `die` declares, as the source has it.
     /// [`Reader::as_passed`] turns it into what the machine code sees.
     fn prototype(&mut self, die: Die) -> Prototype {
+        if self.calls[die.0] != Calls::AsC {
+            return self.go_prototype(die);
+        }
         let returns = self.type_of(die);
         let children: Vec<(Die, gimli::DwTag)> = self.children(die, |child, entry| Some((child, entry.tag())));
         let mut prototype = Prototype { returns, params: Vec::new(), variadic: false, convention: None };
@@ -834,6 +867,35 @@ impl<'a> Reader<'a> {
             }
         }
         prototype
+    }
+
+    /// The same for a function or function type of Go, which lists its results among its
+    /// parameters and marks them. Several results are a struct of them, `(int, error)`. A copy that is
+    /// not inlined lists them all, where the entry it is a copy of leaves out results without a name.
+    fn go_prototype(&mut self, die: Die) -> Prototype {
+        let (mut params, mut results) = (Vec::new(), Vec::new());
+        for child in self.children(die, |child, entry| (entry.tag() == gimli::DW_TAG_formal_parameter).then_some(child)) {
+            let kind = self.type_of(child);
+            if self.attr(child, gimli::DW_AT_variable_parameter).is_some_and(|(_, value)| value == gimli::AttributeValue::Flag(true)) {
+                let name = self.attr(child, gimli::DW_AT_type).and_then(|(unit, value)| self.reference(unit, value)).map(|kind| self.qualified(kind));
+                results.push((name.unwrap_or_default(), kind));
+            } else {
+                params.push((self.qualified(child), kind));
+            }
+        }
+        let returns = match &results[..] {
+            [] => VOID,
+            [(_, kind)] => *kind,
+            _ => {
+                let (names, kinds): (Vec<String>, Vec<TypeId>) = results.into_iter().unzip();
+                let (id, fill) = self.types.named(Named::Struct, &format!("({})", names.join(", ")), 0);
+                if fill {
+                    self.results.push((id, kinds));
+                }
+                id
+            }
+        };
+        Prototype { returns, params, variadic: false, convention: Some("golang") }
     }
 
     /// Rewrites every prototype from what the source says to what the machine code does, once
@@ -887,9 +949,34 @@ impl<'a> Reader<'a> {
             return;
         }
         let name = self.qualified(die);
-        let prototype = self.prototype(die);
+        let mut prototype = self.prototype(die);
+        // Of a function in assembly Go's linker says where it is and not what it takes.
+        if self.calls[die.0] != Calls::AsC && self.is_assembly(die) {
+            if name.starts_with("runtime.gcWriteBarrier") {
+                let pointer = self.types.add(Type::Pointer(VOID));
+                prototype.returns = self.types.add(Type::Pointer(pointer));
+                prototype.convention = Some("golang_write_barrier");
+            } else if !name.starts_with("runtime.morestack") {
+                // One called `.abi0` finds its arguments on the stack.
+                if !name.ends_with(".abi0") {
+                    self.types.conventions.insert(addr, "golang");
+                }
+                return;
+            }
+        }
         let prototype = self.types.add(Type::Function(prototype));
         self.types.functions.push(crate::types::Function { addr, name, prototype });
+    }
+
+    /// Whether the function at `die` is written in Go's assembly.
+    fn is_assembly(&self, die: Die) -> bool {
+        let unit = &self.units[die.0];
+        let file = || {
+            let gimli::AttributeValue::FileIndex(index) = self.entry(die)?.attr_value(gimli::DW_AT_decl_file)? else { return None };
+            let path = unit.line_program.as_ref()?.header().file(index)?.path_name();
+            self.dwarf_of(die.0).attr_string(unit, path).ok()
+        };
+        file().is_some_and(|path| path.slice().ends_with(b".s"))
     }
 
     /// The parameters of the function at `addr`, whose definition is at `die`, with where each

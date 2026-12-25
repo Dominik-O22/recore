@@ -103,6 +103,8 @@ pub struct Types {
     pub types: Vec<Type>,
     /// At most one per address.
     pub functions: Vec<Function>,
+    /// The calling conventions of functions of which no more is known, by address.
+    pub conventions: HashMap<u64, &'static str>,
     pub globals: Vec<Global>,
     /// Whether code reaches each global by its own address, as an IL2CPP build's code reaches
     /// its usage slots, so that the addresses a function's code refers to name every global it
@@ -132,7 +134,7 @@ impl Types {
         let sized = ["int", "uint", "float", "undefined", "wchar"].iter().flat_map(|base| [1, 2, 4, 8, 10, 16].map(|size| format!("{base}{size}")));
         let taken = ["void", "bool", "char", "code", "undefined"].map(String::from).into_iter().chain(sized);
         let names = taken.map(|name| (name, (VOID, Named::Typedef, TAKEN))).collect();
-        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, pointer, names }
+        Types { types: vec![Type::Void, Type::Base { base: Base::Unknown, size: 8 }], functions: Vec::new(), conventions: HashMap::new(), globals: Vec::new(), globals_by_reference: false, functions_by_name: false, pointer, names }
     }
 
     /// Whether the engine has a type called `name` from the start, such as `uint4`.
@@ -195,6 +197,32 @@ impl Types {
     pub fn set_fields(&mut self, id: TypeId, members: Vec<Field>) {
         if let Type::Composite { fields, .. } = &mut self.types[id as usize] {
             *fields = members;
+        }
+    }
+
+    /// Makes the struct [`Types::named`] handed out as declared one of members of `kinds`, called
+    /// `r0`, `r1` and so on, each at the next place it is aligned at.
+    pub fn set_members(&mut self, id: TypeId, kinds: &[TypeId]) {
+        let (mut fields, mut end, mut widest) = (Vec::with_capacity(kinds.len()), 0u64, 1);
+        for (index, &kind) in kinds.iter().enumerate() {
+            let align = self.align(kind, 8);
+            widest = widest.max(align);
+            let offset = end.next_multiple_of(align);
+            fields.push(Field { name: format!("r{index}"), offset, kind, bits: None });
+            end = offset.saturating_add(self.size(kind)).min(u64::from(u32::MAX));
+        }
+        if let Type::Composite { size, fields: members, .. } = &mut self.types[id as usize] {
+            (*size, *members) = (end.next_multiple_of(widest), fields);
+        }
+    }
+
+    /// The alignment of a value of type `id`, no more than a pointer's, from its members to `depth`.
+    fn align(&self, id: TypeId, depth: u32) -> u64 {
+        let id = self.untypedef(id);
+        match self.get(id) {
+            Type::Array { element, .. } if depth > 0 => self.align(*element, depth - 1),
+            Type::Composite { fields, .. } if depth > 0 => fields.iter().map(|field| self.align(field.kind, depth - 1)).max().unwrap_or(1),
+            _ => self.size(id).clamp(1, self.pointer).next_power_of_two(),
         }
     }
 
@@ -705,6 +733,12 @@ impl<'a> Writer<'a> {
         self.out.push_str("</function>\n");
     }
 
+    /// Writes that the function at `addr`, whose prototype is not known, is called as `convention`
+    /// says.
+    pub fn convention(&mut self, addr: u64, convention: &str) {
+        let _ = writeln!(self.out, r#"<function addr="{addr:x}" model="{convention}"/>"#);
+    }
+
     /// Writes the global variable `global` and the types it is built from.
     pub fn global(&mut self, global: &Global) {
         if self.types.size(global.kind) == 0 {
@@ -823,6 +857,10 @@ impl<'a> Importer<'a> {
                     (Compiled::As(prototype), _) => self.writer.function(addr, &prototype),
                     _ => {}
                 }
+            } else if let Some(convention) = self.types.conventions.get(&addr)
+                && self.given.insert(addr)
+            {
+                self.writer.convention(addr, convention);
             }
         }
         self.flush(session);
