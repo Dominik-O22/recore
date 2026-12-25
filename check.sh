@@ -58,17 +58,28 @@ while [ $# -gt 0 ]; do
 done
 # What still runs in the background ends with this script, however that ends. It would else hold
 # the machine's lock, and write beside the next run's output.
-# All of them from one listing, since a corpus that starts between two would be missed.
+# Each is stopped before it is killed, and they are listed until no new one shows, since one that
+# still ran could start another after the listing.
+stop_descendants() {
+  local seen= found
+  while found="$(descendants)" && [ "$found" != "$seen" ]; do
+    seen="$found"
+    kill -STOP $found 2>/dev/null || true
+  done
+  [ -z "$seen" ] || kill -KILL $seen 2>/dev/null || true
+}
+# Those of this script, without the ones that make the list.
 descendants() {
-  ps -eo pid=,ppid= | awk -v root="$1" '
+  local self="$BASHPID"
+  ps -eo pid=,ppid= | awk -v root="$$" -v self="$self" '
     { children[$2] = children[$2] " " $1 }
     function walk(pid, of, count, i) {
       count = split(children[pid], of, " ")
-      for (i = 1; i <= count; i++) { print of[i]; walk(of[i]) }
+      for (i = 1; i <= count; i++) if (of[i] != self) { print of[i]; walk(of[i]) }
     }
     END { walk(root) }'
 }
-trap 'kill $(descendants "$$") 2>/dev/null || true' EXIT
+trap stop_descendants EXIT
 trap 'exit 130' INT TERM
 # Only the crates the loop needs; other crates may be mid-change. The base is built with the same
 # ones, since cargo picks the features of what they share by them, and the programs would differ.
