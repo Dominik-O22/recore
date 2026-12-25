@@ -139,11 +139,11 @@ private:
   /// XML character sequences without consuming.
   /// \return the next byte value as an integer
   int4 getxmlchar(void) {
-    char c;	    
     int4 ret=lookahead[pos];
     if (!endofstream) {
-      s.get(c); 
-      if (s.eof()||(c=='\0')) {
+      // recore: from the buffer, since `istream::get` checks the whole stream for each character
+      int4 c = s.rdbuf()->sbumpc();
+      if (c==std::char_traits<char>::eof()||(c=='\0')) {
 	endofstream = true;
 	lookahead[pos] = '\n';
       }
