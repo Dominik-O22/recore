@@ -578,6 +578,17 @@ class LazyScope : public ScopeInternal {
   set<pair<string, Address>> pending_names;
   // What was said of pending functions, done to each as it is declared.
   multimap<Address, std::function<void(Funcdata &)>> facts;
+  // The symbols one decompilation put here with a type it only inferred, while it runs.
+  set<Symbol *> guesses;
+  bool guessing = false;
+
+ protected:
+  void addSymbolInternal(Symbol *sym) override {
+    ScopeInternal::addSymbolInternal(sym);
+    if (guessing && !sym->isTypeLocked()) guesses.insert(sym);
+  }
+
+ private:
 
   // Declares the pending function at `at`, which must be one.
   void declare_one(map<Address, Pending>::iterator at) {
@@ -640,6 +651,21 @@ class LazyScope : public ScopeInternal {
 
  public:
   explicit LazyScope(Architecture *g) : ScopeInternal(0, "", g) {}
+
+  void removeSymbol(Symbol *symbol) override {
+    guesses.erase(symbol);
+    ScopeInternal::removeSymbol(symbol);
+  }
+
+  // The engine names each global a function uses and gives it the type and size it has there, and
+  // the next function that uses the global then takes both as declared. So what a decompilation
+  // adds between `guess` and `forget_guesses` goes with it, and each function finds its own.
+  void guess() { guessing = true; }
+  void forget_guesses() {
+    guessing = false;
+    for (Symbol *symbol : set<Symbol *>(std::move(guesses))) ScopeInternal::removeSymbol(symbol);
+    guesses.clear();
+  }
 
   // Does `fact` to the function at `addr` as it is declared, and says so, if it is pending.
   bool when_declared(const Address &addr, std::function<void(Funcdata &)> &fact) {
@@ -4855,6 +4881,8 @@ static bool narrow_parameters(RdSession *session, Funcdata *fd) {
 int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err, size_t errlen) {
   Funcdata *fd = nullptr;
   SectionArchitecture *arch = session->arch;
+  LazyScope *global = static_cast<LazyScope *>(arch->symboltab->getGlobalScope());
+  global->guess();
   // A prototype that was declared, not recovered, is the whole truth and stays as it is.
   bool declared = false;
   bool spills = false;
@@ -5117,6 +5145,7 @@ int rd_decompile(RdSession *session, uint64_t addr, RdDecompiled *out, char *err
   // Drop the p-code, varnodes and inferred (unlocked) prototype: they are large, and a failed
   // run leaves them half built. Overrides and the function symbol itself are kept.
   if (fd != nullptr) guarded(nullptr, 0, [&] { arch->clearAnalysis(fd); });
+  global->forget_guesses();
   return ok;
 }
 
