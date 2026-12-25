@@ -5223,6 +5223,18 @@ int4 ActionUnjustifiedParams::apply(Funcdata &data)
       newcontainer = proto.unjustifiedInputParam(vdata.getAddr(),vdata.size,vdata);
     } while(newcontainer);
 
+    // recore: an input that starts in the container and ends past it can't be cut out of it.
+    // Upstream gives up on the function. The inputs stay as they are here.
+    Address last = vdata.getAddr() + (vdata.size - 1);
+    bool straddles = false;
+    VarnodeDefSet::const_iterator within = data.beginDef(Varnode::input,vdata.getAddr());
+    VarnodeDefSet::const_iterator past = data.endDef(Varnode::input,last);
+    for(;within != past;++within) {
+      if ((*within)->getOffset() + ((*within)->getSize()-1) > last.getOffset())
+	straddles = true;
+    }
+    if (straddles) continue;
+
     data.adjustInputVarnodes(vdata.getAddr(),vdata.size);
     // Reset iterator because of additions and deletions
     iter = data.beginDef(Varnode::input,vdata.getAddr());
