@@ -141,6 +141,170 @@
 	ret
 	.size with_shadow_call_stack, . - with_shadow_call_stack
 
+	.macro protected name, slot, store, local, load, place="mrs x8, SP_EL0"
+	function \name
+	sub	sp, sp, #48
+	str	x30, [x18], #8
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	str	x8, [sp, #24]
+	\store
+	add	x0, sp, #\local
+	bl	fill
+	\load
+	\place
+	ldr	x8, [x8, #1504]
+	ldr	x9, [sp, #\slot]
+	cmp	x8, x9
+	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	ldr	x30, [x18, #-8]!
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size \name, . - \name
+	.endm
+
+	protected with_canary, 24, "", 8, "ldr w0, [sp, #8]"
+	// A value of the canary's size right below it, whose address is taken.
+	protected value_below_canary, 24, "sdiv x1, x1, x2; str x1, [sp, #16]", 16, "ldr x0, [sp, #16]"
+	// What it compares is not what it saved.
+	protected other_slot, 16, "", 8, "ldr w0, [sp, #8]"
+	// What it compares with is not where the canary came from.
+	protected other_source, 24, "", 8, "ldr w0, [sp, #8]", "adrp x8, table; ldr x8, [x8, :lo12:table]"
+	// buffer[16] = 0, of 16 bytes, and out[0] = buffer[16].
+	protected writes_past_buffer, 24, "", 8, "strb wzr, [sp, #24]"
+	protected reads_past_buffer, 24, "ldr w9, [sp, #24]; str w9, [x0]", 8, ""
+	protected passes_canary, 24, "", 24, ""
+	// long buffer[2] = {0}, then buffer[fill(buffer)].
+	protected indexes_buffer, 24, "stp xzr, xzr, [sp, #8]", 8, "add x8, sp, #8; ldr x0, [x8, x0, lsl #3]"
+	// kept = buffer + 16.
+	protected keeps_address, 24, "", 8, "adrp x9, kept; add x10, sp, #24; str x10, [x9, :lo12:kept]"
+	// *(int *)((x0 ? buffer : x1) + 16) = 0.
+	protected writes_past_either, 24, "add x9, sp, #8; cmp x0, #0; csel x9, x9, x1, ne; str wzr, [x9, #16]", 8, ""
+	// for (p = buffer; p != buffer + 16; p += 4), whose end is where the canary is.
+	protected ends_at_canary, 24, "", 8, "add x19, sp, #8; add x20, sp, #24; 2: mov x0, x19; bl fill; add x19, x19, #4; cmp x19, x20; b.ne 2b"
+
+	// if (x1 == 5) leads to the branch of the check too.
+	function shared_branch
+	sub	sp, sp, #48
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mov	x19, x1
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	str	x8, [sp, #24]
+	add	x0, sp, #8
+	bl	fill
+	cbz	w0, 4f
+	cmp	x19, #5
+	b	5f
+4:	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	ldr	x9, [sp, #24]
+	cmp	x8, x9
+5:	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size shared_branch, . - shared_branch
+
+	function one_return_unchecked
+	sub	sp, sp, #48
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	str	x8, [sp, #24]
+	cbz	x1, 3f
+	add	x0, sp, #8
+	bl	fill
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+3:	mrs	x8, SP_EL0
+	ldr	x8, [x8, #1504]
+	ldr	x9, [sp, #24]
+	cmp	x8, x9
+	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size one_return_unchecked, . - one_return_unchecked
+
+	// As GCC has it, which clears the register of the canary before the function returns.
+	.macro protected_by_gcc name, last, load, place="mrs x0, SP_EL0", offset=1384
+	function \name
+	sub	sp, sp, #48
+	\place
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	ldr	x2, [x0, #\offset]
+	str	x2, [sp, #24]
+	mov	x2, #0
+	add	x0, sp, #8
+	bl	fill
+	\last
+	\place
+	ldr	x2, [sp, #24]
+	ldr	x1, [x0, #\offset]
+	subs	x2, x2, x1
+	mov	x1, #0
+	b.ne	1f
+	\load
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	stp	x19, x20, [sp, #32]
+	bl	__stack_chk_fail
+	.size \name, . - \name
+	.endm
+
+	protected_by_gcc with_gcc_canary, "", "ldr w0, [sp, #8]"
+	protected_by_gcc returns_nothing, "bl compare_exchange", ""
+	// Outside a kernel the canary is a variable, whose address the global offset table holds.
+	protected_by_gcc returns_nothing_either, "bl compare_exchange", "", "adrp x0, table; ldr x0, [x0, :lo12:table]", 0
+
+	// The zero that clears the register is also what the function returns.
+	function returns_the_zero
+	sub	sp, sp, #48
+	mrs	x3, SP_EL0
+	stp	x29, x30, [sp, #32]
+	add	x29, sp, #32
+	mov	w4, w0
+	ldr	x0, [x3, #1384]
+	str	x0, [sp, #24]
+	mov	x0, #0
+	cbz	w4, 2f
+	add	x0, sp, #8
+	bl	fill
+	// A check whose failure comes right after it.
+	mrs	x0, SP_EL0
+	ldr	x2, [sp, #24]
+	ldr	x1, [x0, #1384]
+	subs	x2, x2, x1
+	mov	x1, #0
+	b.eq	3f
+	bl	__stack_chk_fail
+3:	mov	w0, #1
+	// The address of the task moves once more.
+2:	mrs	x1, SP_EL0
+	mov	x3, x1
+	ldr	x2, [sp, #24]
+	ldr	x1, [x3, #1384]
+	subs	x2, x2, x1
+	mov	x1, #0
+	b.ne	1f
+	ldp	x29, x30, [sp, #32]
+	add	sp, sp, #48
+	ret
+1:	bl	__stack_chk_fail
+	.size returns_the_zero, . - returns_the_zero
+
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps
 	.type cpu_hwcaps, %object
@@ -148,6 +312,17 @@
 cpu_hwcaps:
 	.xword 0
 	.size cpu_hwcaps, 8
+
+table:
+	.xword guard
+guard:
+	.xword 0
+
+	.globl kept
+	.type kept, %object
+kept:
+	.xword 0
+	.size kept, 8
 
 	.globl users
 	.type users, %object

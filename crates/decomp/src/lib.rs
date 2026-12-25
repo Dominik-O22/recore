@@ -745,19 +745,24 @@ impl Session {
         Ok(())
     }
 
-    /// Has the instructions of idioms read as what stands in for them: see
+    /// Has the instructions of idioms in `function` read as what stands in for them: see
     /// [`recore::idioms`].
-    pub fn fold(&mut self, folds: &[(u64, Fold)]) {
+    pub fn fold(&mut self, function: u64, folds: &[(u64, Fold)]) {
         for &(addr, fold) in folds {
             let (kind, word) = match fold {
                 Fold::Reads(word) => (ffi::RD_FOLD_READS, word),
                 Fold::AtomicLoad => (ffi::RD_FOLD_ATOMIC_LOAD, 0),
                 Fold::AtomicStore(word) => (ffi::RD_FOLD_ATOMIC_STORE, word),
+                Fold::Canary(word) => (ffi::RD_FOLD_CANARY, word),
+                Fold::CanaryStore(register) => (ffi::RD_FOLD_CANARY_STORE, register),
+                Fold::CanaryCheck(register) => (ffi::RD_FOLD_CANARY_CHECK, register),
+                Fold::CanarySlot(offset) => (ffi::RD_FOLD_CANARY_SLOT, offset as u32),
                 Fold::LeftOver(register) => (ffi::RD_FOLD_LEFT_OVER, register),
+                Fold::CanaryLeftOver(register) => (ffi::RD_FOLD_CANARY_LEFT_OVER, register),
                 Fold::OpensUserAccess => (ffi::RD_FOLD_OPENS_USER_ACCESS, 0),
                 Fold::ClosesUserAccess => (ffi::RD_FOLD_CLOSES_USER_ACCESS, 0),
             };
-            unsafe { ffi::rd_fold(self.raw.as_ptr(), addr, kind, word) };
+            unsafe { ffi::rd_fold(self.raw.as_ptr(), function, addr, kind, word) };
         }
     }
 

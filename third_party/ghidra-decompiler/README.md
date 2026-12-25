@@ -81,9 +81,9 @@ SLEIGH compiler. The `.sla` format version must match the engine.
   `/* atomic with its load */` after the store. Marked with `recore:` comments.
 
 - `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
-  `AncestorRealistic::enterNode`: a register that an idiom used, such as the
-  status of an exclusive store, holds nothing that a call takes or the function returns, once
-  `crates/decomp` has folded the idiom away. The virtual method says no in the engine. Marked with `recore:` comments.
+  `AncestorRealistic::enterNode`: a register that an idiom used, such as the stack
+  protector, holds nothing that a call takes or the function returns, once `crates/decomp` has
+  folded the idiom away. The virtual method says no in the engine. Marked with `recore:` comments.
 
 - `cpp/architecture.hh`, `cpp/printc.hh` and `cpp/printc.cc`, `Architecture::isLeftOut`: a
   virtual method, which says no in the engine, that `PrintC::skipUnnamed` and
