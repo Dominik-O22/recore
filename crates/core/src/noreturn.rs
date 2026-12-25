@@ -32,11 +32,19 @@ const NAMES: &[&str] = &[
     "__cxa_call_unexpected",
     "_Unwind_Resume",
     "_ZSt9terminatev",
+    "_ZSt17rethrow_exceptionNSt15__exception_ptr13exception_ptrE",
     "_ZSt21__glibcxx_assert_failPKciS0_S0_",
     // macOS: what `assert` calls, and the Objective-C runtime's `@throw`.
     "__assert_rtn",
     "objc_exception_throw",
     "objc_exception_rethrow",
+    // Other libraries: OpenSSL's failed assertion, libiberty, Qt's `qBadAlloc()`, libpng, Python.
+    "OPENSSL_die",
+    "xexit",
+    "_Z9qBadAllocv",
+    "png_error",
+    "_Py_FatalErrorFunc",
+    "Py_ExitStatusException",
 ];
 
 /// Windows API and Microsoft C runtime functions that never return.
@@ -46,6 +54,7 @@ const WINDOWS_NAMES: &[&str] = &[
     "FreeLibraryAndExitThread",
     "FatalExit",
     "RaiseFailFastException",
+    "_invoke_watson",
     "_CxxThrowException",
     "__std_terminate",
     "terminate",
