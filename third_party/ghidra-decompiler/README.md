@@ -90,7 +90,8 @@ SLEIGH compiler. The `.sla` format version must match the engine.
 - `cpp/architecture.hh`, `Architecture::isLeftOver`, and `cpp/funcdata_varnode.cc`,
   `AncestorRealistic::enterNode`: a register that an idiom used, such as the status of an
   exclusive store, holds nothing that a call takes or the function returns, once
-  `crates/decomp` has folded the idiom away. The virtual method says no in the engine. Marked
+  `crates/decomp` has folded the idiom away. The same goes for what an `hvc` or `smc` returns in
+  `x1` to `x3` when no other instruction reads it. The virtual method says no in the engine. Marked
   with `recore:` comments.
 
 - `cpp/architecture.hh`, `cpp/heritage.hh`, `cpp/heritage.cc` and `cpp/flow.cc`,

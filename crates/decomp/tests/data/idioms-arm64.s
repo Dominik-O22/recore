@@ -396,6 +396,18 @@
 1:	bl	__stack_chk_fail
 	.size hands_on, . - hands_on
 
+	// The result of a hypercall is not what `x0` held before it, and nothing reads `x2`.
+	function hypercall
+	mov	w0, #27
+	mov	x1, xzr
+	hvc	#0
+	cbnz	x0, 1f
+	mov	x0, x1
+	ret
+1:	mov	x0, #-22
+	ret
+	.size hypercall, . - hypercall
+
 	.section .data..read_mostly,"aw",%progbits
 	.globl cpu_hwcaps
 	.type cpu_hwcaps, %object

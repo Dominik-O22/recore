@@ -185,3 +185,10 @@ fn a_trap_that_may_be_something_else_keeps_its_text() {
     assert!(says(&c, "SoftwareBreakpoint(0x800,") && !says(&c, "BUG()") && !says(&c, "WARN()"), "{c:#?}");
     assert!(says(&decompiled("checks_no_call"), "SoftwareBreakpoint(0x8228,"));
 }
+
+#[test]
+fn a_hypercall_gives_its_results() {
+    let c = decompiled("hypercall");
+    let body = ["iVar1 = CallHyperVisor(0);", "uVar2 = smccc_result(1);", "if (iVar1 == 0) {", "return uVar2;", "}", "return 0xffffffffffffffea;", "}"];
+    assert_eq!(c[4..], body);
+}
