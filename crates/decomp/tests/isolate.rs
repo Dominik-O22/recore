@@ -227,7 +227,8 @@ fn the_c_of_a_function_does_not_depend_on_those_decompiled_before_it() {
         }
         let mut worker = start();
         for &function in &functions {
-            assert_eq!(worker.decompile(function, Duration::ZERO).0.status, Status::Timeout);
+            // It times out, unless the child is quicker to answer than this is to look.
+            worker.decompile(function, Duration::ZERO);
         }
         for &function in &functions {
             assert_eq!(c_of(&mut worker, function), alone[&function], "{name} {function:#x}, after a timeout");
