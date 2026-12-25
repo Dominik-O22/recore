@@ -175,25 +175,25 @@ impl Pairing {
         self.new.insert(new)
     }
 
-    /// Pairs the functions that alone on their side have a key: see [`unique_in_both`].
+    /// Pairs the functions of each side that alone on their side have a key, where the other
+    /// side has one with the same key.
     fn pair_unique<K: std::hash::Hash + Eq>(&mut self, old: impl Iterator<Item = (K, u64)>, new: impl Iterator<Item = (K, u64)>, evidence: Evidence) -> bool {
-        unique_in_both(old, new).into_iter().fold(false, |any, (old, new)| self.pair(old, new, evidence) | any)
+        unique_in_both(&by_key(old), &by_key(new)).into_iter().fold(false, |any, (old, new)| self.pair(old, new, evidence) | any)
     }
 }
 
-/// The functions of each side that alone on their side have a key, where the other side has one
-/// with the same key, sorted.
-fn unique_in_both<K: std::hash::Hash + Eq>(old: impl Iterator<Item = (K, u64)>, new: impl Iterator<Item = (K, u64)>) -> Vec<(u64, u64)> {
-    /// Each key to its one function, or to `None` when several have it.
-    fn unique<K: std::hash::Hash + Eq>(keyed: impl Iterator<Item = (K, u64)>) -> FxHashMap<K, Option<u64>> {
-        let mut by_key = FxHashMap::with_capacity_and_hasher(keyed.size_hint().0, Default::default());
-        for (key, entry) in keyed {
-            by_key.entry(key).and_modify(|seen| *seen = None).or_insert(Some(entry));
-        }
-        by_key
+/// Each key to its one function, or to `None` when several have it.
+fn by_key<K: std::hash::Hash + Eq>(keyed: impl Iterator<Item = (K, u64)>) -> FxHashMap<K, Option<u64>> {
+    let mut by_key = FxHashMap::with_capacity_and_hasher(keyed.size_hint().0, Default::default());
+    for (key, entry) in keyed {
+        by_key.entry(key).and_modify(|seen| *seen = None).or_insert(Some(entry));
     }
-    let (old, new) = (unique(old), unique(new));
-    let mut found: Vec<(u64, u64)> = old.into_iter().filter_map(|(key, entry)| Some((entry?, (*new.get(&key)?)?))).collect();
+    by_key
+}
+
+/// The functions that alone on either side have a key, sorted.
+fn unique_in_both<K: std::hash::Hash + Eq>(old: &FxHashMap<K, Option<u64>>, new: &FxHashMap<K, Option<u64>>) -> Vec<(u64, u64)> {
+    let mut found: Vec<(u64, u64)> = old.iter().filter_map(|(key, &entry)| Some((entry?, (*new.get(key)?)?))).collect();
     found.sort_unstable();
     found
 }
@@ -344,24 +344,22 @@ pub fn diff<'a>(old: &'a Program, new: &'a Program) -> Diff {
         // The functions left over whose code could be hashed, with their body and shape.
         let left_old: Vec<(u64, (u64, u64))> = old.entries().filter(|entry| open_old(&pairing, entry)).filter_map(|entry| Some((entry, *old.bodies.get(&entry)?))).collect();
         let left_new: Vec<(u64, (u64, u64))> = new.entries().filter(|entry| open_new(&pairing, entry)).filter_map(|entry| Some((entry, *new.bodies.get(&entry)?))).collect();
-        let bodies = |left: &[(u64, (u64, u64))]| -> Vec<(u64, u64)> { left.iter().map(|&(entry, (body, _))| (body, entry)).collect() };
-        let found = unique_in_both(bodies(&left_old).into_iter(), bodies(&left_new).into_iter());
+        let [bodies_old, bodies_new] = [&left_old, &left_new].map(|left| by_key(left.iter().map(|&(entry, (body, _))| (body, entry))));
         // Functions of one shape can differ in nothing but the line of the source they report. When
         // the lines move, one gets the number another had, and some of the shape find no body like
         // theirs. The texts, such as the function's name beside the line, then go before the body.
-        let (paired_old, paired_new): (FxHashSet<u64>, FxHashSet<u64>) = found.iter().copied().unzip();
-        let alone_old = left_old.iter().filter(|(entry, _)| !paired_old.contains(entry));
-        let alone_new = left_new.iter().filter(|(entry, _)| !paired_new.contains(entry));
+        let alone_old = left_old.iter().filter(|(_, (body, _))| !bodies_new.contains_key(body));
+        let alone_new = left_new.iter().filter(|(_, (body, _))| !bodies_old.contains_key(body));
         let unsure: FxHashSet<u64> = alone_old.chain(alone_new).map(|&(_, (_, shape))| shape).collect();
-        let texts = |side: &Side<'a>, left: &[(u64, (u64, u64))]| -> Vec<((u64, Vec<Cow<'a, str>>), u64)> {
+        let texts = |side: &Side<'a>, left: &[(u64, (u64, u64))]| -> Vec<_> {
             let unsure = left.iter().filter(|(_, (_, shape))| unsure.contains(shape));
             unsure.map(|&(entry, (_, shape))| ((shape, side.texts(entry)), entry)).filter(|((_, texts), _)| !texts.is_empty()).collect()
         };
-        for (from, to) in unique_in_both(texts(&old, &left_old).into_iter(), texts(&new, &left_new).into_iter()) {
+        for (from, to) in unique_in_both(&by_key(texts(&old, &left_old).into_iter()), &by_key(texts(&new, &left_new).into_iter())) {
             let evidence = if old.bodies[&from].0 == new.bodies[&to].0 { Evidence::Body } else { Evidence::Texts };
             progress |= pairing.pair(from, to, evidence);
         }
-        for (from, to) in found {
+        for (from, to) in unique_in_both(&bodies_old, &bodies_new) {
             progress |= pairing.pair(from, to, Evidence::Body);
         }
 
