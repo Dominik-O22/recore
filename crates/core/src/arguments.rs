@@ -2,7 +2,7 @@
 //! them, which it hands on untouched to the functions it calls, and which a caller sets for a
 //! call. A compiler that drops an argument of a function leaves no other mark of it.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::arch::{Arch, Flow};
 use crate::arm64::{Arm64, Insn, State};
@@ -97,6 +97,62 @@ pub fn arguments(image: &Image, analysis: &Analysis, entry: u64, body: &[(u64, u
     found
 }
 
+/// A load or store at an offset from what a function is passed in a register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    /// The register's number, 0 to 7.
+    pub argument: u8,
+    pub offset: i64,
+    pub size: u64,
+}
+
+/// The loads and stores of the function at `entry` whose code is `body` through its arguments and
+/// the registers it copies them to. Some are missed: each instruction is seen on one path to it, and
+/// [`Insn::offsets`] leaves out some forms.
+pub fn accesses(image: &Image, analysis: &Analysis, entry: u64, body: &[(u64, u64)]) -> Vec<Access> {
+    /// The registers a call leaves as they were, `x19` to `x29`.
+    const KEPT: std::ops::Range<usize> = 19..30;
+    let mut found = Vec::new();
+    let mut seen = FxHashSet::default();
+    // The argument each register holds.
+    let mut start = [None; 32];
+    (0..8).for_each(|argument| start[usize::from(argument)] = Some(argument));
+    let mut paths = vec![(entry, start)];
+    let inside = |addr: u64| body.iter().any(|&(start, end)| (start..end).contains(&addr));
+    while let Some((mut addr, mut held)) = paths.pop() {
+        while inside(addr) && held.iter().any(Option::is_some) && seen.insert(addr) {
+            let Some(insn) = instruction(image, addr) else { break };
+            let used = insn.registers();
+            if used.address != 0
+                && let Some(argument) = held[used.address.trailing_zeros() as usize]
+            {
+                found.extend(insn.offsets().map(|(offset, size)| Access { argument, offset, size }));
+            }
+            match Arm64::flow(&insn, &State::default(), image) {
+                Some(Flow::Call(_) | Flow::CallIndirect(_)) if analysis.noreturn_calls.binary_search(&addr).is_ok() => break,
+                Some(Flow::Call(_) | Flow::CallIndirect(_)) => (0..32).filter(|register| !KEPT.contains(register)).for_each(|register| held[register] = None),
+                Some(Flow::Branch(target)) => paths.push((target, held)),
+                Some(Flow::Jump(target)) => {
+                    paths.push((target, held));
+                    break;
+                }
+                Some(Flow::JumpIndirect(_)) => {
+                    if let Ok(table) = analysis.jump_tables.binary_search_by_key(&addr, |table| table.jump) {
+                        paths.extend(analysis.jump_tables[table].targets.iter().map(|&target| (target, held)));
+                    }
+                    break;
+                }
+                Some(Flow::Return | Flow::Halt) => break,
+                None => {}
+            }
+            let copied = insn.register_move().filter(|_| insn.word >> 31 == 1).and_then(|from| held[from]);
+            (0..31).filter(|register| used.written >> register & 1 == 1).for_each(|register| held[register] = copied);
+            addr += 4;
+        }
+    }
+    found
+}
+
 /// The argument registers that the code leading straight to the call at `site` writes after any
 /// call before it.
 pub fn set_before(image: &Image, site: u64) -> Registers {
@@ -145,6 +201,33 @@ mod tests {
         assert_eq!((found.read, found.wide), (0b1111, 0b1101));
         assert_eq!(found.handed_on.iter().fold(0, |held, call| held | call.registers), 0b1110_1111);
         assert!(found.handed_on.iter().all(|call| (call.site, call.callee) == (BASE + 20, BASE + 20 + 64)));
+    }
+
+    #[test]
+    fn an_access_through_a_copy_of_an_argument_is_one_through_the_argument() {
+        let image = image(&[
+            0xaa01_03f3, // mov x19, x1
+            0xa940_8c02, // ldp x2, x3, [x0, #8]
+            0xb900_0440, // str w0, [x2, #4]
+            0x9400_0010, // bl +64
+            0x3940_0660, // ldrb w0, [x19, #1]
+            0xf940_0022, // ldr x2, [x1]
+            0xd65f_03c0, // ret
+        ]);
+        let access = |argument, offset, size| Access { argument, offset, size };
+        // `x2` holds something else by the time it is an address, and `x1` may after the call.
+        assert_eq!(accesses(&image, &crate::analyze(&image), BASE, &[(BASE, BASE + 28)]), [access(0, 8, 8), access(0, 16, 8), access(1, 1, 1)]);
+    }
+
+    #[test]
+    fn what_follows_a_call_that_never_returns_is_no_access_of_the_function() {
+        let image = image(&[
+            0xaa00_03f3, // mov x19, x0
+            0x9400_0002, // bl +8
+            0xf940_0660, // ldr x0, [x19, #8]
+            0x1400_0000, // b +0
+        ]);
+        assert_eq!(accesses(&image, &crate::analyze(&image), BASE, &[(BASE, BASE + 12)]), []);
     }
 
     #[test]

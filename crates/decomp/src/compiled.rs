@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
 use recore::Image;
-use recore::arguments::{Arguments, Registers, arguments, set_before};
+use recore::arguments::{Access, accesses, Arguments, Registers, arguments, set_before};
 use recore::image::Machine;
 use recore::report::{Analysis, CallTarget};
 
@@ -156,6 +156,9 @@ pub struct Compiler<'a> {
     read: HashMap<u64, Arguments>,
     /// The first [`CALLERS`] calls to each function, by its entry.
     calls: OnceCell<HashMap<u64, Vec<u64>>>,
+    accesses: HashMap<u64, Vec<Access>>,
+    /// The functions of each name.
+    of_name: OnceCell<HashMap<String, Vec<u64>>>,
     /// Whether pahole left out the functions that lost an argument before their last.
     filtered: OnceCell<bool>,
 }
@@ -204,6 +207,30 @@ impl Passed {
             Kind::Narrow => taken.wide & own == 0,
             Kind::Any => true,
         }
+    }
+}
+
+/// The most structs, arrays and numbers [`starts_member`] looks at. Unions can overlap at every level.
+const VISITS: u32 = 256;
+
+/// Whether a member of `kind` can start at `offset`: it is not inside a number or pointer. True where
+/// nothing is known of the bytes, and in an array of numbers, which may be a bitmap.
+fn starts_member(types: &Types, kind: TypeId, offset: u64, visits: &mut u32) -> bool {
+    let kind = types.untypedef(kind);
+    if *visits == 0 || types.is_unknown(kind) {
+        return true;
+    }
+    *visits -= 1;
+    match types.get(kind) {
+        Type::Composite { fields, .. } => {
+            let mut there = fields.iter().filter(|field| (field.offset..field.offset + types.size(field.kind)).contains(&offset)).peekable();
+            there.peek().is_none() || there.any(|field| field.bits.is_some() || starts_member(types, field.kind, offset - field.offset, visits))
+        }
+        Type::Array { element, .. } => match types.get(types.untypedef(*element)) {
+            Type::Composite { size: stride @ 1.., .. } => starts_member(types, *element, offset % stride, visits),
+            _ => true,
+        },
+        _ => offset == 0,
     }
 }
 
@@ -278,7 +305,7 @@ impl<'a> Compiler<'a> {
         pieces.sort_unstable();
         let fragments = analysis.functions.iter().filter_map(|function| Some((function.fragment_of?, function)));
         let fragments = fragments.flat_map(|(owner, function)| function.ranges.iter().map(move |&(start, end)| (owner, start, end))).collect();
-        Some(Compiler { image, analysis, fragments, pieces, reached: OnceCell::new(), read: HashMap::new(), calls: OnceCell::new(), filtered: OnceCell::new() })
+        Some(Compiler { image, analysis, fragments, pieces, reached: OnceCell::new(), read: HashMap::new(), calls: OnceCell::new(), accesses: HashMap::new(), of_name: OnceCell::new(), filtered: OnceCell::new() })
     }
 
     fn body(&self, entry: u64) -> Vec<(u64, u64)> {
@@ -406,9 +433,66 @@ impl<'a> Compiler<'a> {
             && types.functions.iter().filter(|other| other.name == function.name).count() == 1
     }
 
+    /// The functions of the name of `function`, itself among them.
+    fn namesakes(&self, types: &Types, function: &Function) -> &[u64] {
+        let index = || {
+            let mut of_name: HashMap<String, Vec<u64>> = HashMap::new();
+            types.functions.iter().for_each(|function| of_name.entry(function.name.clone()).or_default().push(function.addr));
+            of_name
+        };
+        self.of_name.get_or_init(index).get(&function.name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether what the function at `entry` loads and stores through its argument in `register`
+    /// starts where members of `kind` do. `None` where it uses none. One byte says nothing: Clang
+    /// loads the byte of a number that a flag is in. Nor does a load of the first half of a number.
+    fn fits(&mut self, types: &Types, entry: u64, register: usize, kind: TypeId) -> Option<bool> {
+        if !self.accesses.contains_key(&entry) {
+            let found = accesses(self.image, self.analysis, entry, &self.body(entry));
+            self.accesses.insert(entry, found);
+        }
+        let mut through = self.accesses[&entry].iter().filter(|access| usize::from(access.argument) == register && access.size > 1).peekable();
+        through.peek()?;
+        Some(through.all(|access| u64::try_from(access.offset).map_or(true, |offset| starts_member(types, kind, offset, &mut { VISITS }))))
+    }
+
+    /// `declared`, the prototype of the name of `function`, without the structs that are another
+    /// function's of that name. BTF has one prototype for a name, and static functions in several
+    /// files can share it: `elf_load` takes an `elf64_phdr *` in one and an `elf32_phdr *` in the
+    /// other. A struct is another's if this function loads or stores from inside one of its members,
+    /// and the other does not.
+    fn own(&mut self, types: &Types, function: &Function, declared: &Prototype) -> Compiled {
+        let namesakes = self.namesakes(types, function).to_vec();
+        if namesakes.len() < 2 || crate::kcfi::is_hashed(self.image, function.addr) {
+            return Compiled::AsDeclared;
+        }
+        let mut own = declared.clone();
+        let mut register = 0;
+        for param in &mut own.params {
+            let Some(passed) = Passed::of(types, param.1).filter(|_| register < REGISTERS) else { break };
+            if let &Type::Pointer(target) = types.get(types.untypedef(param.1))
+                && matches!(types.get(types.untypedef(target)), Type::Composite { .. })
+                && self.fits(types, function.addr, register, target) == Some(false)
+                && namesakes.iter().any(|&other| self.fits(types, other, register, target) == Some(true))
+            {
+                param.1 = UNKNOWN;
+            }
+            register += passed.registers;
+        }
+        if own.params == declared.params { Compiled::AsDeclared } else { Compiled::As(own) }
+    }
+
     /// What the function at `function.addr` takes, whose name has the prototype in the source
     /// that `function` gives.
     pub fn prototype(&mut self, types: &'a Types, function: &'a Function) -> Compiled {
+        match (self.passed(types, function), types.get(function.prototype)) {
+            (Compiled::AsDeclared, Type::Function(declared)) if !function.name.is_empty() => self.own(types, function, declared),
+            (compiled, _) => compiled,
+        }
+    }
+
+    /// [`Compiler::prototype`] as far as which parameters are left of it.
+    fn passed(&mut self, types: &'a Types, function: &'a Function) -> Compiled {
         let Type::Function(declared) = types.get(function.prototype) else { return Compiled::AsDeclared };
         let entry = function.addr;
         // A prototype without a name is of the hash of the function itself.
@@ -546,6 +630,41 @@ mod tests {
         assert!(matches!(compiled(&[POINTERS[0], POINTERS[1], 0xf940_002a], THREE, false), Compiled::Unknown));
         // `str w1, [x2]` may be of either number.
         assert_eq!(names(compiled(&[POINTERS[0], POINTERS[1], 0xb900_0041], THREE, false)), ["filp", "", "thread"]);
+    }
+
+    #[test]
+    fn a_struct_of_another_files_function_of_the_same_name_is_not_taken() {
+        const SECOND_HALF: u32 = 0xb940_0409; // ldr w9, [x0, #4]
+        const FIFTH_BYTE: u32 = 0x3940_1009; // ldrb w9, [x0, #4]
+        const WHOLE: u32 = 0xf940_0009; // ldr x9, [x0]
+        // `load` in `f(filp, ..)` and `other_load` in the function called `other`, where `filp`
+        // points to a number of eight bytes, in a struct or not.
+        let named_alike = |load, other: &str, other_load, hashed, in_struct: bool| {
+            // `str w1, [x3]; str x2, [x3]`.
+            let (image, mut types) = kernel(&[load, 0xb900_0061, 0xf900_0062], &[other_load], hashed);
+            let whole = types.add(Type::Base { base: Base::Uint, size: 8 });
+            let (file, _) = types.named(Named::Struct, "file", 8);
+            types.set_fields(file, vec![crate::types::Field { name: "f_mode".into(), offset: 0, kind: whole, bits: None }]);
+            if !in_struct {
+                let number = types.add(Type::Pointer(whole));
+                let Type::Function(prototype) = &mut types.types[types.functions[1].prototype as usize] else { panic!() };
+                prototype.params[0].1 = number;
+            }
+            types.functions[2].name = other.into();
+            let analysis = recore::analyze(&image);
+            let mut compiler = Compiler::new(&image, &analysis, &types).unwrap();
+            types.functions[1..].iter().map(|function| compiler.prototype(&types, function)).collect::<Vec<_>>()
+        };
+        let [Compiled::As(own), Compiled::AsDeclared] = &named_alike(SECOND_HALF, "f", WHOLE, false, true)[..] else { panic!() };
+        assert_eq!(own.params[0], ("filp".into(), UNKNOWN));
+        assert_eq!(own.params[1..].iter().map(|param| param.0.as_str()).collect::<Vec<_>>(), ["cmd", "arg", "thread"]);
+
+        let as_declared = |compiled: Vec<Compiled>| matches!(compiled[..], [Compiled::AsDeclared, Compiled::AsDeclared]);
+        assert!(as_declared(named_alike(SECOND_HALF, "g", WHOLE, false, true)), "no other function has the name");
+        assert!(as_declared(named_alike(SECOND_HALF, "f", SECOND_HALF, false, true)), "the struct fits neither");
+        assert!(as_declared(named_alike(SECOND_HALF, "f", WHOLE, true, true)), "the hash has told them apart");
+        assert!(as_declared(named_alike(FIFTH_BYTE, "f", WHOLE, false, true)), "a flag in a number");
+        assert!(as_declared(named_alike(SECOND_HALF, "f", WHOLE, false, false)), "an array of numbers");
     }
 
     #[test]
