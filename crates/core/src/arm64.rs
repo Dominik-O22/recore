@@ -961,6 +961,28 @@ mod tests {
     }
 
     #[test]
+    fn each_entry_of_a_cfi_jump_table_reaches_a_function() {
+        let words = [
+            // 0x4000: three entries, of which something points at the first: b 0x400c; b 0x4014;
+            // b 0x4024.
+            0x1400_0003, 0x1400_0004, 0x1400_0007,
+            // 0x400c: mov w0, #1; ret.
+            0x5280_0020, 0xD65F_03C0,
+            // 0x4014, which ends in a call that never returns: cbz w0, 0x4020; mov w0, #2; ret;
+            // bl 0x402c.
+            0x3400_0060, 0x5280_0040, 0xD65F_03C0, 0x9400_0003,
+            // 0x4024: bl 0x4034; ret.
+            0x9400_0004, 0xD65F_03C0,
+            // 0x402c: brk #0; nop.
+            0xD420_0000, 0xD503_201F,
+            // 0x4034, which is called but not pointed at, so that its second jump starts no
+            // function: b 0x400c; b 0x4014.
+            0x17FF_FFF6, 0x17FF_FFF7,
+        ];
+        assert_eq!(starts(&analyze(&words, &[])), [0x4000, 0x4004, 0x4008, 0x400c, 0x4014, 0x4024, 0x402c, 0x4034]);
+    }
+
+    #[test]
     fn a_load_through_a_page_address_refers_to_the_global() {
         // 0x4000: adrp x0, 0x5000; ldr w1, [x0, #0x10]
         let code: Vec<u8> = [0xB000_0000u32, 0xB940_1001].iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -973,6 +995,49 @@ mod tests {
             Arm64::step(&mut state, &insn);
         }
         assert_eq!(referred, [None, Some(0x5010)]);
+    }
+
+    #[test]
+    fn a_cold_part_before_the_first_function_of_a_section_is_followed() {
+        let words = [
+            // 0x4000, the cold part: bl 0x4018.
+            0x9400_0006,
+            // 0x4004, which reaches it, and code outside the image: cbz w0, 0x4000; b 0x3ff8.
+            0x34FF_FFE0, 0x17FF_FFFC,
+            // 0x400c, a caller of that: bl 0x4004; ret; nop.
+            0x97FF_FFFE, 0xD65F_03C0, 0xD503_201F,
+            // 0x4018: b 0x4018.
+            0x1400_0000,
+        ];
+        let analysis = analyze_from(0x4004, &words, &[0x400c]);
+        assert_eq!(analysis.noreturn_calls, [0x4000]);
+        assert_eq!(analysis.functions[0].ranges, [(0x4004, 0x400c), (0x4000, 0x4004)]);
+    }
+
+    #[test]
+    fn a_cold_part_behind_the_function_the_loader_calls_first_is_followed() {
+        let section = |name: &str, addr: u64, words: &[u32]| {
+            let data = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            crate::image::Section { name: name.into(), addr, data, file_offset: None, executable: true, writable: false }
+        };
+        // `DT_FINI`, alone in its section: bl 0x400c; ret.
+        let alone = section(".fini", 0x3000, &[0x9400_0403, 0xD65F_03C0]);
+        let words = [
+            // 0x4000, `DT_INIT`, which never returns: mov w0, #1; bl 0x4018.
+            0x5280_0020, 0x9400_0005,
+            // 0x4008, the cold part of the next function: bl 0x4018.
+            0x9400_0004,
+            // 0x400c: cbz w0, 0x4008; ret; nop.
+            0x34FF_FFE0, 0xD65F_03C0, 0xD503_201F,
+            // 0x4018: b 0x4018.
+            0x1400_0000,
+        ];
+        let sections = vec![alone, section(".text", 0x4000, &words)];
+        let mut image = Image::bare(String::new(), crate::image::Format::Elf, crate::image::Machine::Aarch64, 0x400c, sections);
+        image.init_and_fini = vec![0x4000, 0x3000];
+        let analysis = crate::analyze(&image);
+        assert_eq!(analysis.functions[0].ranges, [(0x400c, 0x4014), (0x4008, 0x400c)]);
+        assert_eq!(analysis.calls.iter().map(|call| call.at).collect::<Vec<_>>(), [0x4004, 0x4008]);
     }
 
     #[test]
@@ -999,6 +1064,22 @@ mod tests {
     }
 
     #[test]
+    fn the_jump_of_a_marked_stub_reaches_a_function_and_one_into_a_loop_does_not() {
+        let words = [
+            // 0x4000, which passes the stub on in a call that code follows: adr x0, 0x4008; blr x1.
+            0x1000_0040, 0xD63F_0020,
+            // 0x4008, the stub: bti c; b 0x4024.
+            0xD503_245F, 0x1400_0006,
+            // 0x4010, which enters its loop at the test: bti c; b 0x401c; sub w0, w0, #1;
+            // cbnz w0, 0x4018; ret.
+            0xD503_245F, 0x1400_0002, 0x5100_0400, 0x35FF_FFE0, 0xD65F_03C0,
+            // 0x4024: paciasp; mov w0, #1; ret.
+            0xD503_233F, 0x5280_0020, 0xD65F_03C0,
+        ];
+        assert_eq!(starts(&analyze(&words, &[0x4010])), [0x4000, 0x4008, 0x4010, 0x4024]);
+    }
+
+    #[test]
     fn the_address_of_code_that_runs_on_into_the_taker_starts_no_function() {
         let words = [
             // 0x4000, as clang builds `_THIS_IP_`: stp x29, x30, [sp, #-16]!; bl 0x4020;
@@ -1014,9 +1095,13 @@ mod tests {
 
     /// recore's analysis of `words` of code at 0x4000, entered there and at `exports`.
     fn analyze(words: &[u32], exports: &[u64]) -> crate::report::Analysis {
+        analyze_from(0x4000, words, exports)
+    }
+
+    fn analyze_from(entry: u64, words: &[u32], exports: &[u64]) -> crate::report::Analysis {
         let data = words.iter().flat_map(|word| word.to_le_bytes()).collect();
         let text = crate::image::Section { name: ".text".into(), addr: 0x4000, data, file_offset: None, executable: true, writable: false };
-        let mut image = Image::bare(String::new(), crate::image::Format::Elf, crate::image::Machine::Aarch64, 0x4000, vec![text]);
+        let mut image = Image::bare(String::new(), crate::image::Format::Elf, crate::image::Machine::Aarch64, entry, vec![text]);
         image.exports.extend(exports);
         crate::analyze(&image)
     }

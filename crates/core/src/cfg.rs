@@ -234,7 +234,11 @@ fn cfg_with<A: Arch>(image: &Image, analysis: &Analysis, body: &[(u64, u64)]) ->
     for &(start, end) in body {
         let Some(bytes) = image.bytes_from(start) else { continue };
         let bytes = &bytes[..bytes.len().min((end - start) as usize)];
-        instructions.extend(A::decode(image, bytes, start).map(|decoded| (decoded.addr, decoded.next_addr(), decoded.insn.and_then(|insn| A::flow(&insn, &state, image)))));
+        instructions.extend(A::decode(image, bytes, start).map(|decoded| (decoded.addr, decoded.next_addr(), decoded.insn.and_then(|insn| match A::flow(&insn, &state, image) {
+            Some(Flow::Jump(target)) => Some(image.patched_jump(decoded.addr, target).map_or(Flow::Jump(target), Flow::Branch)),
+            None if A::is_padding(&insn) => image.jump_label(decoded.addr).map(Flow::Branch),
+            flow => flow,
+        }))));
     }
     let table = |jump: u64| analysis.jump_tables.iter().find(|table| table.jump == jump).map(|table| &table.targets);
     let call = |at: u64| analysis.calls.binary_search_by_key(&at, |call| call.at).ok().map(|index| &analysis.calls[index]);
